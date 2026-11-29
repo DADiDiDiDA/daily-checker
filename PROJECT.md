@@ -65,7 +65,9 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py
 | `error_flags` | `on_error` / `screencap` 集合，`has_error` 是其布尔视图 |
 | `streak / state / scanned / excluded` | 连续无错天数 / `idle·running·done` / 本轮是否已检查 / 用户排除 |
 
-**规则 dict**：`{id, name, methods[], keyword, file_target, ext, note}`。`methods` 取值见 `METHODS`（`keyword` / `keyword_today` / `log_today` / `file_exists` / `file_today`），任一命中即完成；`ext` 为空 = 不过滤后缀。
+**规则 dict**：`{id, name, methods[], keyword, file_target, ext, note, advanced, scan_folder}`。`methods` 取值见 `METHODS`（`keyword` / `keyword_today` / `log_today` / `file_exists` / `file_today`），任一命中即完成；`ext` 为空 = 不过滤后缀。
+
+**高级规则（v1.7.15）**：`advanced=True` 且 `scan_folder` 非空时，这条规则自己决定去哪儿找日志 —— `Engine._candidate_folders()` 直接返回 `rule_scan_folders()` 解析出的目录，**不再**加程序根目录、也不套 `check.log_folders`。`scan_folder` 支持相对路径（相对 `Game.program_dir`，推荐，换盘不用改规则）、绝对路径、`%ENV%`、`;` 分隔多条。判定入口统一是 `rule_is_advanced()`（开了但没填目录 = 没开），改判定别在 UI 里另写一套。
 
 **`manual_states`**：`{游戏名: {"state": "done|failed|forced", "date": "YYYY-MM-DD"}}`；`fixed_marks` 是「已修复」的独立日期标记。**两者都只当天有效**。
 
@@ -93,7 +95,7 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py
 **一轮检查**（`MainWindow` → `CheckWorker` → `core.Engine.run_check`）：
 
 1. `expire_marks(cfg)` 清掉昨天的记号 → `collect()` 组装 20 款 + 自定义游戏为 `Game` 列表。
-2. 每个游戏：`rule_id_for(cfg, name)` 取规则 → `_candidate_folders()` 定位日志目录（`logs/log/debug/.log` 顶层）→ `_files_of()` 按后缀过滤 → `_match_method()` 按规则里的方式判定 → 写 `daily / detail / files_scanned`。
+2. 每个游戏：`rule_id_for(cfg, name)` 取规则 → `_candidate_folders()` 定位日志目录（高级规则 = 规则自带的 `scan_folder`；否则 `logs/log/debug/.log` 顶层）→ `_files_of()` 按后缀过滤 → `_match_method()` 按规则里的方式判定 → 写 `daily / detail / files_scanned`。
 3. `scan_errors()` 遍历 `scan_dirs`（深度限制 + `excludes` 只写文件夹名）找 `on_error` / `screencap`，用 `resolve_folder_name()` 做「包含即命中、取最长」映射回游戏名。
 4. `update_streaks()` 按自然日更新连续无错天数；`save_error_state()` / `save_daily_log()` 落盘。
 5. `build_all_messages()` 生成四条通知文本，按设置分发；结果通过 signal 回主线程，`DashboardView.refresh_stats()` 与 `GameListView` 重绘。
@@ -183,3 +185,12 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **Toast 放右下角**：`widgets.Toast._place()` 是唯一的位置来源（`show_text()` 与 `MainWindow.resizeEvent()` 都调它）。放在底部正中会压住首页的排序下拉与列表末行文字；右下角只压住末行右侧的开关，且 2.6 秒淡出。
 - **`onerror` 是内部名**：工具栏标签改成「错误检测」，判定逻辑仍走 `game_error_check_enabled()`（总开关 AND 每行开关），不要在新代码里再写中文以外的新叫法。
 - 历史脚本断言要跟着行为走：`rule_ext` 自 v1.7.5 起回退 `game.extension`；`core.set_default_rule()` 是「同 id 再传一次即取消」的开关语义，测试里先清空再设。
+
+## 13. v1.7.15 补记：未发现程序时判定失败
+
+- 配置键 `check.fail_on_missing_root`（默认 `True`），读写走 `core.fail_on_missing_root()` / `core.missing_scan_roots()`；设置页「检查参数」里紧挨「扫描目录」。
+- 触发条件写死在 `Engine.run_check()` 开头：**配了根目录、但一个都不存在**（`roots and not alive`）且选项开启。空列表不算——用户可能故意只用各游戏自己的目录。
+- 触发时走 `Engine._mark_missing_root()`：`daily="failed"`、`detail=原因`、`scanned=True`，并照常 `on_item` / `on_progress`，这样列表行、统计、筛选、托盘角标全都按「未完成」走，不需要各处另写判断。
+- 原因存在 `Engine.missing_root_reason`，`build_daily_message()` / `build_summary_message()` 会插在失败清单前；`_on_check_finished` 的 Toast 追加「（未发现程序根目录）」。
+- **无错天数故意不动**（`update_streaks` 的 `all_games` 来自 `_maawork_dirs()`，根目录缺失时为空，天然不会清零）。别改成按失败清单清零：盘临时掉线会把连续天数抹掉。
+- 回归：`_test/verify_dc_missing_root.py`（24 项：默认值、全缺/部分缺/空列表、选项开关、排除项、推送文案、设置页控件）。

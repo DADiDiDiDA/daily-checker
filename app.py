@@ -979,6 +979,8 @@ class MainWindow(QWidget):
                 msg = "检查完成"
                 if n_err or n_fail:
                     msg += f"：异常 {n_err}、未完成 {n_fail}"
+                    if getattr(self.engine, "missing_root_reason", ""):
+                        msg += "（未发现程序根目录）"
                 if n_susp:
                     msg += f"、存疑 {n_susp}"
                 tail = ("　·　正在自动推送通知" if should_notify

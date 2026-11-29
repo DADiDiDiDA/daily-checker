@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.14"
+APP_VERSION = "1.7.15"
 
 # ==================== 监控配置 ====================
 
@@ -240,10 +240,11 @@ BUILTIN_RULES: List[Dict] = [
      "methods": ["keyword"], "keyword": '检查每日奖励结果："今日奖励已领取"',
      "file_target": "", "ext": "",
      "note": "BetterGI 日志里打印这一行即算完成"},
-    {"id": "r_hsr", "name": "星铁 · 每日实训奖励完成",
-     "methods": ["keyword"], "keyword": "每日实训奖励完成",
+    {"id": "r_hsr", "name": "星铁 · 每日实训已完成",
+     "methods": ["keyword"], "keyword": "每日实训已完成",
      "file_target": "", "ext": "",
-     "note": "March7thAssistant 日志里的实训结算行"},
+     "advanced": True, "scan_folder": r"userdata\logs",
+     "note": "March7thAssistant 把日志写在 userdata\\logs 里，这条规则只查那个目录"},
     {"id": "r_zzz", "name": "绝区零 · 活跃度奖励成功",
      "methods": ["keyword"], "keyword": "指令[ 活跃度奖励 ] 执行成功 返回状态 成功",
      "file_target": "", "ext": "",
@@ -331,7 +332,74 @@ def _norm_rule(raw: dict) -> dict:
         "file_target": str(raw.get("file_target") or "").strip(),
         "ext": str(raw.get("ext") or "").strip(),
         "note": str(raw.get("note") or "").strip(),
+        # ---- 高级规则（v1.7.15）----
+        # advanced=True 时不再套「日志文件夹判定」那套 logs/log/debug/.log，
+        # 只查 scan_folder 里写的目录（相对路径按自动化程序根目录展开）。
+        "advanced": bool(raw.get("advanced")),
+        "scan_folder": str(raw.get("scan_folder") or "").strip(),
     }
+
+
+# ==================== 高级规则：自定义扫描文件夹 ====================
+# 有的自动化程序把日志放进嵌套目录（例：March7thAssistant → userdata\logs），
+# 通用的「程序根目录 + logs/log/debug/.log」找不到。高级规则让规则自己带目录：
+#   scan_folder 支持相对路径（相对自动化程序根目录）、绝对路径、%ENV% 变量，
+#   多条用 ; 或换行分隔，按顺序去重。
+RULE_FOLDER_SEPS = (";", "\n", "|")
+
+
+def rule_is_advanced(rule: Optional[dict]) -> bool:
+    """这条规则是不是「自带扫描文件夹」的高级规则（打开了但没填目录算没开）。"""
+    if not rule or not rule.get("advanced"):
+        return False
+    return bool(str(rule.get("scan_folder") or "").strip())
+
+
+def split_rule_folders(raw) -> List[str]:
+    """把 scan_folder 拆成多条目录（保持书写顺序，去掉空项与重复）。"""
+    text = str(raw or "")
+    for sep in RULE_FOLDER_SEPS[1:]:
+        text = text.replace(sep, RULE_FOLDER_SEPS[0])
+    out: List[str] = []
+    seen = set()
+    for part in text.split(RULE_FOLDER_SEPS[0]):
+        p = part.strip().strip('"').strip("'")
+        if not p:
+            continue
+        key = p.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def resolve_rule_folder(name: str, program_dir: str) -> str:
+    """把规则里写的一条目录解析成绝对路径：相对路径按自动化程序根目录展开。"""
+    p = os.path.expandvars(os.path.expanduser(str(name or "").strip()))
+    if not p:
+        return ""
+    if not os.path.isabs(p):
+        p = os.path.join(program_dir or "", p)
+    return os.path.normpath(p) if p else ""
+
+
+def rule_scan_folders(rule: Optional[dict], program_dir: str) -> List[str]:
+    """高级规则解析出的绝对目录列表；不是高级规则或没填目录时返回空列表。"""
+    if not rule_is_advanced(rule):
+        return []
+    out: List[str] = []
+    seen = set()
+    for name in split_rule_folders(rule.get("scan_folder")):
+        p = resolve_rule_folder(name, program_dir)
+        if not p:
+            continue
+        key = os.path.normcase(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
 
 
 def get_rules(cfg: Optional[dict] = None) -> List[dict]:
@@ -554,6 +622,14 @@ def rule_text(cfg: dict, game: GameConfig, rule: Optional[dict] = None,
               with_folder: bool = True) -> str:
     """把「规则 + 自动化程序目录」翻译成一句可核对的话。"""
     r = rule or rule_of(cfg, game.name)
+    if rule_is_advanced(r):
+        # 高级规则自带目录：直接把目录写进句子里，别再提「日志文件夹判定」那套默认目录
+        dirs = rule_scan_folders(r, program_dir_of(game.folder, cfg))
+        if dirs:
+            where = "、".join(dirs) if with_folder else "规则指定的日志文件夹"
+            return describe_rule(rule_keyword(r, game), where, rule_ext(r, game),
+                                 r.get("methods") or [DEFAULT_METHOD],
+                                 r.get("file_target", ""), True, None)
     return describe_rule(rule_keyword(r, game), game.folder, rule_ext(r, game),
                          r.get("methods") or [DEFAULT_METHOD],
                          r.get("file_target", ""), with_folder,
@@ -754,6 +830,9 @@ def load_config() -> dict:
                   "log_threshold_check": True,   # 是否启用日志体积阈值（存疑）检查
                   "streak_check": True,          # 是否统计 / 展示无错天数
                   "log_folder_check": True,      # 是否启用根目录日志文件夹判定
+                  # 「扫描目录」里的根目录一个都找不到时，直接把这一轮判为失败
+                  # （盘没挂上 / 盘符变了 / 目录改名）。关掉则按各游戏自己的目录照常判断。
+                  "fail_on_missing_root": True,
                   "log_folders": list(DEFAULT_LOG_FOLDERS),
                   "fixed_marks": {},             # 关注列表里手动标记「已修复」的游戏
                   "manual_states": {},           # 总览右键手动设的已完成/未完成，下一轮检查自动清空
@@ -786,6 +865,7 @@ def load_config() -> dict:
         except Exception:
             pass
     _migrate_merge_m9a(cfg)
+    _migrate_rule_advanced(cfg)
     return cfg
 
 
@@ -826,6 +906,35 @@ def _migrate_merge_m9a(cfg: dict) -> None:
                 rule_map[k] = "r_maa"
 
 
+def _migrate_rule_advanced(cfg: dict) -> None:
+    """v1.7.15：星铁改成「高级规则」，日志目录改为 March7thAssistant\\userdata\\logs。
+
+    只处理已落库的 r_hsr：补 advanced / scan_folder，不碰用户自己填的关键字
+    （老内置值「每日实训奖励完成」实际匹配不到日志，一并纠正成「每日实训已完成」）。
+    用户之后手动关掉高级规则不会被这条迁移再打开 —— 字段已存在即跳过。"""
+    ck = cfg.get("check")
+    if not isinstance(ck, dict):
+        return
+    rules = ck.get("rules")
+    if not isinstance(rules, list):
+        return
+    changed = False
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("id") or "").strip() != "r_hsr":
+            continue
+        if str(r.get("keyword") or "").strip() == "每日实训奖励完成":
+            r["keyword"] = "每日实训已完成"
+            changed = True
+        if "advanced" not in r and "scan_folder" not in r:
+            r["advanced"] = True
+            r["scan_folder"] = r"userdata\logs"
+            changed = True
+    if changed:
+        ck["rules"] = rules
+
+
 _CFG_LOCK = threading.RLock()
 
 
@@ -849,9 +958,13 @@ def save_config(cfg: dict) -> None:
 
 def rule_text_bare(rule: dict) -> str:
     """规则库列表里的一句话说明（不涉及具体游戏的目录）。"""
-    return describe_rule(rule.get("keyword", ""), "", rule.get("ext") or None,
+    text = describe_rule(rule.get("keyword", ""), "", rule.get("ext") or None,
                          rule.get("methods") or [DEFAULT_METHOD],
                          rule.get("file_target", ""), with_folder=False)
+    dirs = split_rule_folders((rule or {}).get("scan_folder"))
+    if rule_is_advanced(rule) and dirs:
+        text = "只在规则指定的目录里找（" + "、".join(dirs) + "）；" + text
+    return text
 
 
 def set_game_rule(cfg: dict, game_name: str, rule_id: str) -> None:
@@ -1271,6 +1384,17 @@ def get_scan_dirs(cfg: dict) -> List[str]:
     return out
 
 
+def fail_on_missing_root(cfg: dict) -> bool:
+    """「扫描目录」里的根目录一个都找不到时，是否把这一轮直接判为失败（默认开）。"""
+    v = (cfg.get("check") or {}).get("fail_on_missing_root", True)
+    return bool(v)
+
+
+def missing_scan_roots(cfg: dict) -> List[str]:
+    """配置了但当前不存在的扫描根目录。"""
+    return [d for d in get_scan_dirs(cfg) if not os.path.isdir(str(d))]
+
+
 def set_scan_dirs(cfg: dict, dirs: List[str]) -> List[str]:
     """写入扫描根目录；等于默认值时删掉配置项，保持配置文件干净。"""
     ck = cfg.setdefault("check", {})
@@ -1687,6 +1811,9 @@ class Engine:
         self.cfg = cfg
         self.cancel = threading.Event()
         self.state: Dict = {}
+        # 上一轮「未发现自动化程序根目录」的原因（空 = 正常扫到了）；
+        # 推送消息里要带上它，否则群里只看到一堆未完成、不知道是盘没挂上
+        self.missing_root_reason = ""
 
     # ---------- 状态文件（检测数据目录，默认在程序根目录） ----------
     def _cache_root(self) -> str:
@@ -1774,11 +1901,7 @@ class Engine:
             it.excluded = g.name in excluded
             if it.excluded:
                 it.detail = "已排除，不参与检查"
-            it.rule = describe_rule(it.target, it.folder, it.extension,
-                                    rule.get("methods") or [DEFAULT_METHOD],
-                                    rule.get("file_target", ""), True,
-                                    get_log_folders(self.cfg)
-                                    if log_folder_check_enabled(self.cfg) else None)
+            it.rule = rule_text(self.cfg, it, rule)
             games.append(it)
         return games
 
@@ -1884,7 +2007,13 @@ class Engine:
 
         folder 现在是程序根目录；旧配置若仍指向日志子目录，它本身就是一个候选。
         只列这些目录的顶层文件，不递归子目录，也不会去翻程序里的其它文件夹。
+
+        高级规则（v1.7.15）：只用规则里写的目录，不再套默认的 logs/log/debug/.log，
+        也不再扫程序根目录 —— 用户显式指定了「去哪儿找」，就按他说的找。
         """
+        adv = rule_scan_folders(rule, it.program_dir)
+        if adv:
+            return adv
         folders = [it.folder]
         if not log_folder_check_enabled(self.cfg):
             return folders
@@ -1898,6 +2027,21 @@ class Engine:
                 folders.append(p)
         return folders
 
+    @staticmethod
+    def _mark_missing_root(it: Game, reason: str) -> None:
+        """「未发现程序」时的统一结果：直接判失败，说明写清原因。
+
+        无错天数故意不动：盘临时没挂上 / 网络盘掉线不该把攒了几十天的
+        连续无错直接清零，等根目录回来再照常统计。
+        """
+        it.daily = "failed"
+        it.detail = reason
+        it.files_scanned = 0
+        it.log_size = 0
+        it.suspicious = False
+        it.scanned = True
+        it.state = "done"
+
     def scan_item(self, it: Game) -> None:
         """检查单个游戏：逐个尝试判断方式 × 允许的日志文件夹，任一满足即算完成。"""
         it.state = "running"
@@ -1905,10 +2049,7 @@ class Engine:
         methods = rule.get("methods") or [DEFAULT_METHOD]
         file_target = str(rule.get("file_target") or "").strip()
         folders = self._candidate_folders(it, rule)
-        folder_names = (get_log_folders(self.cfg)
-                        if log_folder_check_enabled(self.cfg) else None)
-        it.rule = describe_rule(it.target, it.folder, it.extension, methods,
-                                file_target, True, folder_names)
+        it.rule = rule_text(self.cfg, it, rule)
         done = False
         scanned = 0
         errs: List[str] = []
@@ -2039,11 +2180,31 @@ class Engine:
         success: List[str] = []
         suspicious: Dict[str, int] = {}
 
+        # 「未发现程序时判定失败」：配置了扫描根目录、但现在一个都不存在
+        # （盘没挂上 / 盘符变了 / 目录被改名），这一轮的「未完成」结果全都不可信，
+        # 直接把所有游戏判为失败，并把原因写进每行的说明和推送消息。
+        # 一个根目录都没配不算：那是用户自己的选择，仍按各游戏目录照常判断。
+        roots = [str(d) for d in get_scan_dirs(self.cfg) if str(d).strip()]
+        alive = [d for d in roots if os.path.isdir(d)]
+        forced_reason = ""
+        if roots and not alive and fail_on_missing_root(self.cfg):
+            forced_reason = ("未发现自动化程序根目录：" + "、".join(roots)
+                             + "（检查盘符或「扫描目录」）")
+        self.missing_root_reason = forced_reason
+
         for i, it in enumerate(games):
             if self.cancel.is_set():
                 break
             if it.excluded:
                 continue                    # 排除的不扫描、不计入成败
+            if forced_reason:
+                self._mark_missing_root(it, forced_reason)
+                if on_item:
+                    on_item(it)
+                if on_progress:
+                    on_progress(i + 1, total, it.name)
+                failed.append(it.name)
+                continue
             self.scan_item(it)
             if on_item:
                 on_item(it)
@@ -2172,6 +2333,8 @@ class Engine:
             lines += [f"  ✓ {g}" for g in success]
         else:
             lines.append(f"❌ 失败游戏 {len(failed)} 个：")
+            if getattr(self, "missing_root_reason", ""):
+                lines.append("  " + self.missing_root_reason)
             lines += [f"  ✗ {g}" for g in failed]
             if success:
                 lines += ["", f"✅ 成功游戏 {len(success)} 个："]
@@ -2192,6 +2355,8 @@ class Engine:
         lines.append("")
         if failed:
             lines.append(f"❌ 日常未完成（{len(failed)} 个）：")
+            if getattr(self, "missing_root_reason", ""):
+                lines.append("  " + self.missing_root_reason)
             lines += [f"  ✗ {g}" for g in failed]
         else:
             lines.append("✅ 所有游戏日常已完成")

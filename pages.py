@@ -507,6 +507,11 @@ class RuleRow(QWidget):
             head.addWidget(star)
         kinds = "、".join(core.METHOD_SHORT.get(m, m) for m in rule["methods"])
         head.addWidget(_label(kinds, 10, "accent"))
+        if core.rule_is_advanced(rule):
+            adv = _label("高级", 10, "accent")
+            adv.setToolTip("高级规则：自己指定扫描文件夹，不再套「日志文件夹判定」那套 "
+                           "logs / log / debug / .log")
+            head.addWidget(adv)
         head.addWidget(_label(f"{len(users)} 款在用" if users else "未被引用", 10,
                               "text_muted" if users else "warning"))
         head.addStretch(1)
@@ -728,7 +733,8 @@ class RulesView(QWidget):
         head.addWidget(new_rule_btn)
         card.lay.addLayout(head)
         card.lay.addWidget(_label(
-            "规则只描述「怎么算日常完成」；一条规则可以被多款游戏共用，改一次全部生效。",
+            "规则只描述「怎么算日常完成」；一条规则可以被多款游戏共用，改一次全部生效。"
+            "标了「高级」的规则会自己指定扫描文件夹（日志不在 logs/log/debug 里的程序用）。",
             11, "text_muted", wrap=True))
         body.addWidget(card)
 
@@ -1589,9 +1595,10 @@ class RuleDialog(ThemedDialog):
         r = dict(rule or {})
         self._id = r.get("id", "")
         self.body.addWidget(_label(
-            "规则只描述「怎么从自动化程序日志里判断日常完成」；"
-            "看哪些日志文件夹由「判定规则 · 日志文件夹判定」统一设置，"
-            "同一条规则可以给多款游戏共用。", 11, "text_muted", wrap=True))
+            "规则只描述「怎么从自动化程序日志里判断日常完成」；默认去程序根目录下的 "
+            "logs / log / debug / .log 找，打开下面的「高级规则」可以自己指定扫描文件夹"
+            "（例：March7thAssistant 的日志在 userdata\\logs）。同一条规则可以给多款游戏共用。",
+            11, "text_muted", wrap=True))
 
         self.name_edit = _edit("规则名，如「MAA 系 · 任务已全部完成！」", r.get("name", ""))
         self._field("规则名", self.name_edit)
@@ -1627,6 +1634,40 @@ class RuleDialog(ThemedDialog):
         self.ext_sel = SuffixMultiSelect(r.get("ext", ""))
         self.ext_sel.changed.connect(self._sync)
         self._field("扫描文件后缀", self.ext_sel)
+
+        # ---- 高级规则：这条规则自己决定去哪儿找日志（v1.7.15）----
+        self.adv_on = ToggleSwitch(bool(r.get("advanced")))
+        self.adv_on.setToolTip("打开后只用下面填的文件夹，不再去程序根目录的 "
+                               "logs / log / debug / .log 里翻")
+        adv_row = QWidget()
+        adv_lay = QHBoxLayout(adv_row)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(8)
+        adv_lay.addWidget(self.adv_on)
+        adv_lay.addWidget(_label(
+            "自己指定扫描文件夹（日志不在 logs/log/debug 里时用）", 10, "text_muted", wrap=True), 1)
+        self._field("高级规则", adv_row)
+
+        self.folder_edit = _edit(
+            r"如 userdata\logs；相对自动化程序根目录，也可以填绝对路径；多条用 ; 分隔",
+            r.get("scan_folder", ""))
+        self.folder_edit.setToolTip(
+            "相对路径按「这款游戏的自动化程序根目录」展开，程序换盘/换目录不用改规则；\n"
+            "填绝对路径则所有引用这条规则的玩法都去同一个目录找，多条用 ; 分隔。")
+        pick = QPushButton("浏览…")
+        pick.setObjectName("ghost")
+        pick.setCursor(Qt.PointingHandCursor)
+        pick.setFixedHeight(28)
+        pick.setToolTip("选一个目录（存成绝对路径）；想跟着程序目录走就手动改成相对路径")
+        pick.clicked.connect(self._pick_folder)
+        folder_box = QWidget()
+        fb = QHBoxLayout(folder_box)
+        fb.setContentsMargins(0, 0, 0, 0)
+        fb.setSpacing(8)
+        fb.addWidget(self.folder_edit, 1)
+        fb.addWidget(pick)
+        self.adv_box = self._field("扫描文件夹", folder_box)
+
         self.note_edit = _edit("备注（可空）：这条规则从哪来、要注意什么", r.get("note", ""))
         self._field("备注", self.note_edit)
 
@@ -1635,8 +1676,9 @@ class RuleDialog(ThemedDialog):
         self.warn = _label("", 10, "danger", wrap=True)
         self.body.addWidget(self.warn)
 
-        for e in (self.kw_edit, self.ft_edit):
+        for e in (self.kw_edit, self.ft_edit, self.folder_edit):
             e.textChanged.connect(self._sync)
+        self.adv_on.toggled.connect(self._sync)
         self._sync()
         self.add_footer(ok_text="保存规则")
 
@@ -1662,7 +1704,29 @@ class RuleDialog(ThemedDialog):
                 "keyword": self.kw_edit.text().strip(),
                 "file_target": self.ft_edit.text().strip(),
                 "ext": self.ext_sel.value(),
-                "note": self.note_edit.text().strip()}
+                "note": self.note_edit.text().strip(),
+                "advanced": self.adv_on.isChecked(),
+                "scan_folder": self.folder_edit.text().strip()}
+
+    def _pick_folder(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        base = ""
+        cfg = getattr(self.parent(), "cfg", None)
+        if cfg:
+            dirs = core.get_scan_dirs(cfg)
+            base = dirs[0] if dirs else ""
+        base = base or r"D:\Automate"
+        start = (self.folder_edit.text().strip().split(";")[0].strip()
+                 if self.folder_edit.text().strip() else "")
+        if start and not os.path.isabs(os.path.expandvars(start)):
+            start = os.path.join(base, start)
+        path = QFileDialog.getExistingDirectory(
+            self, "选择这条规则要扫描的日志文件夹", start or base)
+        if not path:
+            return
+        self.folder_edit.setText(path.replace("/", "\\"))
+        if not self.adv_on.isChecked():
+            self.adv_on.setChecked(True, emit=True)   # 选了目录就等于要开高级规则
 
     def _sync(self, *_):
         ms = self.methods()
@@ -1670,6 +1734,7 @@ class RuleDialog(ThemedDialog):
         need_ft = any(m in core.FILE_METHODS for m in ms)
         self.kw_box.setVisible(need_kw)
         self.ft_box.setVisible(need_ft)
+        self.adv_box.setVisible(self.adv_on.isChecked())
         preview = core.rule_text_bare(self.value())
         self.preview.setText("保存后：" + preview)
         self.preview.setToolTip(preview)
@@ -1678,6 +1743,9 @@ class RuleDialog(ThemedDialog):
         v = self.value()
         if not v["name"]:
             self.warn.setText("先给规则起个名字，方便在游戏下拉里认出来")
+            return
+        if v["advanced"] and not v["scan_folder"]:
+            self.warn.setText("开了高级规则就得填扫描文件夹（相对自动化程序根目录，或绝对路径）")
             return
         if any(m in ("keyword", "keyword_today") for m in v["methods"]) and not v["keyword"]:
             self.warn.setText("选了关键字方式，得填要比对的关键字")
@@ -2680,6 +2748,16 @@ class SettingsPage(QWidget):
                                   self._scan_desc(), scan_btn)
         self.scan_row.setToolTip("可以加多个根目录（比如别的盘），也可以排除其中的子目录")
 
+        # 根目录找不到（盘没挂上 / 盘符变了 / 目录被改名）时，结果全都不可信：
+        # 默认把整轮判为失败，免得「一个程序都没找到」反而显示成全部正常。
+        self.miss_toggle = ToggleSwitch(core.fail_on_missing_root(self.cfg))
+        self.miss_toggle.toggled.connect(self._save_check)
+        self.miss_row = self._row(
+            lay, "warning", "未发现程序时判定失败",
+            "「扫描目录」里的根目录一个都找不到时，这一轮直接判失败（所有游戏标未完成，"
+            "通知里注明原因）；关掉则按各游戏自己的目录照常判断",
+            self.miss_toggle)
+
         excluded = core.get_excluded(self.cfg)
         excl_btn = self._small_btn("管理…", self.exclude_manage_requested.emit)
         self.excl_row = self._row(
@@ -2693,14 +2771,24 @@ class SettingsPage(QWidget):
         if not dirs:
             return "还没有扫描目录；异常监控会跳过，点右侧「管理…」添加"
         names = "、".join(os.path.basename(os.path.normpath(d)) or d for d in dirs)
-        tail = f"；已排除 {len(excl)} 项" if excl else ""
-        return f"共 {len(dirs)} 个目录：{names}{tail}"
+        missing = core.missing_scan_roots(self.cfg)
+        bits = []
+        if missing:
+            # 全都找不到时直接说清楚：这一轮会被判失败（见下面的选项）
+            bits.append("当前一个都找不到" if len(missing) == len(dirs)
+                        else f"{len(missing)} 个不存在")
+        if excl:
+            bits.append(f"已排除 {len(excl)} 项")
+        return f"共 {len(dirs)} 个目录：{names}" + (("；" + "；".join(bits)) if bits else "")
 
     def refresh_check(self) -> None:
         """右键改了排除名单等之后，刷新设置页显示。"""
         self.streak_toggle.blockSignals(True)
         self.streak_toggle.setChecked(core.streak_check_enabled(self.cfg))
         self.streak_toggle.blockSignals(False)
+        self.miss_toggle.blockSignals(True)
+        self.miss_toggle.setChecked(core.fail_on_missing_root(self.cfg))
+        self.miss_toggle.blockSignals(False)
         excluded = core.get_excluded(self.cfg)
         self.excl_row.set_desc("、".join(excluded) if excluded
                                else "暂无排除，全部游戏都参与检查")
@@ -2712,6 +2800,7 @@ class SettingsPage(QWidget):
     def _save_check(self, *_):
         ck = self.cfg.setdefault("check", {})
         ck["streak_check"] = self.streak_toggle.isChecked()
+        ck["fail_on_missing_root"] = self.miss_toggle.isChecked()
         self.config_changed.emit()
 
     def _save_cache(self, *_):
