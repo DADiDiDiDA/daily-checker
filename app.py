@@ -492,6 +492,7 @@ class MainWindow(QWidget):
         mp.games.game_edit_requested.connect(self.edit_game)
         mp.games.game_rule_changed.connect(self.set_game_rule)
         mp.games.game_remove_requested.connect(self.remove_game)
+        mp.games.restore_removed_requested.connect(self.restore_removed)
         mp.games.game_threshold_changed.connect(self.set_game_threshold)
         mp.games.game_threshold_enabled_changed.connect(self.set_game_threshold_enabled)
         mp.games.config_changed.connect(self._save_cfg)
@@ -889,6 +890,8 @@ class MainWindow(QWidget):
         if self.check_worker and self.check_worker.isRunning():
             return
         self._silent_check = silent
+        # 检查前先同步扫描目录：新装的自动化程序自动进清单（只新增，不删除）
+        self._sync_programs(notify=not silent)
         self.engine.cancel.clear()
         games = self.engine.collect()
         self.games = games
@@ -947,6 +950,14 @@ class MainWindow(QWidget):
             if row is not None:
                 row.set_item(it)
         self.page_games.refresh_order()      # 结果都回来了，按当前排序方式落定
+        # 程序目录在 / 不在会变（装了新程序、删了程序、盘没挂上）：变了才重建
+        # 程序检查规则页，否则每轮检查都重建会丢掉页面滚动位置。
+        now_missing = {g.name for g in core.all_games(self.cfg)
+                       if core.program_missing(g.folder)}
+        if now_missing != getattr(self, "_missing_snapshot", None):
+            self._missing_snapshot = now_missing
+            if hasattr(self, "page_methods"):
+                self.page_methods.games.refresh(self.cfg)
         self.page_home.last_check_time = time.strftime("%H:%M:%S")
         self.page_home.refresh_stats()
         n_att = self._attention_count()
@@ -979,7 +990,10 @@ class MainWindow(QWidget):
                 msg = "检查完成"
                 if n_err or n_fail:
                     msg += f"：异常 {n_err}、未完成 {n_fail}"
-                    if getattr(self.engine, "missing_root_reason", ""):
+                    miss = getattr(self.engine, "missing_programs", None) or {}
+                    if miss:
+                        msg += f"（{len(miss)} 款程序不存在）"
+                    elif getattr(self.engine, "missing_root_reason", ""):
                         msg += "（未发现程序根目录）"
                 if n_susp:
                     msg += f"、存疑 {n_susp}"
@@ -1318,11 +1332,20 @@ class MainWindow(QWidget):
 
     def remove_game(self, name: str) -> None:
         if not core.remove_game(self.cfg, name):
-            self.toast.show_text("内置游戏不能移除", ok=False)
+            self.toast.show_text(f"清单里找不到「{name}」", ok=False)
             return
         self._save_cfg()
         self._reload_games()
-        self.toast.show_text(f"已移除「{name}」")
+        self.toast.show_text(f"已移除「{name}」，可在程序检查规则页点「恢复已移除」加回来")
+
+    def restore_removed(self) -> None:
+        """恢复程序检查规则页移除过的程序（含内置）。"""
+        n = core.restore_all_games(self.cfg)
+        if not n:
+            return
+        self._save_cfg()
+        self._reload_games()
+        self.toast.show_text(f"已恢复 {n} 款程序")
 
     def edit_game(self, name: str) -> None:
         """已有游戏行的「编辑」：改它的自动化程序目录 / 完成提示 / 引用规则。"""
@@ -1384,6 +1407,26 @@ class MainWindow(QWidget):
         if hasattr(self, "page_methods"):
             self.page_methods.refresh(self.cfg)
 
+    def _sync_programs(self, notify: bool = False) -> list:
+        """把扫描目录里新出现的自动化程序自动加进清单（只新增，不删除）。
+
+        每次检查前跑一遍，「扫描目录」保存后也跑一遍；名字按文件夹关键词映射，
+        映射不到就用文件夹名，规则跟随默认规则。用户明确移除过的程序
+        （check.removed_games）不会被动加回来 —— 那是删除意图。
+        """
+        try:
+            added = core.sync_discovered_programs(self.cfg)
+        except Exception:
+            added = []
+        if not added:
+            return []
+        self._save_cfg()
+        self._reload_games()
+        if notify:
+            head = "、".join(added[:4]) + ("…" if len(added) > 4 else "")
+            self.toast.show_text(f"扫描目录里新增 {len(added)} 款程序：{head}")
+        return added
+
     def _reload_games(self) -> None:
         """游戏清单增删后重建条目：老游戏保留已有结果，新游戏立刻查一次。"""
         fresh = {g.name: g for g in self.engine.collect()}
@@ -1395,6 +1438,7 @@ class MainWindow(QWidget):
                 prev.folder = it.folder
                 prev.success_message = it.success_message
                 prev.program_dir = it.program_dir
+                prev.program_exists = it.program_exists
                 prev.is_maawork = it.is_maawork
                 prev.excluded = it.excluded
                 self._sync_item_rule(prev)
@@ -1528,6 +1572,8 @@ class MainWindow(QWidget):
         excl = core.set_scan_excludes(self.cfg, v["excludes"])
         core.set_scan_depth(self.cfg, v["depth"])
         self._save_cfg()
+        # 扫描范围变了：先把新目录里的自动化程序补进清单，再重扫异常标记
+        added = self._sync_programs()
         # 扫描范围变了，异常标记全部作废，重扫一遍
         for it in self.games:
             it.error_flags.clear()
@@ -1540,6 +1586,8 @@ class MainWindow(QWidget):
         if hasattr(self, "page_settings"):
             self.page_settings.refresh_check()
         tail = f"，排除 {len(excl)} 项" if excl else ""
+        if added:
+            tail += f"，自动加入 {len(added)} 款程序"
         self.toast.show_text(f"扫描目录已保存：{len(dirs)} 个目录{tail}")
 
     def _refresh_game_row(self, it) -> None:

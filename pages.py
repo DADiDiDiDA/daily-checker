@@ -570,10 +570,25 @@ class GameRuleRow(QWidget):
 
         l1 = QHBoxLayout()
         l1.setSpacing(8)
-        self.name_lbl = _label(game.name, 13, "text", bold=True)
+        # 程序目录不存在 → 整行标题标红，并在名字后面挂一个「程序不存在」小标签。
+        # 这类程序每轮都会被判未完成（通知里也写「程序不存在」），处理办法是移除。
+        self.missing = core.program_missing(getattr(game, "folder", ""))
+        self.name_lbl = _label(game.name, 13, "danger" if self.missing else "text",
+                               bold=True)
         self.name_lbl.setFixedWidth(self.NAME_W)
-        self.name_lbl.setToolTip(f"自动化程序目录：{game.folder}")
+        tip = f"自动化程序目录：{game.folder}"
+        if self.missing:
+            tip += "\n⚠ 这个目录当前不存在（程序被删 / 盘没挂上 / 目录改名）"
+        self.name_lbl.setToolTip(tip)
         l1.addWidget(self.name_lbl)
+        if self.missing:
+            pill = _label("程序不存在", 10, "danger")
+            scoped(pill, f"background: {rgba(THEME.p.danger, 0.14)};"
+                         f"border-radius: 8px; padding: 2px 8px;")
+            pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            pill.setToolTip(f"目录不存在：{game.folder}\n"
+                            "每轮检查都会判为未完成；不打算再用的可以直接「移除」")
+            l1.addWidget(pill)
 
         items = [(r["id"], r["name"]) for r in rules]
         dr = core.get_default_rule(cfg)
@@ -613,14 +628,19 @@ class GameRuleRow(QWidget):
         edit_btn.setToolTip("修改这款游戏的自动化程序目录 / 完成提示 / 引用规则")
         edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.game.name))
         l1.addWidget(edit_btn)
-        if self.custom:
-            b = QPushButton("移除")
-            b.setObjectName("ghost")
-            b.setCursor(Qt.PointingHandCursor)
-            b.setFixedHeight(28)
-            b.setToolTip("从游戏清单里移除这款自定义游戏")
-            b.clicked.connect(lambda: self.remove_requested.emit(self.game.name))
-            l1.addWidget(b)
+        # 内置程序也能移除（v1.7.16）：找不到的程序留着只会每轮报未完成，
+        # 移除后记在 removed_games 里，页顶「恢复已移除」可以随时加回来。
+        b = QPushButton("移除")
+        b.setObjectName("ghost")
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(28)
+        if self.missing:
+            b.setToolTip("从检查清单里移除这款程序（目录已经不在了，移除后不再参与检查）")
+        else:
+            b.setToolTip("从检查清单里移除这款程序"
+                         + ("（内置程序也能移除，页顶可恢复）" if not self.custom else ""))
+        b.clicked.connect(lambda: self.remove_requested.emit(self.game.name))
+        l1.addWidget(b)
         col.addLayout(l1)
 
         self.rule_lbl = _label("", 10, "text_muted", wrap=True)
@@ -770,6 +790,7 @@ class GameRulesView(QWidget):
     add_game_requested = Signal()
     game_rule_changed = Signal(str, str)
     game_remove_requested = Signal(str)
+    restore_removed_requested = Signal()   # 恢复被移除的程序（含内置）
     game_threshold_changed = Signal(str, int)
     game_threshold_enabled_changed = Signal(str, bool)
     game_edit_requested = Signal(str)  # 编辑已有游戏（改自动化程序目录等）
@@ -802,11 +823,21 @@ class GameRulesView(QWidget):
         add_game_btn.setToolTip("添加一款新游戏：填自动化程序目录，再从规则库里选一条规则")
         add_game_btn.clicked.connect(self.add_game_requested.emit)
         head.addWidget(add_game_btn)
+        self.restore_btn = QPushButton("恢复已移除")
+        self.restore_btn.setObjectName("ghost")
+        self.restore_btn.setCursor(Qt.PointingHandCursor)
+        self.restore_btn.setFixedHeight(30)
+        self.restore_btn.setVisible(False)
+        self.restore_btn.clicked.connect(self.restore_removed_requested.emit)
+        head.addWidget(self.restore_btn)
         card.lay.addLayout(head)
         card.lay.addWidget(_label(
             "每行是一款游戏和它引用的规则；改下拉即时换规则，并只重新检查这一款。"
             "没在下拉里选过规则的「未设定」游戏排最前，先用规则库里标的默认规则；"
             "选一条规则（选默认规则也算）后就固定用它。"
+            "扫描目录里新出现的自动化程序会自动加进这个清单（只新增，不删除）；"
+            "程序目录已经找不到的会标红「程序不存在」，每轮都会被判未完成，"
+            "不打算再用就点这行的「移除」，移除后可以用右上角「恢复已移除」加回来。"
             "上方可以改行排序，默认把「未配置」的游戏排最前；"
             "下方开关控制日志阈值检查是否启用；超过阈值的自动化程序日志会列入关注列表，"
             "每行可以单独改自己的上限。",
@@ -958,10 +989,18 @@ class GameRulesView(QWidget):
             row.edit_requested.connect(self.game_edit_requested)
             self.rows_lay.addWidget(row)
         n_custom = sum(1 for g in games if g not in core.DAILY_GAMES)
+        n_miss = sum(1 for g in games if core.program_missing(g.folder))
         self.count.setText(
             f"{len(games)} 款"
             + (f"（含 {n_custom} 款自定义）" if n_custom else "")
-            + (f" · {len(unbound)} 款未设定" if unbound else ""))
+            + (f" · {len(unbound)} 款未设定" if unbound else "")
+            + (f" · {n_miss} 款程序不存在" if n_miss else ""))
+        removed = core.get_removed_games(self.cfg)
+        self.restore_btn.setVisible(bool(removed))
+        self.restore_btn.setText(f"恢复已移除（{len(removed)}）")
+        self.restore_btn.setToolTip(
+            ("恢复这些程序：" + "、".join(removed)) if removed
+            else "没有已移除的程序")
 
 
 class FolderMapView(QWidget):
@@ -2748,14 +2787,16 @@ class SettingsPage(QWidget):
                                   self._scan_desc(), scan_btn)
         self.scan_row.setToolTip("可以加多个根目录（比如别的盘），也可以排除其中的子目录")
 
-        # 根目录找不到（盘没挂上 / 盘符变了 / 目录被改名）时，结果全都不可信：
-        # 默认把整轮判为失败，免得「一个程序都没找到」反而显示成全部正常。
-        self.miss_toggle = ToggleSwitch(core.fail_on_missing_root(self.cfg))
+        # 某款程序的自动化程序目录不存在（程序被删 / 盘没挂上 / 目录改名）时，
+        # 只把这一款判为失败并在通知里写「程序不存在」，其余程序照常检查。
+        self.miss_toggle = ToggleSwitch(core.fail_on_missing_program(self.cfg))
         self.miss_toggle.toggled.connect(self._save_check)
         self.miss_row = self._row(
-            lay, "warning", "未发现程序时判定失败",
-            "「扫描目录」里的根目录一个都找不到时，这一轮直接判失败（所有游戏标未完成，"
-            "通知里注明原因）；关掉则按各游戏自己的目录照常判断",
+            lay, "warning", "程序不存在时判定失败",
+            "某款游戏的「自动化程序目录」找不到时（程序被删 / 盘没挂上 / 目录改名），"
+            "这一款直接判失败，通知里写「程序不存在」，其余程序照常检查；"
+            "这类程序在「程序检查规则」页会标红，不打算再用的点「移除」即可。"
+            "关掉则按日志目录照常判断（目录不在，日志自然也找不到）",
             self.miss_toggle)
 
         excluded = core.get_excluded(self.cfg)
@@ -2774,8 +2815,9 @@ class SettingsPage(QWidget):
         missing = core.missing_scan_roots(self.cfg)
         bits = []
         if missing:
-            # 全都找不到时直接说清楚：这一轮会被判失败（见下面的选项）
-            bits.append("当前一个都找不到" if len(missing) == len(dirs)
+            # 全都找不到时直接说清楚：下面的程序会大面积报「程序不存在」
+            bits.append("当前一个都找不到（下面的程序会大面积报「程序不存在」）"
+                        if len(missing) == len(dirs)
                         else f"{len(missing)} 个不存在")
         if excl:
             bits.append(f"已排除 {len(excl)} 项")
@@ -2787,7 +2829,7 @@ class SettingsPage(QWidget):
         self.streak_toggle.setChecked(core.streak_check_enabled(self.cfg))
         self.streak_toggle.blockSignals(False)
         self.miss_toggle.blockSignals(True)
-        self.miss_toggle.setChecked(core.fail_on_missing_root(self.cfg))
+        self.miss_toggle.setChecked(core.fail_on_missing_program(self.cfg))
         self.miss_toggle.blockSignals(False)
         excluded = core.get_excluded(self.cfg)
         self.excl_row.set_desc("、".join(excluded) if excluded
@@ -2800,7 +2842,7 @@ class SettingsPage(QWidget):
     def _save_check(self, *_):
         ck = self.cfg.setdefault("check", {})
         ck["streak_check"] = self.streak_toggle.isChecked()
-        ck["fail_on_missing_root"] = self.miss_toggle.isChecked()
+        ck["fail_on_missing_program"] = self.miss_toggle.isChecked()
         self.config_changed.emit()
 
     def _save_cache(self, *_):

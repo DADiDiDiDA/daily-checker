@@ -194,3 +194,12 @@ python app.py --check            # 命令行跑一轮，不发通知
 - 原因存在 `Engine.missing_root_reason`，`build_daily_message()` / `build_summary_message()` 会插在失败清单前；`_on_check_finished` 的 Toast 追加「（未发现程序根目录）」。
 - **无错天数故意不动**（`update_streaks` 的 `all_games` 来自 `_maawork_dirs()`，根目录缺失时为空，天然不会清零）。别改成按失败清单清零：盘临时掉线会把连续天数抹掉。
 - 回归：`_test/verify_dc_missing_root.py`（24 项：默认值、全缺/部分缺/空列表、选项开关、排除项、推送文案、设置页控件）。
+
+## 14. v1.7.16 补记：程序存在性 / 自动同步 / 移除与恢复
+
+- **逐程序判定**：`Game.program_exists` 在 `Engine.collect()` 里用 `core.program_missing(folder)` 算好；`run_check()` 只把这一款交给 `_mark_missing_program()`（`daily="failed"`、`detail="程序不存在：<dir>（请到…移除）"`），其余照常扫。`scan_item()` 开头也做一次同样的判断——改规则 / 加游戏走的是单款重扫，不能只靠 `run_check` 那次。
+- **旧选项迁移**：默认键改成 `check.fail_on_missing_program`。`load_config()` 里必须在**合并 stored 之前**读 `stored_ck["fail_on_missing_root"]`，否则默认值里的新键已经把 False 盖掉了；`_migrate_missing_program()` 负责删旧键，`fail_on_missing_program()` 兜底兼容内存里只有旧键的配置。
+- **通知**：`Engine.missing_programs` 是 `{名字: 目录}`；`build_daily_message()` / `build_summary_message()` 在失败行后加「（程序不存在）」，并另起一段列出名字 + 目录 + 处理入口。`missing_root_reason` 降级为提示（不再触发整轮失败）。
+- **自动同步**：`core.sync_discovered_programs(cfg)` 用 `_iter_program_dirs()`（深度、排除、`_has_hit_subdir()` 容器判定，20000 目录上限）找程序；名字走 `resolve_folder_name()`。只在 `MainWindow.start_check()` 与保存「扫描目录」后调用，**不要**塞进 `_reload_games()`（会递归）。
+- **移除 / 恢复**：`check.removed_games` 是 `{名字: 原目录}`（早期的列表格式由 `_removed_raw()` 兼容）。移除内置只记名；移除自定义同时删 `custom_games` 但保留目录以便恢复。`sync_discovered_programs()` 跳过 removed 里的名字——这是「手动删除」不被自动同步推翻的关键。`restore_game()` 对自定义程序会用记下的目录重新 `add_game()`。
+- **界面**：`GameRuleRow.missing` 控制标红 + 「程序不存在」小标签；`GameRulesView.restore_btn` 仅在 `get_removed_games()` 非空时显示。`_on_check_finished()` 只在缺失集合变化时重建程序页，避免每轮丢滚动位置。

@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.15"
+APP_VERSION = "1.7.16"
 
 # ==================== 监控配置 ====================
 
@@ -297,11 +297,17 @@ def game_config(name: str, cfg: Optional[dict] = None) -> Optional[GameConfig]:
 
 
 def all_games(cfg: Optional[dict] = None) -> List[GameConfig]:
-    """全部游戏：内置清单 + 用户在界面里添加的游戏（同名覆盖内置）。"""
+    """全部游戏：内置清单 + 用户在界面里添加的游戏（同名覆盖内置）。
+
+    「程序检查规则」页移除过的程序记在 check.removed_games（内置也能移除），
+    这里统一过滤掉，免得移除后又被内置清单补回来。
+    """
     out = list(DAILY_GAMES)
     if not cfg:
         return out
-    for d in (cfg.get("check") or {}).get("custom_games") or []:
+    ck = cfg.get("check") or {}
+    removed = set(_removed_raw(cfg))
+    for d in (ck.get("custom_games") or []):
         if not isinstance(d, dict):
             continue
         name = str(d.get("name") or "").strip()
@@ -315,6 +321,9 @@ def all_games(cfg: Optional[dict] = None) -> List[GameConfig]:
                        success_message=str(d.get("success_message") or "").strip()
                        or f"{name}日常已完成！")
         out = [x for x in out if x.name != name] + [g]
+    if removed:
+        # 放在最后过滤：自定义游戏里若还留着同名的旧条目，也不能漏出来
+        out = [g for g in out if g.name not in removed]
     return out
 
 
@@ -723,6 +732,7 @@ class Game:
     extension: Optional[str]
     success_message: str
     program_dir: str = ""
+    program_exists: bool = True       # 自动化程序目录当前是否存在（不存在 → 页面上标红）
     is_maawork: bool = False
     # 检查结果
     daily: str = "unknown"            # done | failed | unknown
@@ -789,7 +799,11 @@ def migrate_cache_state(cfg: dict) -> bool:
 
 
 def cache_dir() -> str:
-    return os.path.join(app_dir(), "config")
+    # 必须经 config_dir()：测试 / 截图脚本把它指到临时目录来隔离配置，
+    # 以前这里直接写 app_dir()，导致「隔离」实际仍在写真实配置（审计点一遍
+    # 所有按钮 = 真把程序移除、开关翻面）。config_dir() 默认就是 app_dir()，
+    # 正常运行时行为不变。
+    return os.path.join(config_dir(), "config")
 
 
 def config_path() -> str:
@@ -830,9 +844,13 @@ def load_config() -> dict:
                   "log_threshold_check": True,   # 是否启用日志体积阈值（存疑）检查
                   "streak_check": True,          # 是否统计 / 展示无错天数
                   "log_folder_check": True,      # 是否启用根目录日志文件夹判定
-                  # 「扫描目录」里的根目录一个都找不到时，直接把这一轮判为失败
-                  # （盘没挂上 / 盘符变了 / 目录改名）。关掉则按各游戏自己的目录照常判断。
-                  "fail_on_missing_root": True,
+                  # 某款游戏的「自动化程序目录」不存在（程序被删 / 盘没挂上 / 目录改名）时，
+                  # 把这**一款**判为失败并在通知里写「程序不存在」，其余程序照常检查。
+                  # 关掉则按日志目录照常判断（目录不在，日志自然也没有，结果一样但没提示）。
+                  "fail_on_missing_program": True,
+                  # 用户手动从程序检查规则页移除的程序（含内置）。移除的内置程序记在这里，
+                  # 不会被「自动更新扫描文件夹下的程序」重新加回来。
+                  "removed_games": [],
                   "log_folders": list(DEFAULT_LOG_FOLDERS),
                   "fixed_marks": {},             # 关注列表里手动标记「已修复」的游戏
                   "manual_states": {},           # 总览右键手动设的已完成/未完成，下一轮检查自动清空
@@ -847,6 +865,7 @@ def load_config() -> dict:
     try:
         with open(config_path(), "r", encoding="utf-8") as f:
             stored = json.load(f)
+        stored_ck = stored.get("check") if isinstance(stored.get("check"), dict) else {}
         for k, v in stored.items():
             if k in cfg and isinstance(cfg[k], dict) and isinstance(v, dict):
                 cfg[k].update(v)
@@ -855,6 +874,12 @@ def load_config() -> dict:
                 continue
             else:
                 cfg[k] = v
+        # v1.7.16 迁移必须看「磁盘上写了什么」：默认值里已经有新键，
+        # 合并后再判断会把老配置里关掉的 False 覆盖成默认 True。
+        if ("fail_on_missing_root" in stored_ck
+                and "fail_on_missing_program" not in stored_ck):
+            cfg["check"]["fail_on_missing_program"] = bool(
+                stored_ck.get("fail_on_missing_root"))
     except FileNotFoundError:
         pass
     except Exception:
@@ -866,7 +891,22 @@ def load_config() -> dict:
             pass
     _migrate_merge_m9a(cfg)
     _migrate_rule_advanced(cfg)
+    _migrate_missing_program(cfg)
     return cfg
+
+
+def _migrate_missing_program(cfg: dict) -> None:
+    """v1.7.16：fail_on_missing_root（扫描根目录全缺 → 整轮判失败）改成逐程序判定。
+
+    老配置里的开关值直接继承过来：关掉过的人升级后仍然关着，不会被悄悄打开。
+    旧键删掉，免得以后两处判断打架。
+    """
+    ck = cfg.get("check")
+    if not isinstance(ck, dict):
+        return
+    if "fail_on_missing_program" not in ck and "fail_on_missing_root" in ck:
+        ck["fail_on_missing_program"] = bool(ck.get("fail_on_missing_root"))
+    ck.pop("fail_on_missing_root", None)
 
 
 def _migrate_merge_m9a(cfg: dict) -> None:
@@ -1003,6 +1043,14 @@ def add_game(cfg: dict, name: str, folder: str, ext: str = ".log",
                   "success_message": str(success_message or "").strip(),
                   "keyword": str(keyword or "").strip()})
     ck["custom_games"] = items
+    # 手动重新添加 = 用户想把它加回来，清掉「已移除」记号
+    removed = _removed_raw(cfg)
+    if name in removed:
+        removed.pop(name)
+        if removed:
+            ck["removed_games"] = removed
+        else:
+            ck.pop("removed_games", None)
     if rule_id:
         set_game_rule(cfg, name, rule_id)
     return True
@@ -1046,23 +1094,85 @@ def rename_game(cfg: dict, old: str, new: str) -> bool:
     return True
 
 
+def _removed_raw(cfg: dict) -> Dict[str, str]:
+    """check.removed_games 的规范化读取：程序名 → 原程序目录。
+
+    存成 dict 是为了恢复自定义程序时能把目录一起还原；早期试过写列表，
+    这里一并兼容（列表项当成「只有名字」）。
+    """
+    raw = (cfg.get("check") or {}).get("removed_games")
+    if isinstance(raw, dict):
+        return {str(k): str(v or "") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x): "" for x in raw if str(x).strip()}
+    return {}
+
+
+def get_removed_games(cfg: dict) -> List[str]:
+    """被手动移除的程序名（保持写入顺序）。"""
+    return list(_removed_raw(cfg))
+
+
 def remove_game(cfg: dict, name: str) -> bool:
-    """移除自定义游戏，并清掉它在各处留下的引用（内置游戏不可移除）。"""
-    if any(g.name == name for g in DAILY_GAMES):
+    """从检查清单里移除一款程序（内置的也能移除）。
+
+    移除记录连目录一起写进 check.removed_games：
+      · 内置程序不能删清单定义，靠这条记录过滤；
+      · 自定义程序虽然从 custom_games 删掉，但目录还在的话「自动更新扫描文件夹」
+        下一轮又会把它加回来 —— 记下名字就不会复活；
+      · 目录一起存着，「恢复已移除」时能原样加回去。
+    按名字索引的规则 / 阈值等引用故意保留：恢复后还能接着用。
+    """
+    name = str(name or "").strip()
+    if not name:
         return False
     ck = cfg.setdefault("check", {})
+    builtin = any(g.name == name for g in DAILY_GAMES)
     items = [d for d in (ck.get("custom_games") or []) if isinstance(d, dict)]
-    left = [d for d in items if str(d.get("name") or "").strip() != name]
-    if len(left) == len(items):
+    hit = [d for d in items if str(d.get("name") or "").strip() == name]
+    if not builtin and not hit:
         return False
-    ck["custom_games"] = left
-    (ck.get("rule_map") or {}).pop(name, None)
-    (ck.get("methods") or {}).pop(name, None)
-    (ck.get("file_targets") or {}).pop(name, None)
-    (ck.get("thresholds") or {}).pop(name, None)
+    folder = ""
+    if builtin:
+        folder = next((g.folder for g in DAILY_GAMES if g.name == name), "")
+    else:
+        folder = str(hit[0].get("folder") or "")
+        ck["custom_games"] = [d for d in items if d not in hit]
+    removed = _removed_raw(cfg)
+    removed.setdefault(name, folder)
+    ck["removed_games"] = removed
     ck["excluded"] = [x for x in (ck.get("excluded") or []) if x != name]
     ck["manual_order"] = [x for x in (ck.get("manual_order") or []) if x != name]
+    for key in ("fixed_marks", "manual_states"):
+        m = ck.get(key)
+        if isinstance(m, dict):
+            m.pop(name, None)
     return True
+
+
+def restore_game(cfg: dict, name: str) -> bool:
+    """恢复一款被移除的程序；自定义程序按记下的目录重新加回清单。"""
+    name = str(name or "").strip()
+    removed = _removed_raw(cfg)
+    if name not in removed:
+        return False
+    folder = removed.pop(name)
+    ck = cfg.setdefault("check", {})
+    if removed:
+        ck["removed_games"] = removed
+    else:
+        ck.pop("removed_games", None)
+    if folder and not any(g.name == name for g in DAILY_GAMES):
+        add_game(cfg, name, folder, ext="", success_message="", rule_id="")
+    return True
+
+
+def restore_all_games(cfg: dict) -> int:
+    """恢复全部被移除的程序，返回恢复数量。"""
+    names = get_removed_games(cfg)
+    for n in names:
+        restore_game(cfg, n)
+    return len(names)
 
 
 def threshold_check_enabled(cfg: dict, game_name: str) -> bool:
@@ -1140,6 +1250,69 @@ def preview_scan(cfg: dict) -> dict:
                 for h in hits:
                     errors.setdefault(h, []).append(os.path.join(rel, h))
     return {"games": games, "errors": errors, "depth": depth}
+
+
+def _iter_program_dirs(root: str, folder_map: dict, excludes, depth: int):
+    """按扫描深度遍历根目录，产出「可能是自动化程序」的文件夹。
+
+    判定与「文件夹部分映射」一致：名字里包含任一关键词；但容器目录
+    （My-maawork 这种，子目录里还有命中项的）不算，只取最里面那层。
+    """
+    base = len(os.path.normpath(root).split(os.sep))
+    seen = 0
+    for dirpath, dirnames, _ in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if not is_excluded_dir(os.path.join(dirpath, d), excludes)]
+        if depth and len(os.path.normpath(dirpath).split(os.sep)) - base >= depth:
+            dirnames[:] = []          # 到达深度上限，不再下探
+        seen += len(dirnames)
+        if seen > 20000:
+            return                    # 扫描目录指到整块盘时别把界面卡死
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            if not folder_keyword_hit(d, folder_map):
+                continue
+            if _has_hit_subdir(p, folder_map, excludes):
+                continue              # 分组目录，真正的程序在它下面
+            yield p
+
+
+def sync_discovered_programs(cfg: dict) -> List[str]:
+    """把扫描目录里新出现的自动化程序自动加进清单（只新增，不删除）。
+
+    - 名字按「文件夹部分映射」解析（映射不到就用文件夹名），规则跟随默认规则；
+    - 已在清单里的（名字或目录相同）跳过，不重复添加；
+    - 用户从程序检查规则页移除过的程序不会被自动加回来 —— 那是明确的删除意图，
+      要恢复请用页面上的「恢复已移除」；
+    - 不再扫描目录下 / 被排除的子目录不会被加进来。
+    返回新增的程序名（已排序）。
+    """
+    folder_map = get_folder_map(cfg)
+    excludes = get_scan_excludes(cfg)
+    depth = get_scan_depth(cfg)
+    games = all_games(cfg)
+    known_names = {g.name for g in games}
+    known_paths = {os.path.normcase(os.path.normpath(g.folder))
+                   for g in games if str(g.folder or "").strip()}
+    removed = set(get_removed_games(cfg))
+    added: List[str] = []
+    for root in get_scan_dirs(cfg):
+        root = str(root or "").strip()
+        if not root or not os.path.isdir(root):
+            continue
+        for path in _iter_program_dirs(root, folder_map, excludes, depth):
+            norm = os.path.normcase(os.path.normpath(path))
+            if norm in known_paths:
+                continue
+            name = resolve_folder_name(os.path.basename(path), folder_map)
+            if not name or name in known_names or name in removed:
+                continue
+            # 新程序不猜关键字 / 后缀：留空即跟随默认规则，日志靠规则库判断
+            if add_game(cfg, name, path, ext="", success_message="", rule_id=""):
+                known_names.add(name)
+                known_paths.add(norm)
+                added.append(name)
+    return sorted(added, key=str.lower)
 
 
 def get_threshold_mb(cfg: dict, game_name: str) -> int:
@@ -1384,10 +1557,24 @@ def get_scan_dirs(cfg: dict) -> List[str]:
     return out
 
 
-def fail_on_missing_root(cfg: dict) -> bool:
-    """「扫描目录」里的根目录一个都找不到时，是否把这一轮直接判为失败（默认开）。"""
-    v = (cfg.get("check") or {}).get("fail_on_missing_root", True)
-    return bool(v)
+def fail_on_missing_program(cfg: dict) -> bool:
+    """自动化程序目录不存在时，是否把这一款判为失败（默认开）。"""
+    ck = cfg.get("check") or {}
+    if "fail_on_missing_program" in ck:
+        return bool(ck.get("fail_on_missing_program"))
+    # 兼容 v1.7.15 的旧键（扫描根目录全缺 → 整轮判失败）
+    return bool(ck.get("fail_on_missing_root", True))
+
+
+def program_missing(folder: str) -> bool:
+    """自动化程序目录是否存在；没填目录不算「不存在」（交给规则判断）。"""
+    folder = str(folder or "").strip()
+    return bool(folder) and not os.path.isdir(folder)
+
+
+def missing_programs(cfg: dict) -> List[str]:
+    """清单里程序目录已经不存在的游戏名（程序检查规则页标红用）。"""
+    return [g.name for g in all_games(cfg) if program_missing(g.folder)]
 
 
 def missing_scan_roots(cfg: dict) -> List[str]:
@@ -1814,6 +2001,8 @@ class Engine:
         # 上一轮「未发现自动化程序根目录」的原因（空 = 正常扫到了）；
         # 推送消息里要带上它，否则群里只看到一堆未完成、不知道是盘没挂上
         self.missing_root_reason = ""
+        # 上一轮「程序目录不存在」的程序名 → 目录（通知里写「程序不存在」，页面标红）
+        self.missing_programs: Dict[str, str] = {}
 
     # ---------- 状态文件（检测数据目录，默认在程序根目录） ----------
     def _cache_root(self) -> str:
@@ -1894,6 +2083,7 @@ class Engine:
                 target=rule_keyword(rule, g), extension=rule_ext(rule, g),
                 success_message=g.success_message,
                 program_dir=program_dir,
+                program_exists=not program_missing(program_dir),
                 is_maawork=any(pd == b or pd.startswith(b + os.sep) for b in scan_roots),
                 streak=int(streaks.get(g.name, 0) or 0)
                 if streak_check_enabled(self.cfg) else 0,
@@ -2028,14 +2218,16 @@ class Engine:
         return folders
 
     @staticmethod
-    def _mark_missing_root(it: Game, reason: str) -> None:
-        """「未发现程序」时的统一结果：直接判失败，说明写清原因。
+    def _mark_missing_program(it: Game, path: str = "") -> None:
+        """程序目录不存在时的统一结果：这一款判失败，说明写清原因与处理办法。
 
-        无错天数故意不动：盘临时没挂上 / 网络盘掉线不该把攒了几十天的
-        连续无错直接清零，等根目录回来再照常统计。
+        无错天数故意不动：程序临时被挪走 / 盘没挂上不该把攒了几十天的连续无错
+        直接清零，程序回来再照常统计。
         """
+        where = str(path or it.program_dir or it.folder or "").strip()
         it.daily = "failed"
-        it.detail = reason
+        it.detail = (f"程序不存在：{where}"
+                     "（请到「判定规则 → 程序检查规则」页移除这款程序）")
         it.files_scanned = 0
         it.log_size = 0
         it.suspicious = False
@@ -2045,6 +2237,12 @@ class Engine:
     def scan_item(self, it: Game) -> None:
         """检查单个游戏：逐个尝试判断方式 × 允许的日志文件夹，任一满足即算完成。"""
         it.state = "running"
+        # 程序目录是否存在，每款都当场核一遍：单款重扫（改规则 / 加游戏）也走这里，
+        # 不能只靠 run_check 开头那次判断。
+        it.program_exists = not program_missing(it.program_dir or it.folder)
+        if not it.program_exists and fail_on_missing_program(self.cfg):
+            self._mark_missing_program(it)
+            return
         rule = rule_of(self.cfg, it.name)
         methods = rule.get("methods") or [DEFAULT_METHOD]
         file_target = str(rule.get("file_target") or "").strip()
@@ -2180,25 +2378,28 @@ class Engine:
         success: List[str] = []
         suspicious: Dict[str, int] = {}
 
-        # 「未发现程序时判定失败」：配置了扫描根目录、但现在一个都不存在
-        # （盘没挂上 / 盘符变了 / 目录被改名），这一轮的「未完成」结果全都不可信，
-        # 直接把所有游戏判为失败，并把原因写进每行的说明和推送消息。
-        # 一个根目录都没配不算：那是用户自己的选择，仍按各游戏目录照常判断。
+        # 「程序不存在时判定失败」：某款程序的自动化程序目录不存在（程序被删 /
+        # 盘没挂上 / 目录改名）时，只把这**一款**判为失败并在通知里写「程序不存在」，
+        # 其余程序照常检查。用户可以到「程序检查规则」页把它移除（缺的会标红）。
+        # 关掉这个选项就退回旧行为：按日志目录照常判断（目录不在，日志自然也找不到）。
+        check_missing = fail_on_missing_program(self.cfg)
+        # 扫描根目录一个都找不到时仍给一条提示（不再整轮判失败）：这时绝大多数
+        # 程序目录都会「不存在」，逐款判定会给出具体名单，提示只是帮忙定位盘符问题。
         roots = [str(d) for d in get_scan_dirs(self.cfg) if str(d).strip()]
         alive = [d for d in roots if os.path.isdir(d)]
-        forced_reason = ""
-        if roots and not alive and fail_on_missing_root(self.cfg):
-            forced_reason = ("未发现自动化程序根目录：" + "、".join(roots)
-                             + "（检查盘符或「扫描目录」）")
-        self.missing_root_reason = forced_reason
+        self.missing_root_reason = (
+            "未发现自动化程序根目录：" + "、".join(roots)
+            + "（检查盘符或「扫描目录」）" if roots and not alive else "")
+        self.missing_programs: Dict[str, str] = {}
 
         for i, it in enumerate(games):
             if self.cancel.is_set():
                 break
             if it.excluded:
                 continue                    # 排除的不扫描、不计入成败
-            if forced_reason:
-                self._mark_missing_root(it, forced_reason)
+            if check_missing and not it.program_exists:
+                self._mark_missing_program(it)
+                self.missing_programs[it.name] = (it.program_dir or it.folder or "").strip()
                 if on_item:
                     on_item(it)
                 if on_progress:
@@ -2332,10 +2533,18 @@ class Engine:
             lines.append("【已完成】")
             lines += [f"  ✓ {g}" for g in success]
         else:
+            miss = getattr(self, "missing_programs", None) or {}
             lines.append(f"❌ 失败游戏 {len(failed)} 个：")
             if getattr(self, "missing_root_reason", ""):
                 lines.append("  " + self.missing_root_reason)
-            lines += [f"  ✗ {g}" for g in failed]
+            lines += [f"  ✗ {g}" + ("（程序不存在）" if g in miss else "")
+                      for g in failed]
+            if miss:
+                # 单独列一段：程序不存在不是「日常没做完」，而是清单该清理了
+                lines += ["", f"⚠️ 程序不存在（{len(miss)} 个，请到"
+                              "「判定规则 → 程序检查规则」页移除对应程序）："]
+                lines += [f"  · {g} — {miss[g]}"
+                          for g in self.sort_by_order(list(miss))]
             if success:
                 lines += ["", f"✅ 成功游戏 {len(success)} 个："]
                 lines += [f"  ✓ {g}" for g in success]
@@ -2354,10 +2563,17 @@ class Engine:
             lines.append("✅ 未发现异常")
         lines.append("")
         if failed:
+            miss = getattr(self, "missing_programs", None) or {}
             lines.append(f"❌ 日常未完成（{len(failed)} 个）：")
             if getattr(self, "missing_root_reason", ""):
                 lines.append("  " + self.missing_root_reason)
-            lines += [f"  ✗ {g}" for g in failed]
+            lines += [f"  ✗ {g}" + ("（程序不存在）" if g in miss else "")
+                      for g in failed]
+            if miss:
+                lines += ["", f"⚠️ 程序不存在（{len(miss)} 个，请到"
+                              "「判定规则 → 程序检查规则」页移除对应程序）："]
+                lines += [f"  · {g} — {miss[g]}"
+                          for g in self.sort_by_order(list(miss))]
         else:
             lines.append("✅ 所有游戏日常已完成")
         lines.append("")
