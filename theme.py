@@ -55,8 +55,14 @@ class Palette:
         return qc(getattr(self, key), alpha)
 
     def surface(self) -> QColor:
-        """不透明表面色（菜单、弹层用，不能是半透明的 card）。"""
-        return QColor(self.bg).lighter(122) if self.dark else QColor("#FFFFFF")
+        """不透明表面色（菜单、弹层、关注列表格子用，不能是半透明的 card）。
+
+        浅色主题不返回纯白：卡片本身已经微微偏冷，弹层再来一层 #FFFFFF 会显得
+        发灰、和背景对比过硬；统一用卡片色，层次靠边框与阴影区分。
+        """
+        if self.dark:
+            return QColor(self.bg).lighter(122)
+        return QColor(self.card)
 
 
 # ------------------------------------------------------------------ 调色板
@@ -73,7 +79,7 @@ ACRYLIC_DARK = Palette(
 
 ACRYLIC_LIGHT = Palette(
     id="acrylic", label="亚克力", dark=False,
-    bg="#F5F7FB", card="#FFFFFF", card_alt="#FFFFFF", sidebar="#FFFFFF",
+    bg="#F4F6FA", card="#FCFDFF", card_alt="#FCFDFF", sidebar="#FBFCFE",
     border="#0D1B2A", text="#14181F", text_dim="#49515F", text_muted="#6B7381",
     accent="#2F6BFF", accent_hover="#1E5AF0", accent_on="#FFFFFF",
     accent_soft="#2F6BFF", success="#12996A", warning="#C77C10", danger="#D8453A",
@@ -93,7 +99,7 @@ MONET_DARK = Palette(
 
 MONET_LIGHT = Palette(
     id="monet", label="莫奈", dark=False,
-    bg="#FDF7FF", card="#FFFFFF", card_alt="#F3EDF7", sidebar="#F7F1FB",
+    bg="#FDF7FF", card="#FEFBFF", card_alt="#F3EDF7", sidebar="#F7F1FB",
     border="#79747E", text="#1D1B20", text_dim="#443F49", text_muted="#605A64",
     accent="#6750A4", accent_hover="#7B62BD", accent_on="#FFFFFF",
     accent_soft="#E8DEF8", success="#2E7D46", warning="#8A6100", danger="#B3261E",
@@ -113,7 +119,7 @@ MIUIX_DARK = Palette(
 
 MIUIX_LIGHT = Palette(
     id="miuix", label="Miuix", dark=False,
-    bg="#F1F1F5", card="#FFFFFF", card_alt="#F7F7FA", sidebar="#F7F7FA",
+    bg="#F0F0F5", card="#FCFCFD", card_alt="#F5F5F8", sidebar="#F6F6F9",
     border="#000000", text="#0D0D0F", text_dim="#54545C", text_muted="#6C6C75",
     accent="#0B6CFF", accent_hover="#0A5FD8", accent_on="#FFFFFF",
     accent_soft="#0B6CFF", success="#15A854", warning="#C77A00", danger="#E23B2E",
@@ -277,6 +283,35 @@ def build_qss(p: Palette) -> str:
     QPushButton#soft:hover {{ background: {rgba(p.accent, 0.22)}; }}
     QPushButton#soft:disabled {{ background: {rgba(p.text, 0.05)}; color: {p.text_muted}; }}
 
+    /* 次级动作（发送通知）：比 soft 更「实」——带描边和字重，
+       一眼能和主按钮「开始检查」分开，又不会抢主按钮的位置 */
+    QPushButton#tonal {{
+        background: {rgba(p.accent, 0.12)};
+        border: 1px solid {rgba(p.accent, 0.28)};
+        color: {p.accent};
+        font-weight: 600;
+        padding: 4px 16px;
+        min-height: 20px;
+    }}
+    QPushButton#tonal:hover {{
+        background: {rgba(p.accent, 0.19)};
+        border: 1px solid {rgba(p.accent, 0.44)};
+    }}
+    QPushButton#tonal:pressed {{ background: {rgba(p.accent, 0.26)}; }}
+    QPushButton#tonal:disabled {{
+        background: {rgba(p.text, 0.04)};
+        border: 1px solid {rgba(p.text, 0.08)};
+        color: {p.text_muted};
+    }}
+
+    /* 首页「今日已推送」状态胶囊 */
+    QLabel#pushState {{
+        background: {rgba(p.accent, 0.10)};
+        color: {p.text_dim};
+        border-radius: 12px;
+        padding: 0px 11px;
+    }}
+
     QPushButton#ghost {{
         background: {rgba(p.text, 0.055)};
         padding: 4px 16px;
@@ -309,6 +344,8 @@ def build_qss(p: Palette) -> str:
         selection-color: {p.text};
     }}
     QLineEdit:focus, QSpinBox:focus {{ border: 1px solid {rgba(p.accent, 0.65)}; }}
+    QLineEdit:hover, QSpinBox:hover {{ border: 1px solid {rgba(p.border, 0.22)}; }}
+    QLineEdit:focus:hover, QSpinBox:focus:hover {{ border: 1px solid {rgba(p.accent, 0.65)}; }}
     QLineEdit#search {{
         background: {rgba(p.text, 0.05) if p.dark else rgba(p.text, 0.04)};
         border-radius: {_px_radius(field_radius(p))};

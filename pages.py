@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame,
 from backdrop import BACKDROP, paint_glass
 from theme import (GLYPH, PRESET_HINTS, PRESET_LABELS, PRESET_ORDER, THEME, flat, glyph_font,
                    qc, rgba, scoped, tint)
-from widgets import (Card, Chip, GameRow, Glyph, NumberStepper,
+from widgets import (Card, Chip, ElideLabel, GameRow, Glyph, NumberStepper,
                      ProgressLine, SearchBox, SegmentedControl, SettingGroup, SettingRow,
                      StatTile, SuffixMultiSelect, TabButton, ThemedCombo, ToggleSwitch,
                      WrapLabel)
@@ -497,9 +497,18 @@ class RuleRow(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(8)
-        name = _label(rule["name"], 13, "text", bold=True)
+        name = ElideLabel(rule["name"])
+        fn = QFont("Microsoft YaHei UI")
+        fn.setPixelSize(13)
+        fn.setWeight(QFont.DemiBold)
+        name.setFont(fn)
+        tint(name, THEME.p.text)
+        name.setProperty("_fg_key", "text")
+        name.setToolTip(rule["name"])
         if rule.get("note"):
-            name.setToolTip(rule["note"])
+            name.setToolTip(rule["name"] + "\n" + rule["note"])
+        # 不给 stretch：正常宽度按名字本身占位，空间不够时才收缩成省略号；
+        # 给了 stretch 反而会把名字挤成半截、把标签推到中间
         head.addWidget(name)
         if is_default:
             star = _label("默认规则", 10, "accent")
@@ -538,8 +547,18 @@ class RuleRow(QWidget):
             head.addWidget(b)
         col.addLayout(head)
 
-        col.addWidget(_label("匹配规则：" + core.rule_text_bare(rule), 10,
-                             "text_muted", wrap=True))
+        # 规则全文里常有不能折行的长路径（D:\Automate\xxx\logs），用 WrapLabel
+        # 会把整行的最小宽度顶到窗口外，窄窗口下右侧按钮被裁掉。
+        # 改单行省略 + 完整 tooltip：信息不丢，布局不被顶宽。
+        info_text = "匹配规则：" + core.rule_text_bare(rule)
+        info = ElideLabel(info_text)
+        fi = QFont("Microsoft YaHei UI")
+        fi.setPixelSize(10)
+        info.setFont(fi)
+        info.setProperty("_fg_key", "text_muted")
+        tint(info, THEME.p.text_muted)
+        info.setToolTip(info_text)
+        col.addWidget(info)
         if users:
             lbl = _label("引用游戏：" + "、".join(users), 10, "text_muted", wrap=True)
             col.addWidget(lbl)
@@ -569,33 +588,34 @@ class GameRuleRow(QWidget):
         col.setSpacing(4)
 
         l1 = QHBoxLayout()
-        l1.setSpacing(8)
-        # 程序目录不存在 → 整行标题标红，并在名字后面挂一个「程序不存在」小标签。
+        l1.setSpacing(7)
+        # 程序目录不存在 → 整行标题标红；「程序不存在」胶囊放在下方说明行里
+        # （放在名字后面会把窄窗口下的右侧按钮顶出窗口）。
         # 这类程序每轮都会被判未完成（通知里也写「程序不存在」），处理办法是移除。
         self.missing = core.program_missing(getattr(game, "folder", ""))
-        self.name_lbl = _label(game.name, 13, "danger" if self.missing else "text",
-                               bold=True)
+        self.name_lbl = ElideLabel(game.name)
+        fn2 = QFont("Microsoft YaHei UI")
+        fn2.setPixelSize(13)
+        fn2.setWeight(QFont.DemiBold)
+        self.name_lbl.setFont(fn2)
+        self.name_lbl.setProperty("_fg_key", "danger" if self.missing else "text")
+        tint(self.name_lbl, THEME.p.danger if self.missing else THEME.p.text)
         self.name_lbl.setFixedWidth(self.NAME_W)
         tip = f"自动化程序目录：{game.folder}"
         if self.missing:
             tip += "\n⚠ 这个目录当前不存在（程序被删 / 盘没挂上 / 目录改名）"
         self.name_lbl.setToolTip(tip)
         l1.addWidget(self.name_lbl)
-        if self.missing:
-            pill = _label("程序不存在", 10, "danger")
-            scoped(pill, f"background: {rgba(THEME.p.danger, 0.14)};"
-                         f"border-radius: 8px; padding: 2px 8px;")
-            pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-            pill.setToolTip(f"目录不存在：{game.folder}\n"
-                            "每轮检查都会判为未完成；不打算再用的可以直接「移除」")
-            l1.addWidget(pill)
+        # 「程序不存在」不再挤在名字后面：名字 + 下拉 + 阈值 + 两个按钮在
+        # 1020 宽的最小窗口下已经排满，再塞一个胶囊会把右侧按钮顶出窗口。
+        # 挪到下面那行说明里，跟规则全文一起省略显示。
 
         items = [(r["id"], r["name"]) for r in rules]
         dr = core.get_default_rule(cfg)
         dr_name = next((r["name"] for r in rules if r["id"] == dr), "")
         items.append(("", f"未设定（用默认规则：{dr_name}）" if dr_name
                       else "未设定（沿用默认判断方式）"))
-        self.combo = ThemedCombo(items, current_id, 280)
+        self.combo = ThemedCombo(items, current_id, 256)
         self.combo.changed.connect(self._on_change)
         l1.addWidget(self.combo)
         l1.addStretch(1)
@@ -644,8 +664,19 @@ class GameRuleRow(QWidget):
         col.addLayout(l1)
 
         self.rule_lbl = _label("", 10, "text_muted", wrap=True)
-        self.rule_lbl.setContentsMargins(self.NAME_W + 8, 0, 0, 0)
-        col.addWidget(self.rule_lbl)
+        info_row = QHBoxLayout()
+        info_row.setContentsMargins(self.NAME_W + 8, 0, 0, 0)
+        info_row.setSpacing(8)
+        if self.missing:
+            pill = _label("程序不存在", 10, "danger")
+            scoped(pill, f"background: {rgba(THEME.p.danger, 0.14)};"
+                         f"border-radius: 8px; padding: 2px 8px;")
+            pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            pill.setToolTip(f"目录不存在：{game.folder}\n"
+                            "每轮检查都会判为未完成；不打算再用的可以直接「移除」")
+            info_row.addWidget(pill, 0, Qt.AlignTop)
+        info_row.addWidget(self.rule_lbl, 1)
+        col.addLayout(info_row)
         self._update_text()
         self._building = False
 
@@ -1160,29 +1191,45 @@ class DashboardView(QWidget):
         lay.setSpacing(12)
 
         # ---------- 顶部总览 ----------
-        self.hero = Card(padding=18)
+        self.hero = Card(padding=20)
         h = QVBoxLayout()
-        h.setSpacing(10)
+        h.setSpacing(12)
 
         top = QHBoxLayout()
         top.setSpacing(10)
         left = QVBoxLayout()
-        left.setSpacing(3)
+        left.setSpacing(4)
         self.title = _label("准备就绪", 20, "text", bold=True)
         self.subtitle = _label("点「开始检查」扫描所有游戏的日常与异常", 12, "text_muted")
         left.addWidget(self.title)
         left.addWidget(self.subtitle)
         top.addLayout(left, 1)
 
+        # 今天推过没有：推过才显示，做成小胶囊，不占位置也不打扰
+        self.push_state = QLabel("")
+        self.push_state.setObjectName("pushState")
+        self.push_state.setAlignment(Qt.AlignCenter)
+        fp = QFont("Microsoft YaHei UI")
+        fp.setPixelSize(11)
+        fp.setWeight(QFont.DemiBold)
+        self.push_state.setFont(fp)
+        self.push_state.setFixedHeight(24)
+        self.push_state.setVisible(False)
+        top.addWidget(self.push_state, 0, Qt.AlignVCenter)
+
         self.notify_btn = QPushButton("发送通知")
-        self.notify_btn.setObjectName("soft")
+        self.notify_btn.setObjectName("tonal")
         self.notify_btn.setCursor(Qt.PointingHandCursor)
-        self.notify_btn.setEnabled(False)
+        self.notify_btn.setFixedHeight(34)
+        self.notify_btn.setMinimumWidth(92)
+        self.notify_btn.setToolTip("按设置里开启的通知方式，立即推送最近一次的检查结果")
         self.notify_btn.clicked.connect(self.notify_requested.emit)
 
         self.check_btn = QPushButton("开始检查")
         self.check_btn.setObjectName("primary")
         self.check_btn.setCursor(Qt.PointingHandCursor)
+        self.check_btn.setFixedHeight(34)
+        self.check_btn.setMinimumWidth(104)
         self.check_btn.clicked.connect(self._on_check_clicked)
 
         top.addWidget(self.notify_btn)
@@ -1198,11 +1245,12 @@ class DashboardView(QWidget):
         h.addWidget(self.scan_hint)
 
         stats = QHBoxLayout()
-        stats.setSpacing(10)
+        stats.setSpacing(12)
         self.tile_error = StatTile("—", "异常", "danger")
         self.tile_failed = StatTile("—", "日常未完成", "warning")
         self.tile_susp = StatTile("—", "存疑", "warning")
-        self.tile_time = StatTile("—", "上次检查", "text_dim")
+        # 时间是 8 个字符，跟单个数字一样大就会喧宾夺主：单独调小一号
+        self.tile_time = StatTile("—", "上次检查", "text_dim", value_size=18)
         for t in (self.tile_error, self.tile_failed, self.tile_susp, self.tile_time):
             t.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             stats.addWidget(t)
@@ -1252,7 +1300,17 @@ class DashboardView(QWidget):
         self._cfg = cfg
         self._summary_sort = core.get_summary_sort(cfg)
         self.summary_sort.set_value(self._summary_sort)
+        self.refresh_push_state()
         self.refresh_stats()
+
+    def refresh_push_state(self) -> None:
+        """刷新「今日已推送」胶囊。推过才有内容，没推过整个标签隐藏。"""
+        txt = core.notify_today_text(self._cfg) if self._cfg else ""
+        self.push_state.setText(txt)
+        self.push_state.setVisible(bool(txt))
+        self.push_state.setToolTip(
+            "今天已经推送过一次：自动、手动、命令行 --notify 都算；"
+            "当天后续检查不会再自动发送" if txt else "")
 
     def set_summary_sort(self, mode: str) -> None:
         if mode in dict(core.SUMMARY_SORTS):
@@ -1276,6 +1334,8 @@ class DashboardView(QWidget):
         self.check_btn.setObjectName("danger" if running else "primary")
         self.check_btn.style().unpolish(self.check_btn)
         self.check_btn.style().polish(self.check_btn)
+        # 检查途中禁用（避免拿上一轮结果去发）；平时一直可点，
+        # 没有结果时点一下会给「还没有检查结果」的提示，总比灰着不知道为什么强
         self.notify_btn.setEnabled(not running)
         if running:
             self.progress.set_indeterminate(total == 0)
@@ -1323,7 +1383,7 @@ class DashboardView(QWidget):
                 self.subtitle.setText("点击「开始检查」扫描游戏日常")
             elif err or failed or susp:
                 self.title.setText(f"{err + failed + susp} 个游戏需要关注")
-                self.subtitle.setText("异常、未完成与存疑的日常会推送到钉钉")
+                self.subtitle.setText("异常、未完成与存疑的游戏会汇总推送（通知方式见设置）")
             else:
                 self.title.setText("一切正常")
                 self.subtitle.setText(f"共检查 {len(self._items)} 个游戏，全部完成")
@@ -1387,14 +1447,14 @@ class DashboardView(QWidget):
             cell = QFrame()
             cell.setObjectName(f"summaryCell_{idx}")
             cell.setAttribute(Qt.WA_StyledBackground, True)
-            cell.setFixedHeight(34)                 # 固定行高，两列才对得齐
+            cell.setFixedHeight(36)                 # 固定行高，两列才对得齐
             cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             scoped(cell,
                    f"background: {cell_bg}; border: 1px solid {cell_border};"
                    f"border-radius: 10px;")
             h = QHBoxLayout(cell)
-            h.setContentsMargins(10, 4, 6, 4)
-            h.setSpacing(5)
+            h.setContentsMargins(12, 5, 8, 5)
+            h.setSpacing(6)
             name = _label(it.name, 12, "text", bold=True)
             name.setObjectName(f"summaryName_{idx}")
             tint(name, p.text)
@@ -2690,10 +2750,14 @@ class SettingsPage(QWidget):
         # 以下行按通知方式条件显示
         self.auto_toggle = ToggleSwitch(bool(bg.get("auto_notify", True)))
         self.auto_toggle.toggled.connect(self._save_ding)
+        self.auto_toggle.setToolTip(
+            "自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
         self.auto_row = self._row(
-            lay, "clock", "检查后自动发送",
-            "定时或手动检查结束后，自动把结果发送到所有开启的通知方式；关闭后只能手动发送",
+            lay, "clock", "每天首次检查后自动发送",
+            "每天只自动推送一次；今天还没推送，下次检查结束后会自动发送",
             self.auto_toggle)
+        self.auto_row.setToolTip(
+            "自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
 
         self.webhook_edit = SecretEdit(ding.get("webhook", ""),
                                        "https://oapi.dingtalk.com/robot/send?access_token=…")
@@ -2736,6 +2800,24 @@ class SettingsPage(QWidget):
         for row in self._ding_rows:
             row.setVisible(ding)
         self.auto_row.setVisible(bool(chans))
+        self.refresh_notify_state()
+
+    def refresh_notify_state(self) -> None:
+        """「自动发送」这一行的说明跟着实际状态走：关闭 / 今日已推 / 今天还没推。"""
+        row = getattr(self, "auto_row", None)
+        if row is None:
+            return
+        if not self.auto_toggle.isChecked():
+            row.set_desc("已关闭：检查结束后不会自动发送；需要时到总览页点「发送通知」")
+            return
+        st = core.load_notify_state(self.cfg)
+        if st.get("last_date") == core.today_str():
+            t = str(st.get("last_time") or "")
+            src = core.NOTIFY_SOURCE_LABEL.get(str(st.get("last_source") or ""), "已推送")
+            row.set_desc(f"每天只自动推送一次；今日 {t} 已推送（{src}），"
+                         f"需要再发请点总览页的「发送通知」")
+            return
+        row.set_desc("每天只自动推送一次；今天还没推送，下次检查结束后会自动发送")
 
     def set_test_result(self, ok: bool, info: str) -> None:
         if ok is None:                       # 发送中

@@ -301,6 +301,61 @@ class WrapLabel(QLabel):
         self.updateGeometry()
 
 
+class ElideLabel(QLabel):
+    """单行省略标签：宽度不够时把尾巴换成「…」，而不是把整行撑宽。
+
+    QLabel 的 minimumSizeHint 等于整段文字宽度，遇到长路径（没有空格、
+    不能折行）会把整行卡片顶到窗口外面，窄窗口下右侧按钮直接被裁掉。
+    这里让最小宽度归零，按当前宽度自己算省略文本；完整内容放 tooltip。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = text or ""
+        # Preferred：正常时按全文宽度占位；空间不够时允许缩到 0（配合下面的
+        # minimumSizeHint），布局再按实际宽度算省略号
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        # 关键：按「全文」算自然宽度，而不是按当前已省略的文本算。
+        # 否则宽度为 0 时先被省略成空串，sizeHint 也变 0，布局永远不再给它空间
+        # （规则名会直接消失）。minimumSizeHint 为 0 保证空间不够时仍能收缩。
+        fm = QFontMetrics(self.font())
+        return QSize(fm.horizontalAdvance(self._full) + 4,
+                     super().sizeHint().height())
+
+    def setText(self, text: str) -> None:
+        self._full = text or ""
+        self._apply()
+        # 全文变长/变短后自然宽度也变了，必须让布局重算；否则游戏行换了一条
+        # 更长的说明时，标签仍按旧宽度省略
+        self.updateGeometry()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._apply()
+
+    def _apply(self) -> None:
+        w = self.width()
+        if w <= 8:
+            super().setText(self._full)
+            return
+        fm = QFontMetrics(self.font())
+        # 差几个像素也可能是「最后一个字被省略号顶掉」；这里留 2px 余量，
+        # 只有确实放不下才省略（省略宽度再留 2px 给省略号本身）
+        if fm.horizontalAdvance(self._full) <= w - 2:
+            super().setText(self._full)
+            return
+        super().setText(fm.elidedText(self._full, Qt.ElideRight, max(8, w - 4)))
+
+
 class Card(QFrame):
     """圆角面板。hover=True 时鼠标悬停会轻微提亮。"""
 
@@ -540,7 +595,7 @@ class ToggleSwitch(QWidget):
 
         d = rect.height() - 6
         x = 3 + self._pos * (rect.width() - d - 6)
-        painter.setBrush(qc("#FFFFFF", 0.98) if self._checked else qc(p.text, 0.75))
+        painter.setBrush(qc("#FBFCFE", 0.98) if self._checked else qc(p.text, 0.75))
         painter.drawEllipse(QRectF(x, 3, d, d))
         painter.end()
 
@@ -712,20 +767,25 @@ class SearchBox(QLineEdit):
 
 
 class StatTile(QWidget):
-    """数字 + 说明的小块。"""
+    """数字 + 说明的小块。
 
-    def __init__(self, value: str, label: str, color_key: str = "text", parent=None):
+    value_size：数值字号。纯数字统计用 22，「22:06:19」这类时间用 18 ——
+    同样字号下时间串会显得比「2」重得多，看起来像两个层级的重点。
+    """
+
+    def __init__(self, value: str, label: str, color_key: str = "text",
+                 parent=None, value_size: int = 22):
         super().__init__(parent)
         self.value_text = value
         self.label = label
         self.color_key = color_key
-        self.setMinimumHeight(62)
+        self.setMinimumHeight(66)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(2)
+        lay.setContentsMargins(15, 11, 15, 11)
+        lay.setSpacing(3)
         self.v = QLabel(value)
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(22)
+        f.setPixelSize(int(value_size))
         f.setWeight(QFont.DemiBold)
         self.v.setFont(f)
         self.l = QLabel(label)
@@ -883,7 +943,7 @@ class GameRow(QFrame):
         title_row.addStretch(1)
         mid.addLayout(title_row)
 
-        self.detail_lbl = QLabel()
+        self.detail_lbl = ElideLabel()
         fd = QFont("Microsoft YaHei UI")
         fd.setPixelSize(11)
         self.detail_lbl.setFont(fd)
@@ -1414,7 +1474,19 @@ class ThemedCombo(QPushButton):
 
     def _restyle(self) -> None:
         p = THEME.p
-        self.setText(self._map.get(self._key, ""))
+        label = self._map.get(self._key, "")
+        # 固定宽度的下拉：文字比框宽时不要硬裁（会出现半个汉字），
+        # 用省略号收尾，完整内容放 tooltip
+        fm = QFontMetrics(self.font())
+        avail = max(24, self.width() - 11 - 26)
+        shown = fm.elidedText(label, Qt.ElideRight, avail)
+        self.setText(shown)
+        if shown != label:
+            if not getattr(self, "_tip_base", None):
+                self._tip_base = self.toolTip()
+            self.setToolTip(label)
+        elif getattr(self, "_tip_base", None) is not None:
+            self.setToolTip(self._tip_base)
         self.setStyleSheet(
             f"QPushButton{{background:{rgba(p.text, 0.07)};border:1px solid {rgba(p.border, 0.13)};"
             f"border-radius:8px;color:{p.text_dim};font-family:'Microsoft YaHei UI';"
@@ -1729,12 +1801,12 @@ class SettingRow(Card):
         super().__init__(parent, padding=0)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(16, 13, 16, 13)
+        body.setContentsMargins(17, 14, 17, 14)
         body.setSpacing(10)
         self.lay.addLayout(body)
 
         line = QHBoxLayout()
-        line.setSpacing(13)
+        line.setSpacing(14)
         self.icon = None
         if icon:
             self.icon = Glyph(icon, 18, THEME.p.text_dim)
@@ -1766,7 +1838,7 @@ class SettingRow(Card):
 
         if content is not None:
             body.addWidget(content)
-        self.setMinimumHeight(58)
+        self.setMinimumHeight(64)
 
     def set_desc(self, text: str) -> None:
         self.desc_lbl.setText(text)
@@ -1790,7 +1862,7 @@ class SettingGroup(QLabel):
         f.setPixelSize(12)
         f.setWeight(QFont.DemiBold)
         self.setFont(f)
-        self.setContentsMargins(4, 8, 0, 0)
+        self.setContentsMargins(4, 12, 0, 2)
         tint(self, THEME.p.text_dim)
 
     def refresh_theme(self) -> None:

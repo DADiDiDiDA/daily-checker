@@ -268,6 +268,10 @@ class MainWindow(QWidget):
         self.last_result: dict | None = None
         self.check_worker = None
         self.notify_worker = None
+        # 当前这轮推送的来源与「系统通知是否已弹」：发送完成时据此记录
+        # 「今天已推送」以及来源文案
+        self._notify_source = "manual"
+        self._notify_win_sent = False
         self.tray: TrayIcon | None = None
         self._silent_check = start_hidden
         self._quitting = False
@@ -777,9 +781,12 @@ class MainWindow(QWidget):
         self.raise_()
         self.activateWindow()
 
-    def _notify(self, title: str, body: str) -> None:
+    def _notify(self, title: str, body: str) -> bool:
+        """弹系统通知。返回是否真的弹了：没有托盘时不算发过，别记进「今日已推送」。"""
         if self.tray is not None:
             self.tray.notify(title, body)
+            return True
+        return False
 
     def _set_autostart(self, on: bool) -> None:
         ok = autostart.set_enabled(bool(on), silent=True)
@@ -979,35 +986,54 @@ class MainWindow(QWidget):
         cancelled = bool(result.get("cancelled"))
         cli_mode = bool(cli.get("check") or cli.get("notify"))
         auto = bool((self.cfg.get("background") or {}).get("auto_notify", True))
+        chans = core.get_notify_channels(self.cfg)
+        # 每天只自动推送一次：今天已经推过（自动 / 手动 / 命令行都算）就不再发，
+        # 否则每 12 小时的定时检查会把同样的内容反复刷进群里。
+        already = core.notified_today(self.cfg)
 
-        if cli_mode:
-            # 命令行模式：只有 --notify 才发送，--check 纯检查不发通知
-            should_notify = bool(cli.get("notify")) and not cancelled
-        else:
-            # 手动检查、定时检查、后台检查一视同仁：按设置自动发送
-            should_notify = auto and not cancelled
-            if not self._silent_check:
-                msg = "检查完成"
-                if n_err or n_fail:
-                    msg += f"：异常 {n_err}、未完成 {n_fail}"
-                    miss = getattr(self.engine, "missing_programs", None) or {}
-                    if miss:
-                        msg += f"（{len(miss)} 款程序不存在）"
-                    elif getattr(self.engine, "missing_root_reason", ""):
-                        msg += "（未发现程序根目录）"
-                if n_susp:
-                    msg += f"、存疑 {n_susp}"
-                tail = ("　·　正在自动推送通知" if should_notify
-                        else ("　·　可点「发送通知」推送" if n_att or n_susp else "：一切正常"))
-                self.toast.show_text(msg + tail, ok=not (n_err or n_fail))
+        # 命令行 --notify 不受「今天已推送」限制；其余检查当天只自动发一次。
+        # 判定集中在 core.plan_notify，便于单独测各种组合。
+        should_notify, source = core.plan_notify(
+            cli_mode=cli_mode, cli_notify=bool(cli.get("notify")), auto=auto,
+            cancelled=cancelled, channels=chans, already_today=already)
+
+        if not cli_mode and not self._silent_check:
+            msg = "检查完成"
+            if n_err or n_fail:
+                msg += f"：异常 {n_err}、未完成 {n_fail}"
+                miss = getattr(self.engine, "missing_programs", None) or {}
+                if miss:
+                    msg += f"（{len(miss)} 款程序不存在）"
+                elif getattr(self.engine, "missing_root_reason", ""):
+                    msg += "（未发现程序根目录）"
+            if n_susp:
+                msg += f"、存疑 {n_susp}"
+            if should_notify:
+                tail = "　·　正在自动推送通知"
+            elif cancelled:
+                tail = ""
+            elif not chans:
+                tail = "　·　通知方式未开启"
+            elif auto and already:
+                tail = "　·　今日已推送过，需要再发请点「发送通知」"
+            elif not auto:
+                tail = "　·　自动推送已关闭，可点「发送通知」"
+            else:
+                tail = ("　·　可点「发送通知」推送" if n_att or n_susp else "：一切正常")
+            self.toast.show_text(msg + tail, ok=not (n_err or n_fail))
 
         if should_notify:
-            chans = core.get_notify_channels(self.cfg)
+            self._notify_source = source
+            self._notify_win_sent = False
             if "windows" in chans:
                 summary = self.engine.build_all_messages(result)[3][1]
-                self._notify("日常检查", summary)
+                self._notify_win_sent = self._notify("日常检查", summary)
             if "dingtalk" in chans:
-                self._send_notify_worker()
+                self._send_notify_worker(source)
+            elif self._notify_win_sent:
+                # 只开系统通知：没有 worker 回调来记状态，这里直接记
+                core.mark_notified(self.cfg, source, 1)
+        self._refresh_notify_ui()
 
         # 触发进程在等回执：不能在 --quit-after 时才回。带 --check 单发（没有
         # --quit-after）的转发进程以前等不到任何回执，会卡到 3600 秒超时。
@@ -1021,8 +1047,12 @@ class MainWindow(QWidget):
         self.toast.show_text("已请求停止，等待当前任务结束…")
 
     # ---------- 通知 ----------
-    def send_notify(self) -> None:
-        """手动发送：按设置里开启的通知方式推送（可多选）。"""
+    def send_notify(self, source: str = "manual") -> None:
+        """手动发送：按设置里开启的通知方式推送（可多选）。
+
+        source 用于记录「今天这条是谁发的」：手工点是 manual，命令行 --notify
+        转发过来是 cli。两者都计入「今天已推送」，当天定时检查不再自动重发。
+        """
         chans = core.get_notify_channels(self.cfg)
         if not chans:
             self.toast.show_text("通知已在设置里关闭", ok=False)
@@ -1033,6 +1063,8 @@ class MainWindow(QWidget):
         if not self.last_result:
             self.toast.show_text("还没有检查结果，先「开始检查」", ok=False)
             return
+        self._notify_source = source
+        self._notify_win_sent = False
         if "dingtalk" in chans:
             messages = self.engine.build_all_messages(self.last_result)
             if os.environ.get("DC_NO_PREVIEW") != "1":
@@ -1041,19 +1073,33 @@ class MainWindow(QWidget):
                     return          # 预览里取消：一条都不发（包括 Windows 通知）
         if "windows" in chans:
             summary = self.engine.build_all_messages(self.last_result)[3][1]
-            self._notify("日常检查", summary)
+            self._notify_win_sent = self._notify("日常检查", summary)
         if "dingtalk" in chans:
-            self._send_notify_worker()
-        elif "windows" in chans:
+            self._send_notify_worker(source)
+        elif self._notify_win_sent:
+            core.mark_notified(self.cfg, source, 1)
+            self._refresh_notify_ui()
             self.toast.show_text("已发送 Windows 系统通知")
+
+    def _refresh_notify_ui(self) -> None:
+        """推送状态（今天推没推、几点推的）变了：通知首页与设置页同步刷新。"""
+        for page, meth in (("page_home", "refresh_push_state"),
+                           ("page_settings", "refresh_notify_state")):
+            obj = getattr(self, page, None)
+            fn = getattr(obj, meth, None)
+            if fn is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
 
     def _cli_send_notify(self) -> None:
         """CLI 转发过来的纯 --notify：没结果/没渠道也要回执，别让触发进程干等。"""
-        self.send_notify()
+        self.send_notify(source="cli")
         if not (self.notify_worker and self.notify_worker.isRunning()):
             self._complete_cli_round()
 
-    def _send_notify_worker(self) -> None:
+    def _send_notify_worker(self, source: str = "manual") -> None:
         if not self.last_result:
             return
         if self.notify_worker and self.notify_worker.isRunning():
@@ -1062,6 +1108,10 @@ class MainWindow(QWidget):
         if self.tray is not None:
             self.tray.set_busy(True, "正在发送通知…")
         self.notify_worker = NotifyWorker(self.engine, messages)
+        # 来源与「系统通知是否已弹」挂在 worker 上，而不是窗口全局：
+        # 手动发送与检查后自动发送若前后脚发生，读全局变量会把来源记错
+        self.notify_worker.source = source
+        self.notify_worker.win_sent = bool(getattr(self, "_notify_win_sent", False))
         self.notify_worker.step.connect(
             lambda t: self.toast.show_text(f"正在发送：{t}"))
         self.notify_worker.done.connect(self._on_notify_done)
@@ -1071,6 +1121,14 @@ class MainWindow(QWidget):
         if self.tray is not None:
             self.tray.set_busy(False)
         good = ok == total
+        # 有任意一条发成功（或系统通知已经弹出），就算今天推送过了：
+        # 全失败则不记，后续检查还能自动重试，不至于整天一条都发不出去。
+        w = self.notify_worker
+        source = getattr(w, "source", None) or getattr(self, "_notify_source", "manual")
+        n_win = 1 if getattr(w, "win_sent", getattr(self, "_notify_win_sent", False)) else 0
+        if ok > 0 or n_win:
+            core.mark_notified(self.cfg, source, ok + n_win)
+            self._refresh_notify_ui()
         self.toast.show_text(f"钉钉通知发送完成：{ok}/{total}" + ("" if good else "（部分失败，检查配置）"),
                              ok=good)
         # 只在用户开启了系统通知时补充一条结果回执，别绕过「只留钉钉」的设置

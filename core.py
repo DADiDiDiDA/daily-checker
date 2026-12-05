@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.16"
+APP_VERSION = "1.7.17"
 
 # ==================== 监控配置 ====================
 
@@ -994,6 +994,109 @@ def save_config(cfg: dict) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, p)
+
+
+# ==================== 每日推送状态 ====================
+# 「每天只自动推送一次」需要知道今天推过没有。单独存一个小文件，而不是塞进
+# config.json：config 会被界面线程和检查线程整份改写，推送状态混在里面容易被
+# 旧快照覆盖；独立文件只管一件事，坏了删掉就恢复默认（当作今天没推过）。
+
+NOTIFY_STATE_NAME = "notify_state.json"
+_NOTIFY_LOCK = threading.RLock()
+
+# 推送来源：界面上要能说清「今天这条是谁发的」（标签用短词，塞得进胶囊）
+NOTIFY_SOURCE_LABEL = {
+    "auto": "自动",
+    "manual": "手动",
+    "cli": "命令行",
+}
+
+
+def data_root(cfg: dict) -> str:
+    """检测数据目录（与 error_detect_state.json 同处）。"""
+    d = str((cfg.get("check") or {}).get("cache_dir") or "").strip()
+    return os.path.normpath(d) if d else default_cache_root()
+
+
+def notify_state_path(cfg: dict) -> str:
+    return os.path.join(data_root(cfg), NOTIFY_STATE_NAME)
+
+
+def load_notify_state(cfg: dict) -> dict:
+    default = {"last_date": "", "last_time": "", "last_source": "", "last_count": 0}
+    try:
+        with open(notify_state_path(cfg), "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            return dict(default)
+        for k, v in default.items():
+            st.setdefault(k, v)
+        return st
+    except Exception:
+        # 文件不存在 / 写坏 / 无权限：都当作「今天没推过」，宁可多推一次，
+        # 也别因为一个坏文件把当天的通知彻底吞掉。
+        return dict(default)
+
+
+def today_str() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def notified_today(cfg: dict) -> bool:
+    return load_notify_state(cfg).get("last_date") == today_str()
+
+
+def mark_notified(cfg: dict, source: str = "manual", count: int = 0) -> dict:
+    """记录「今天已经推送过一次」。任何成功推送都要调用（自动 / 手动 / 命令行）。"""
+    st = {
+        "last_date": today_str(),
+        "last_time": time.strftime("%H:%M"),
+        "last_source": str(source or "manual"),
+        "last_count": int(count or 0),
+    }
+    with _NOTIFY_LOCK:
+        try:
+            os.makedirs(data_root(cfg), exist_ok=True)
+            p = notify_state_path(cfg)
+            tmp = "%s.%d.tmp" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        except Exception:
+            # 状态写不进去不能影响「通知已经发出去」这个事实；只是明天可能多推一次
+            pass
+    return st
+
+
+def notify_today_text(cfg: dict) -> str:
+    """界面用的一句话：今天推过就返回「今日 09:12 已推送」，否则空串。"""
+    st = load_notify_state(cfg)
+    if st.get("last_date") != today_str():
+        return ""
+    t = str(st.get("last_time") or "")
+    src = NOTIFY_SOURCE_LABEL.get(str(st.get("last_source") or ""), "")
+    return (f"今日 {t} 已推送" if t else "今日已推送") + (f"（{src}）" if src else "")
+
+
+def plan_notify(*, cli_mode: bool, cli_notify: bool, auto: bool,
+                cancelled: bool, channels, already_today: bool) -> Tuple[bool, str]:
+    """这一轮检查结束后要不要推送、来源标记是什么。
+
+    规则（与设置页文案一致）：
+    - 没有开启任何通知方式 → 不发（否则界面会说「正在推送」却什么都没发）
+    - 检查被中途停止 → 不发
+    - 命令行显式 --notify → 发，且不受「今天已推送」限制（用户明确要求）
+    - 其余（手动 / 定时 / 后台）→ 开关打开且今天还没推过才发
+    返回 (是否发送, 来源)；来源用于记录「今天这条是谁发的」。
+    """
+    source = "cli" if cli_mode else "auto"
+    if cancelled or not channels:
+        return False, source
+    if cli_mode:
+        return bool(cli_notify), "cli"
+    return (bool(auto) and not already_today), "auto"
 
 
 def rule_text_bare(rule: dict) -> str:
@@ -2006,11 +2109,8 @@ class Engine:
 
     # ---------- 状态文件（检测数据目录，默认在程序根目录） ----------
     def _cache_root(self) -> str:
-        return default_cache_root() if not self._cache_dir_override() \
-            else os.path.normpath(self._cache_dir_override())
-
-    def _cache_dir_override(self) -> str:
-        return str((self.cfg.get("check") or {}).get("cache_dir") or "").strip()
+        # 与推送状态共用同一个目录解析，避免两处规则不一致
+        return data_root(self.cfg)
 
     def _state_path(self) -> str:
         return os.path.join(self._cache_root(), "error_detect_state.json")

@@ -203,3 +203,33 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **自动同步**：`core.sync_discovered_programs(cfg)` 用 `_iter_program_dirs()`（深度、排除、`_has_hit_subdir()` 容器判定，20000 目录上限）找程序；名字走 `resolve_folder_name()`。只在 `MainWindow.start_check()` 与保存「扫描目录」后调用，**不要**塞进 `_reload_games()`（会递归）。
 - **移除 / 恢复**：`check.removed_games` 是 `{名字: 原目录}`（早期的列表格式由 `_removed_raw()` 兼容）。移除内置只记名；移除自定义同时删 `custom_games` 但保留目录以便恢复。`sync_discovered_programs()` 跳过 removed 里的名字——这是「手动删除」不被自动同步推翻的关键。`restore_game()` 对自定义程序会用记下的目录重新 `add_game()`。
 - **界面**：`GameRuleRow.missing` 控制标红 + 「程序不存在」小标签；`GameRulesView.restore_btn` 仅在 `get_removed_games()` 非空时显示。`_on_check_finished()` 只在缺失集合变化时重建程序页，避免每轮丢滚动位置。
+
+## 15. v1.7.17 补记：每日首次自动推送 / 手动按钮 / 界面收口
+
+- **推送状态单独一个文件**：`core.notify_state_path()` → `<数据目录>/notify_state.json`，
+  内容 `{last_date, last_time, last_source, last_count}`。不塞进 `config.json` 的原因：
+  config 会被界面线程和检查线程整份改写，状态混在里面容易被旧快照覆盖；独立文件坏了
+  删掉即恢复（`load_notify_state` 对损坏/缺失一律返回「今天没推过」，宁可多推一次，
+  也不要因为坏文件把当天通知吞掉）。写入走 `_NOTIFY_LOCK` + 按 pid 命名临时文件 + 原子替换。
+- **判定集中在 `core.plan_notify()`**：`(cli_mode, cli_notify, auto, cancelled, channels,
+  already_today) → (send, source)`。规则：没开渠道 / 被停止 → 不发；命令行显式 `--notify`
+  → 发且不受「今天已推过」限制（来源 `cli`）；其余 → 开关打开且今天没推过才发（来源 `auto`）。
+  `_on_check_finished` 只调它，别再把条件散在 UI 里。
+- **记账时机**：`mark_notified()` 只在「真的发出去了」时调用——
+  - 钉钉：`NotifyWorker.done(ok, total)` 里 `ok > 0` 才记（全失败留机会给下一次检查重试）；
+  - 系统通知：`_notify()` 返回是否真的弹出（没有托盘 = 没发），`_notify_win_sent` 控制；
+  - 手动按钮与命令行都走 `send_notify(source=...)`，来源写进状态，界面据此显示「（手动）/（命令行）」。
+- **界面**：首页右侧「发送通知」改为 `#tonal`（描边 + 字重，和主按钮区分）；今天推过时
+  旁边出现 `QLabel#pushState` 胶囊「今日 09:12 已推送（自动）」。设置页该行改名
+  「每天首次检查后自动发送」，说明随 关闭 / 今日已推 / 今天未推 三态变化。
+- **窄窗口适配**（1020x660 是实际最小尺寸）：新增 `widgets.ElideLabel`（`minimumSizeHint`
+  宽度为 0，按实际宽度算省略号，完整内容进 tooltip），替换游戏行副标题、规则名、规则全文；
+  `ThemedCombo` 文字超宽改为省略号而不是硬裁半个汉字；「程序不存在」胶囊从游戏名后面
+  挪到规则说明行。此前 1020 宽时游戏列表与两个规则页会横向溢出、右侧按钮被裁掉。
+- **浅色主题不再用纯白**：`Palette.surface()` 浅色返回卡片色；亚克力 / Miuix 浅色的
+  card 改为 `#FCFDFF` / `#FCFCFD`，莫奈改 `#FEFBFF`；开关滑块 `#FBFCFE`。
+- **测试脚本必须隔离推送状态**：截图 / 审计会真的跑一轮检查，`_shot_pages.py`、
+  `_audit_layout.py`、`_audit_buttons.py`、`_shot_settings_general.py` 都把
+  `core.data_root` 指到临时目录，否则会在真实数据目录里写「今天已推送」。
+- 回归：`_test/verify_dc_v1717.py`（状态文件 12 项 + `plan_notify` 10 组合 + 界面 15 项 +
+  最小窗口 5 页无横向裁切）；`_audit_buttons` 全过、布局审计 1180x760 与 1020x660 均 0 越界。
