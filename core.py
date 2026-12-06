@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.17"
+APP_VERSION = "1.7.18"
 
 # ==================== 监控配置 ====================
 
@@ -844,10 +844,11 @@ def load_config() -> dict:
                   "log_threshold_check": True,   # 是否启用日志体积阈值（存疑）检查
                   "streak_check": True,          # 是否统计 / 展示无错天数
                   "log_folder_check": True,      # 是否启用根目录日志文件夹判定
-                  # 某款游戏的「自动化程序目录」不存在（程序被删 / 盘没挂上 / 目录改名）时，
-                  # 把这**一款**判为失败并在通知里写「程序不存在」，其余程序照常检查。
-                  # 关掉则按日志目录照常判断（目录不在，日志自然也没有，结果一样但没提示）。
-                  "fail_on_missing_program": True,
+                  # 某款游戏的「自动化程序目录」不存在（程序被删 / 目录改名）时，
+                  # 直接从检查清单移除（记录在 removed_games，可恢复）；盘符没挂上 /
+                  # 扫描根目录打不开时不删（环境问题，见 missing_program_guard）。
+                  # 关掉则只标红保留、本轮跳过不判失败。
+                  "prune_missing_program": True,
                   # 用户手动从程序检查规则页移除的程序（含内置）。移除的内置程序记在这里，
                   # 不会被「自动更新扫描文件夹下的程序」重新加回来。
                   "removed_games": [],
@@ -874,12 +875,13 @@ def load_config() -> dict:
                 continue
             else:
                 cfg[k] = v
-        # v1.7.16 迁移必须看「磁盘上写了什么」：默认值里已经有新键，
-        # 合并后再判断会把老配置里关掉的 False 覆盖成默认 True。
-        if ("fail_on_missing_root" in stored_ck
-                and "fail_on_missing_program" not in stored_ck):
-            cfg["check"]["fail_on_missing_program"] = bool(
-                stored_ck.get("fail_on_missing_root"))
+        # v1.7.18 迁移必须看「磁盘上写了什么」：默认值里已经有新键，合并后再判断
+        # 会把老配置里明确关掉的 False 覆盖成默认 True —— 那等于替用户决定自动删程序。
+        if "prune_missing_program" not in stored_ck:
+            for legacy in ("fail_on_missing_program", "fail_on_missing_root"):
+                if legacy in stored_ck:
+                    cfg["check"]["prune_missing_program"] = bool(stored_ck.get(legacy))
+                    break
     except FileNotFoundError:
         pass
     except Exception:
@@ -896,16 +898,21 @@ def load_config() -> dict:
 
 
 def _migrate_missing_program(cfg: dict) -> None:
-    """v1.7.16：fail_on_missing_root（扫描根目录全缺 → 整轮判失败）改成逐程序判定。
+    """程序目录不存在时的处理：判失败 → 自动移除（v1.7.18）。
 
-    老配置里的开关值直接继承过来：关掉过的人升级后仍然关着，不会被悄悄打开。
-    旧键删掉，免得以后两处判断打架。
+    v1.7.15 用过 fail_on_missing_root（扫描根目录全缺 → 整轮判失败），v1.7.16
+    改成逐程序的 fail_on_missing_program，两者都只是让这一款每轮报红。v1.7.18
+    改成「自动移除」：老配置里开着这个行为（True 或缺省）的，升级后就是自动
+    移除；明确关掉过的保持关着，由用户自己决定什么时候清清单。
     """
     ck = cfg.get("check")
     if not isinstance(ck, dict):
         return
-    if "fail_on_missing_program" not in ck and "fail_on_missing_root" in ck:
-        ck["fail_on_missing_program"] = bool(ck.get("fail_on_missing_root"))
+    if "prune_missing_program" not in ck:
+        legacy = ck.get("fail_on_missing_program",
+                        ck.get("fail_on_missing_root", True))
+        ck["prune_missing_program"] = bool(legacy)
+    ck.pop("fail_on_missing_program", None)
     ck.pop("fail_on_missing_root", None)
 
 
@@ -1660,13 +1667,51 @@ def get_scan_dirs(cfg: dict) -> List[str]:
     return out
 
 
-def fail_on_missing_program(cfg: dict) -> bool:
-    """自动化程序目录不存在时，是否把这一款判为失败（默认开）。"""
+def prune_missing_program(cfg: dict) -> bool:
+    """程序目录不存在时，是否把它从检查清单里自动移除（默认开）。
+
+    以前是「判定失败」：这类程序每轮报红、每轮在通知里写一次「程序不存在」，
+    用户还得自己点移除，等于没处理。现在改成直接清理清单 —— 移除记录写进
+    check.removed_games（程序检查规则页能「恢复已移除」），程序装回来也能找回。
+    """
     ck = cfg.get("check") or {}
-    if "fail_on_missing_program" in ck:
-        return bool(ck.get("fail_on_missing_program"))
-    # 兼容 v1.7.15 的旧键（扫描根目录全缺 → 整轮判失败）
-    return bool(ck.get("fail_on_missing_root", True))
+    if "prune_missing_program" in ck:
+        return bool(ck.get("prune_missing_program"))
+    # 兼容两代旧键（v1.7.15 的 fail_on_missing_root / v1.7.16 的 fail_on_missing_program）
+    return bool(ck.get("fail_on_missing_program", ck.get("fail_on_missing_root", True)))
+
+
+def _drive_alive(path: str) -> bool:
+    """path 所在盘符（或 UNC 根）当前能否访问。
+
+    盘没挂上时整盘程序都会「目录不存在」，这时候照清单删一遍等于把用户的
+    配置全清了。只有盘符本身还能打开，才认为「这一款是真的没了」。
+    """
+    p = str(path or "").strip()
+    if not p:
+        return True
+    try:
+        p = os.path.abspath(p)
+    except Exception:
+        return True
+    drive, _rest = os.path.splitdrive(p)
+    root = (drive + os.sep) if drive else os.sep
+    try:
+        return os.path.isdir(root)
+    except Exception:
+        return False
+
+
+def missing_program_guard(cfg: dict) -> str:
+    """自动移除前的环境检查：返回非空说明这一轮不能删（原因）。
+
+    扫描根目录一个都打不开（盘符变了 / 盘没挂上 / 权限掉了）时，几乎所有程序
+    都会「不存在」，这种环境问题绝不能触发清理。
+    """
+    roots = [str(d) for d in get_scan_dirs(cfg) if str(d).strip()]
+    if roots and not any(os.path.isdir(d) for d in roots):
+        return "未发现自动化程序根目录：" + "、".join(roots)
+    return ""
 
 
 def program_missing(folder: str) -> bool:
@@ -2106,6 +2151,10 @@ class Engine:
         self.missing_root_reason = ""
         # 上一轮「程序目录不存在」的程序名 → 目录（通知里写「程序不存在」，页面标红）
         self.missing_programs: Dict[str, str] = {}
+        # 其中：pruned 是本轮已自动从清单移除的；skipped_missing 是环境问题
+        # （盘符没挂上 / 根目录找不到）跳过、没敢删的
+        self.pruned: List[str] = []
+        self.skipped_missing: Dict[str, str] = {}
 
     # ---------- 状态文件（检测数据目录，默认在程序根目录） ----------
     def _cache_root(self) -> str:
@@ -2318,16 +2367,17 @@ class Engine:
         return folders
 
     @staticmethod
-    def _mark_missing_program(it: Game, path: str = "") -> None:
-        """程序目录不存在时的统一结果：这一款判失败，说明写清原因与处理办法。
+    def _mark_missing_program(it: Game, path: str = "", note: str = "") -> None:
+        """程序目录不存在时的统一展示：标清原因，不算「日常没做完」。
 
-        无错天数故意不动：程序临时被挪走 / 盘没挂上不该把攒了几十天的连续无错
-        直接清零，程序回来再照常统计。
+        真正的清单清理在 run_check 里做（整轮检查才够判断盘符是否可用）；
+        单款重扫只标状态，不动配置，免得用户正在改规则时清单被清掉。
+        无错天数故意不动：程序临时被挪走 / 盘没挂上不该把攒了几十天的连续
+        无错直接清零，程序回来再照常统计。
         """
         where = str(path or it.program_dir or it.folder or "").strip()
-        it.daily = "failed"
-        it.detail = (f"程序不存在：{where}"
-                     "（请到「判定规则 → 程序检查规则」页移除这款程序）")
+        it.daily = "unknown"
+        it.detail = f"程序不存在：{where}" + (f"（{note}）" if note else "")
         it.files_scanned = 0
         it.log_size = 0
         it.suspicious = False
@@ -2340,7 +2390,7 @@ class Engine:
         # 程序目录是否存在，每款都当场核一遍：单款重扫（改规则 / 加游戏）也走这里，
         # 不能只靠 run_check 开头那次判断。
         it.program_exists = not program_missing(it.program_dir or it.folder)
-        if not it.program_exists and fail_on_missing_program(self.cfg):
+        if not it.program_exists:
             self._mark_missing_program(it)
             return
         rule = rule_of(self.cfg, it.name)
@@ -2478,18 +2528,18 @@ class Engine:
         success: List[str] = []
         suspicious: Dict[str, int] = {}
 
-        # 「程序不存在时判定失败」：某款程序的自动化程序目录不存在（程序被删 /
-        # 盘没挂上 / 目录改名）时，只把这**一款**判为失败并在通知里写「程序不存在」，
-        # 其余程序照常检查。用户可以到「程序检查规则」页把它移除（缺的会标红）。
-        # 关掉这个选项就退回旧行为：按日志目录照常判断（目录不在，日志自然也找不到）。
-        check_missing = fail_on_missing_program(self.cfg)
-        # 扫描根目录一个都找不到时仍给一条提示（不再整轮判失败）：这时绝大多数
-        # 程序目录都会「不存在」，逐款判定会给出具体名单，提示只是帮忙定位盘符问题。
-        roots = [str(d) for d in get_scan_dirs(self.cfg) if str(d).strip()]
-        alive = [d for d in roots if os.path.isdir(d)]
+        # 「程序不存在时自动移除」：自动化的程序目录找不到（程序被删 / 目录改名），
+        # 说明这款已经没得跑了 —— 留在清单里只会每轮报红，直接从检查清单移除
+        # （写进 check.removed_games，可在「判定规则 → 程序检查规则」页恢复）。
+        # 但盘符整个没挂上 / 扫描根目录全打不开时绝不能删：那是环境问题，
+        # 照着清单删一遍等于把用户的配置清空。这种情况一律跳过，只提示。
+        prune = prune_missing_program(self.cfg)
+        guard = missing_program_guard(self.cfg)
+        self.pruned: List[str] = []
+        self.skipped_missing: Dict[str, str] = {}
+        # 根目录全缺时给一条提示（不再整轮判失败），帮忙定位盘符问题
         self.missing_root_reason = (
-            "未发现自动化程序根目录：" + "、".join(roots)
-            + "（检查盘符或「扫描目录」）" if roots and not alive else "")
+            guard + "（检查盘符或「扫描目录」）" if guard else "")
         self.missing_programs: Dict[str, str] = {}
 
         for i, it in enumerate(games):
@@ -2497,15 +2547,23 @@ class Engine:
                 break
             if it.excluded:
                 continue                    # 排除的不扫描、不计入成败
-            if check_missing and not it.program_exists:
-                self._mark_missing_program(it)
-                self.missing_programs[it.name] = (it.program_dir or it.folder or "").strip()
+            if not it.program_exists:
+                name = it.name
+                where = (it.program_dir or it.folder or "").strip()
+                self.missing_programs[name] = where
+                if prune and not guard and _drive_alive(where):
+                    self.pruned.append(name)
+                    self._mark_missing_program(
+                        it, note="已自动从检查清单移除，可在「程序检查规则」页恢复")
+                else:
+                    self.skipped_missing[name] = where
+                    why = guard or f"盘符不可用 {where}"
+                    self._mark_missing_program(it, note=f"本轮跳过未移除：{why}")
                 if on_item:
                     on_item(it)
                 if on_progress:
-                    on_progress(i + 1, total, it.name)
-                failed.append(it.name)
-                continue
+                    on_progress(i + 1, total, name)
+                continue                    # 既不算完成也不算失败
             self.scan_item(it)
             if on_item:
                 on_item(it)
@@ -2563,6 +2621,9 @@ class Engine:
             "suspicious": suspicious,
             "folder_errors": error_found,
             "error_scan_status": error_scan_status,
+            # 程序不存在：pruned = 本轮已从清单移除；skipped_missing = 环境问题没敢删
+            "pruned": list(self.pruned),
+            "skipped_missing": dict(self.skipped_missing),
         }
 
     def _maawork_dirs(self) -> List[str]:
@@ -2623,6 +2684,30 @@ class Engine:
             return "⚠️ 存疑：" + "、".join(self.sort_by_order(suspicious.keys()))
         return "✅ 未发现存疑"
 
+    def _missing_note_lines(self) -> List[str]:
+        """程序不存在时的通知片段：已自动移除的与跳过没删的分开写。
+
+        自动移除必须让用户知道清单变了（还能恢复），否则第二天发现少了一款
+        会以为是程序出错；跳过要说清为什么这轮没删（盘符没挂上 / 根目录打不开），
+        免得用户以为被偷偷清掉了。
+        """
+        miss = self.missing_programs or {}
+        if not miss:
+            return []
+        pruned = [g for g in self.sort_by_order(self.pruned) if g in miss]
+        pruned_set = set(pruned)
+        skipped = [g for g in self.sort_by_order(list(miss)) if g not in pruned_set]
+        out: List[str] = []
+        if pruned:
+            out += ["", f"🧹 已自动移除 {len(pruned)} 款程序（目录不存在，"
+                        "可在「判定规则 → 程序检查规则」页恢复）："]
+            out += [f"  · {g} — {miss[g]}" for g in pruned]
+        if skipped:
+            out += ["", f"⚠️ 程序不存在（{len(skipped)} 个，本轮跳过未移除；"
+                        "盘符恢复后会继续检查）："]
+            out += [f"  · {g} — {miss[g]}" for g in skipped]
+        return out
+
     def build_daily_message(self, success: List[str], failed: List[str]) -> str:
         success = self.sort_by_order(success)
         failed = self.sort_by_order(failed)
@@ -2630,21 +2715,20 @@ class Engine:
         lines: List[str] = []
         if not failed:
             lines.append(f"✅ 所有游戏日常已完成！（共 {total} 款）")
+            if self.missing_root_reason:
+                # 全都「完成」也可能是根目录没扫到：这句必须带上，否则群里只看到一片绿
+                lines.append("  " + self.missing_root_reason)
             lines.append("【已完成】")
             lines += [f"  ✓ {g}" for g in success]
+            lines += self._missing_note_lines()
         else:
-            miss = getattr(self, "missing_programs", None) or {}
+            miss = self.missing_programs or {}
             lines.append(f"❌ 失败游戏 {len(failed)} 个：")
-            if getattr(self, "missing_root_reason", ""):
+            if self.missing_root_reason:
                 lines.append("  " + self.missing_root_reason)
             lines += [f"  ✗ {g}" + ("（程序不存在）" if g in miss else "")
                       for g in failed]
-            if miss:
-                # 单独列一段：程序不存在不是「日常没做完」，而是清单该清理了
-                lines += ["", f"⚠️ 程序不存在（{len(miss)} 个，请到"
-                              "「判定规则 → 程序检查规则」页移除对应程序）："]
-                lines += [f"  · {g} — {miss[g]}"
-                          for g in self.sort_by_order(list(miss))]
+            lines += self._missing_note_lines()
             if success:
                 lines += ["", f"✅ 成功游戏 {len(success)} 个："]
                 lines += [f"  ✓ {g}" for g in success]
@@ -2663,19 +2747,15 @@ class Engine:
             lines.append("✅ 未发现异常")
         lines.append("")
         if failed:
-            miss = getattr(self, "missing_programs", None) or {}
+            miss = self.missing_programs or {}
             lines.append(f"❌ 日常未完成（{len(failed)} 个）：")
-            if getattr(self, "missing_root_reason", ""):
+            if self.missing_root_reason:
                 lines.append("  " + self.missing_root_reason)
             lines += [f"  ✗ {g}" + ("（程序不存在）" if g in miss else "")
                       for g in failed]
-            if miss:
-                lines += ["", f"⚠️ 程序不存在（{len(miss)} 个，请到"
-                              "「判定规则 → 程序检查规则」页移除对应程序）："]
-                lines += [f"  · {g} — {miss[g]}"
-                          for g in self.sort_by_order(list(miss))]
         else:
             lines.append("✅ 所有游戏日常已完成")
+        lines += self._missing_note_lines()
         lines.append("")
         if suspicious:
             lines.append("⚠️ 存疑：" + "、".join(self.sort_by_order(suspicious.keys())))

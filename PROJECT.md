@@ -233,3 +233,30 @@ python app.py --check            # 命令行跑一轮，不发通知
   `core.data_root` 指到临时目录，否则会在真实数据目录里写「今天已推送」。
 - 回归：`_test/verify_dc_v1717.py`（状态文件 12 项 + `plan_notify` 10 组合 + 界面 15 项 +
   最小窗口 5 页无横向裁切）；`_audit_buttons` 全过、布局审计 1180x760 与 1020x660 均 0 越界。
+
+## 16. v1.7.18 补记：程序不存在改为自动移除 / 退出前 flush 输入框
+
+- **第 14 节的行为已被本次替换**：`fail_on_missing_program`（判失败）→
+  `prune_missing_program`（自动从清单移除，默认 `True`）。判定入口 `core.prune_missing_program()`；
+  `load_config()` 里**在合并 stored 之前**看磁盘上的 `prune_missing_program`，
+  没有就依次回退 `fail_on_missing_program` → `fail_on_missing_root`，所以老配置里
+  明确关掉过的保持关着；`_migrate_missing_program()` 负责写新键并删掉两代旧键。
+- **引擎只判定、不改配置**：`run_check()` 把该删的名字放进 `result["pruned"]`，把
+  环境问题跳过的放进 `result["skipped_missing"]`；真正 `core.remove_game()` + 写盘 +
+  重建列表在 `MainWindow._on_check_finished()` 里做（主线程，UI 与配置一起变）。
+  这样单款重扫（`scan_item()`）永远不会顺手清清单 —— 用户正在改规则时清单被删最难解释。
+- **两道安全护栏**（缺一个就会出现「盘没挂上 → 整份清单被清空」）：
+  - `core.missing_program_guard(cfg)`：配了扫描根目录但一个都打不开 → 整轮不删；
+  - `core._drive_alive(path)`：这一款所在盘符不可用 → 单个不删。
+  两者命中都走「本轮跳过未移除」，通知里单列并说明原因。
+- **通知**：`Engine.pruned` / `Engine.skipped_missing` 与 `missing_programs` 一起喂给
+  `Engine._missing_note_lines()`，分成「🧹 已自动移除」与「⚠️ 程序不存在（本轮跳过未移除）」两段；
+  「全部完成」分支也要带上 `missing_root_reason`（否则群里只看到一片绿，其实是根目录没扫到）。
+- **退出前 flush**：`SettingsPage._commit_ding/_commit_cache`、`FolderMapView._commit_log_folders`
+  只写 cfg 不发信号；`MainWindow._flush_live_edits()` 在 `_shutdown()` 里 `_save_cfg()` 之前调用。
+  这些框只在 `editingFinished` 保存，敲完直接关窗口（或托盘退出）焦点没离开就丢了。
+  新增输入框请照这个模式补 `flush_edits()`。
+- 回归：`_test/verify_dc_v1718.py`（17 项：端到端移除与恢复、环境问题不删、三处 flush）；
+  `_test/verify_dc_programs.py` 按新语义重写（69 项，含内置程序必须用 `removed_games` 隔离，
+  否则真机上少装的那一款会让「本轮移除」计数随机变）；`verify_dc_v173` 的
+  「真实结果接管」改用真实存在的空目录（目录不存在现在不算失败）。

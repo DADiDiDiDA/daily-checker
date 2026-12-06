@@ -867,8 +867,9 @@ class GameRulesView(QWidget):
             "没在下拉里选过规则的「未设定」游戏排最前，先用规则库里标的默认规则；"
             "选一条规则（选默认规则也算）后就固定用它。"
             "扫描目录里新出现的自动化程序会自动加进这个清单（只新增，不删除）；"
-            "程序目录已经找不到的会标红「程序不存在」，每轮都会被判未完成，"
-            "不打算再用就点这行的「移除」，移除后可以用右上角「恢复已移除」加回来。"
+            "程序目录已经找不到的会标红「程序不存在」，下一轮检查时按设置里的"
+            "「程序不存在时自动移除」处理（开=直接从这里移除，关=只标红不动清单）；"
+            "手动移除的程序可以用右上角「恢复已移除」加回来。"
             "上方可以改行排序，默认把「未配置」的游戏排最前；"
             "下方开关控制日志阈值检查是否启用；超过阈值的自动化程序日志会列入关注列表，"
             "每行可以单独改自己的上限。",
@@ -1122,12 +1123,22 @@ class FolderMapView(QWidget):
             grid.addWidget(b, i // 2, i % 2, Qt.AlignLeft)
 
     def _save_log_folders(self, *_):
-        ck = self.cfg.setdefault("check", {})
-        ck["log_folder_check"] = self.lf_toggle.isChecked()
-        core.set_log_folders(self.cfg, self.lf_edit.text())
+        self._commit_log_folders()
         self.lf_edit.setText("，".join(core.get_log_folders(self.cfg)))
         self.lf_edit.setEnabled(self.lf_toggle.isChecked())
         self.log_folders_changed.emit()
+
+    def _commit_log_folders(self) -> None:
+        ck = self.cfg.setdefault("check", {})
+        ck["log_folder_check"] = self.lf_toggle.isChecked()
+        core.set_log_folders(self.cfg, self.lf_edit.text())
+
+    def flush_edits(self) -> None:
+        """退出前提交还没失焦的「日志文件夹」输入框（同 SettingsPage.flush_edits）。"""
+        try:
+            self._commit_log_folders()
+        except Exception:
+            pass
 
     def refresh(self, cfg: dict | None = None) -> None:
         if cfg is not None:
@@ -1306,11 +1317,14 @@ class DashboardView(QWidget):
     def refresh_push_state(self) -> None:
         """刷新「今日已推送」胶囊。推过才有内容，没推过整个标签隐藏。"""
         txt = core.notify_today_text(self._cfg) if self._cfg else ""
-        self.push_state.setText(txt)
-        self.push_state.setVisible(bool(txt))
-        self.push_state.setToolTip(
-            "今天已经推送过一次：自动、手动、命令行 --notify 都算；"
-            "当天后续检查不会再自动发送" if txt else "")
+        # 主窗口每分钟对一次日期（跨天要自动收起胶囊），文案没变就别动控件
+        if self.push_state.text() != txt:
+            self.push_state.setText(txt)
+            self.push_state.setToolTip(
+                "今天已经推送过一次：自动、手动、命令行 --notify 都算；"
+                "当天后续检查不会再自动发送" if txt else "")
+        if bool(txt) == self.push_state.isHidden():
+            self.push_state.setVisible(bool(txt))
 
     def set_summary_sort(self, mode: str) -> None:
         if mode in dict(core.SUMMARY_SORTS):
@@ -2826,7 +2840,8 @@ class SettingsPage(QWidget):
         self.test_lbl.setText(("✅ 测试消息已发送，去群里看看" if ok
                                else f"❌ 发送失败：{info}") if info else "")
 
-    def _save_ding(self, *_):
+    def _commit_ding(self) -> None:
+        """把通知设置从控件写进 cfg（不发信号、不刷新界面）。"""
         ding = self.cfg.setdefault("dingtalk", {})
         chans = [c for c, on in (("dingtalk", self.ding_toggle.isChecked()),
                                  ("windows", self.win_toggle.isChecked())) if on]
@@ -2836,6 +2851,9 @@ class SettingsPage(QWidget):
         ding["webhook"] = self.webhook_edit.text().strip()
         ding["secret"] = self.secret_edit.text().strip()
         self.cfg.setdefault("background", {})["auto_notify"] = self.auto_toggle.isChecked()
+
+    def _save_ding(self, *_):
+        self._commit_ding()
         self._update_ding_visible()
         self.config_changed.emit()
 
@@ -2869,16 +2887,16 @@ class SettingsPage(QWidget):
                                   self._scan_desc(), scan_btn)
         self.scan_row.setToolTip("可以加多个根目录（比如别的盘），也可以排除其中的子目录")
 
-        # 某款程序的自动化程序目录不存在（程序被删 / 盘没挂上 / 目录改名）时，
-        # 只把这一款判为失败并在通知里写「程序不存在」，其余程序照常检查。
-        self.miss_toggle = ToggleSwitch(core.fail_on_missing_program(self.cfg))
+        # 某款程序的自动化程序目录不存在（程序被删 / 目录改名）时自动清理清单，
+        # 而不是每轮报一次红：这类程序留着只会一直挂在「未完成」里。
+        self.miss_toggle = ToggleSwitch(core.prune_missing_program(self.cfg))
         self.miss_toggle.toggled.connect(self._save_check)
         self.miss_row = self._row(
-            lay, "warning", "程序不存在时判定失败",
-            "某款游戏的「自动化程序目录」找不到时（程序被删 / 盘没挂上 / 目录改名），"
-            "这一款直接判失败，通知里写「程序不存在」，其余程序照常检查；"
-            "这类程序在「程序检查规则」页会标红，不打算再用的点「移除」即可。"
-            "关掉则按日志目录照常判断（目录不在，日志自然也找不到）",
+            lay, "delete", "程序不存在时自动移除",
+            "某款游戏的「自动化程序目录」找不到时（程序被删 / 目录改名），"
+            "下一轮检查直接把它从清单移除，通知里会列出被移除的程序，"
+            "可在「程序检查规则」页恢复；关掉则只标红保留、本轮跳过不判失败。"
+            "盘符没挂上或扫描根目录打不开时不会移除。",
             self.miss_toggle)
 
         excluded = core.get_excluded(self.cfg)
@@ -2911,7 +2929,7 @@ class SettingsPage(QWidget):
         self.streak_toggle.setChecked(core.streak_check_enabled(self.cfg))
         self.streak_toggle.blockSignals(False)
         self.miss_toggle.blockSignals(True)
-        self.miss_toggle.setChecked(core.fail_on_missing_program(self.cfg))
+        self.miss_toggle.setChecked(core.prune_missing_program(self.cfg))
         self.miss_toggle.blockSignals(False)
         excluded = core.get_excluded(self.cfg)
         self.excl_row.set_desc("、".join(excluded) if excluded
@@ -2924,15 +2942,33 @@ class SettingsPage(QWidget):
     def _save_check(self, *_):
         ck = self.cfg.setdefault("check", {})
         ck["streak_check"] = self.streak_toggle.isChecked()
-        ck["fail_on_missing_program"] = self.miss_toggle.isChecked()
+        ck["prune_missing_program"] = self.miss_toggle.isChecked()
         self.config_changed.emit()
 
-    def _save_cache(self, *_):
+    def _commit_cache(self) -> None:
+        """把「检测数据目录」写进 cfg（只认绝对路径，其余按默认目录）。"""
         ck = self.cfg.setdefault("check", {})
         text = self.cache_edit.text().strip()
         ck["cache_dir"] = text if text and os.path.isabs(text) else ""
-        self.cache_edit.setText(ck["cache_dir"] or core.default_cache_root())
+
+    def _save_cache(self, *_):
+        self._commit_cache()
+        self.cache_edit.setText((self.cfg.get("check") or {}).get("cache_dir")
+                               or core.default_cache_root())
         self.config_changed.emit()
+
+    def flush_edits(self) -> None:
+        """退出前把输入框里还没提交（没失焦）的文本落进 cfg。
+
+        文本框只在 editingFinished 保存：用户敲完直接点关闭 / 从托盘退出，
+        焦点没离开就退出了，edit 里的内容会丢。这里只写 cfg、不发信号，
+        由调用方统一 save_config，免得多写一次盘。
+        """
+        for fn in (self._commit_ding, self._commit_cache):
+            try:
+                fn()
+            except Exception:
+                pass
 
     # ---------- 关于 ----------
     def _build_about(self, lay: QVBoxLayout) -> None:

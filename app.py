@@ -288,6 +288,14 @@ class MainWindow(QWidget):
         self._bg_timer.setSingleShot(True)
         self._bg_timer.timeout.connect(self._rebuild_backdrop)
 
+        # 跨天刷新：胶囊「今日 09:12 已推送」只对当天有效。窗口长时间开着
+        # （关到托盘）跨过 0 点后如果不刷新，用户会误以为今天已经推过而
+        # 不再手动补发。每分钟对一次日期，代价只是读一个小 json。
+        self._push_timer = QTimer(self)
+        self._push_timer.setInterval(60_000)
+        self._push_timer.timeout.connect(self._refresh_notify_ui)
+        self._push_timer.start()
+
         self.setWindowTitle(core.APP_NAME)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowMinMaxButtonsHint)
         if os.environ.get("AM_TOPMOST") == "1":
@@ -799,6 +807,24 @@ class MainWindow(QWidget):
         self.toast.show_text("已设置为开机后台启动" if (on and ok) else
                              ("已取消开机启动" if not on else "设置开机启动失败"))
 
+    def _flush_live_edits(self) -> None:
+        """退出前收一下还在输入框里、没来得及失焦的文本。
+
+        钉钉 webhook / 密钥 / 检测数据目录 / 日志文件夹都只在 editingFinished
+        保存：敲完直接关窗口或从托盘退出，焦点没离开，改动就丢了。
+        """
+        objs = [getattr(self, "page_settings", None)]
+        mp = getattr(self, "page_methods", None)
+        if mp is not None:
+            objs.append(getattr(mp, "folder", None))
+        for obj in objs:
+            fn = getattr(obj, "flush_edits", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
     def _shutdown(self) -> None:
         """统一退出入口：先取消并等待所有后台线程，再保存配置退出。
 
@@ -826,6 +852,7 @@ class MainWindow(QWidget):
         finally:
             # 保存失败不能阻断退出，否则下次退出因 _shutting_down 直接 return
             try:
+                self._flush_live_edits()
                 self._save_cfg()
             except Exception:
                 pass
@@ -947,6 +974,20 @@ class MainWindow(QWidget):
             return
 
         self.last_result = result
+        # 「程序不存在时自动移除」：引擎只判定该不该删，真正改配置放在主线程做，
+        # 顺便把列表重建一次（被移除的行必须立刻消失，否则用户看到的还是旧清单）。
+        pruned = [n for n in (result.get("pruned") or []) if n]
+        skipped = dict(result.get("skipped_missing") or {})
+        if pruned:
+            dropped = set(pruned)
+            for name in pruned:
+                core.remove_game(self.cfg, name)
+            core.save_config(self.cfg)
+            self.games = [g for g in self.games if g.name not in dropped]
+            self.page_home.set_items(self.games)
+            self.page_games.set_items(self.games)
+            if hasattr(self, "page_methods"):
+                self.page_methods.games.refresh(self.cfg)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         # 无错天数 / 存疑 / 异常标记是在全部 item_ready 之后才写回条目的，
         # 扫描途中刷的行拿到的还是旧值 → 这里必须整表重刷一遍，否则游戏列表页
@@ -1001,13 +1042,14 @@ class MainWindow(QWidget):
             msg = "检查完成"
             if n_err or n_fail:
                 msg += f"：异常 {n_err}、未完成 {n_fail}"
-                miss = getattr(self.engine, "missing_programs", None) or {}
-                if miss:
-                    msg += f"（{len(miss)} 款程序不存在）"
-                elif getattr(self.engine, "missing_root_reason", ""):
+                if getattr(self.engine, "missing_root_reason", ""):
                     msg += "（未发现程序根目录）"
             if n_susp:
                 msg += f"、存疑 {n_susp}"
+            if pruned:
+                msg += f"　·　已移除 {len(pruned)} 款程序（目录不存在）"
+            elif skipped:
+                msg += f"　·　{len(skipped)} 款程序不存在（本轮跳过未移除）"
             if should_notify:
                 tail = "　·　正在自动推送通知"
             elif cancelled:
@@ -1065,17 +1107,27 @@ class MainWindow(QWidget):
             return
         self._notify_source = source
         self._notify_win_sent = False
-        if "dingtalk" in chans:
+        # 只构建一次：预览、钉钉、系统通知都用同一份内容。以前预览用的是
+        # 点按钮那一刻的 last_result，真正发送时又重建一次，若这期间后台
+        # 检查完成，用户看到的预览和实际发出去的内容会对不上。
+        messages = None
+        win_body = ""
+        if "dingtalk" in chans or "windows" in chans:
             messages = self.engine.build_all_messages(self.last_result)
-            if os.environ.get("DC_NO_PREVIEW") != "1":
-                dlg = NotifyPreviewDialog(self, messages)
-                if not dlg.exec():
-                    return          # 预览里取消：一条都不发（包括 Windows 通知）
-        if "windows" in chans:
-            summary = self.engine.build_all_messages(self.last_result)[3][1]
-            self._notify_win_sent = self._notify("日常检查", summary)
+            win_body = messages[3][1] if len(messages) > 3 else ""
+        if "dingtalk" in chans and os.environ.get("DC_NO_PREVIEW") != "1":
+            dlg = NotifyPreviewDialog(self, messages)
+            if not dlg.exec():
+                return          # 预览里取消：一条都不发（包括 Windows 通知）
+        # 预览是模态的，期间后台检查可能已经自动推了一轮。这时再起 worker
+        # 会被内部的 isRunning 挡住、静默什么都不发 —— 必须明确告诉用户。
+        if "dingtalk" in chans and self.notify_worker and self.notify_worker.isRunning():
+            self.toast.show_text("通知正在发送中（由检查触发），稍后再试", ok=False)
+            return
+        if "windows" in chans and win_body:
+            self._notify_win_sent = self._notify("日常检查", win_body)
         if "dingtalk" in chans:
-            self._send_notify_worker(source)
+            self._send_notify_worker(source, messages)
         elif self._notify_win_sent:
             core.mark_notified(self.cfg, source, 1)
             self._refresh_notify_ui()
@@ -1099,12 +1151,15 @@ class MainWindow(QWidget):
         if not (self.notify_worker and self.notify_worker.isRunning()):
             self._complete_cli_round()
 
-    def _send_notify_worker(self, source: str = "manual") -> None:
+    def _send_notify_worker(self, source: str = "manual", messages=None) -> None:
         if not self.last_result:
             return
         if self.notify_worker and self.notify_worker.isRunning():
             return
-        messages = self.engine.build_all_messages(self.last_result)
+        # messages 由调用方传入时（手动发送）就用那一份，保证「预览所见即所发」；
+        # 检查后自动推送没有预览，这里按最新结果现构建。
+        if messages is None:
+            messages = self.engine.build_all_messages(self.last_result)
         if self.tray is not None:
             self.tray.set_busy(True, "正在发送通知…")
         self.notify_worker = NotifyWorker(self.engine, messages)
@@ -1123,7 +1178,11 @@ class MainWindow(QWidget):
         good = ok == total
         # 有任意一条发成功（或系统通知已经弹出），就算今天推送过了：
         # 全失败则不记，后续检查还能自动重试，不至于整天一条都发不出去。
-        w = self.notify_worker
+        # 取「发出这个信号的 worker」而不是 self.notify_worker：前者才是真正
+        # 发完的那一个，否则两个 worker 前后脚完成时来源会被记到后者头上。
+        w = self.sender()
+        if not isinstance(w, NotifyWorker):
+            w = self.notify_worker
         source = getattr(w, "source", None) or getattr(self, "_notify_source", "manual")
         n_win = 1 if getattr(w, "win_sent", getattr(self, "_notify_win_sent", False)) else 0
         if ok > 0 or n_win:
