@@ -618,7 +618,9 @@ class Badge(QWidget):
         f.setPixelSize(11)
         f.setWeight(QFont.DemiBold)
         self.setFont(f)
-        self.setFixedHeight(self.H)
+        # 高度按字体真实行高给：徽章是「底色包住文字」，字号换了 / 系统文本放大时
+        # 固定 20px 会把中文的上下切掉（背景贴边、笔画突然断平）。
+        self.setFixedHeight(max(self.H, QFontMetrics(f).height() + 8))
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self._sync(text)
 

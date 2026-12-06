@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame,
                                QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
@@ -1224,7 +1224,9 @@ class DashboardView(QWidget):
         fp.setPixelSize(11)
         fp.setWeight(QFont.DemiBold)
         self.push_state.setFont(fp)
-        self.push_state.setFixedHeight(24)
+        # 24 是 11px 字 + 上下各 5px 的紧凑版；中文墨迹比西文高，留 28 才有呼吸感
+        # （原来胶囊看着比旁边的按钮「被压扁」了）
+        self.push_state.setFixedHeight(max(28, QFontMetrics(fp).height() + 12))
         self.push_state.setVisible(False)
         top.addWidget(self.push_state, 0, Qt.AlignVCenter)
 
