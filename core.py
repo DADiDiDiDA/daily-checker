@@ -2542,6 +2542,15 @@ class Engine:
             guard + "（检查盘符或「扫描目录」）" if guard else "")
         self.missing_programs: Dict[str, str] = {}
 
+        # 第三道护栏：一次性大面积缺失（≥5 款且占 3/4 以上）更像「扫描目录指错了」
+        # 而不是「用户把程序都删了」。这时候照单全删等于清空清单，宁可让用户手动处理。
+        considered = [it for it in games if not it.excluded]
+        missing_cnt = sum(1 for it in considered if not it.program_exists)
+        bulk_block = ""
+        if prune and missing_cnt >= 5 and missing_cnt >= len(considered) * 0.75:
+            bulk_block = (f"本轮 {missing_cnt}/{len(considered)} 款程序同时找不到，"
+                          "疑似扫描目录或盘符配置有误")
+
         for i, it in enumerate(games):
             if self.cancel.is_set():
                 break
@@ -2551,13 +2560,13 @@ class Engine:
                 name = it.name
                 where = (it.program_dir or it.folder or "").strip()
                 self.missing_programs[name] = where
-                if prune and not guard and _drive_alive(where):
+                if prune and not guard and not bulk_block and _drive_alive(where):
                     self.pruned.append(name)
                     self._mark_missing_program(
                         it, note="已自动从检查清单移除，可在「程序检查规则」页恢复")
                 else:
                     self.skipped_missing[name] = where
-                    why = guard or f"盘符不可用 {where}"
+                    why = guard or bulk_block or f"盘符不可用 {where}"
                     self._mark_missing_program(it, note=f"本轮跳过未移除：{why}")
                 if on_item:
                     on_item(it)

@@ -245,10 +245,13 @@ python app.py --check            # 命令行跑一轮，不发通知
   环境问题跳过的放进 `result["skipped_missing"]`；真正 `core.remove_game()` + 写盘 +
   重建列表在 `MainWindow._on_check_finished()` 里做（主线程，UI 与配置一起变）。
   这样单款重扫（`scan_item()`）永远不会顺手清清单 —— 用户正在改规则时清单被删最难解释。
-- **两道安全护栏**（缺一个就会出现「盘没挂上 → 整份清单被清空」）：
+- **三道安全护栏**（缺一个就会出现「盘没挂上 / 目录指错 → 整份清单被清空」）：
   - `core.missing_program_guard(cfg)`：配了扫描根目录但一个都打不开 → 整轮不删；
-  - `core._drive_alive(path)`：这一款所在盘符不可用 → 单个不删。
-  两者命中都走「本轮跳过未移除」，通知里单列并说明原因。
+  - `core._drive_alive(path)`：这一款所在盘符不可用 → 单个不删；
+  - **大面积同时缺失**：`missing >= 5 且 >= 3/4` → 整轮不删（更像扫描目录指错，
+    而不是用户把程序都删了）。阈值写在 `Engine.run_check()` 里，命中时
+    `bulk_block` 文案进 `detail` 与通知。
+  三者命中都走「本轮跳过未移除」，通知里单列并说明原因。
 - **通知**：`Engine.pruned` / `Engine.skipped_missing` 与 `missing_programs` 一起喂给
   `Engine._missing_note_lines()`，分成「🧹 已自动移除」与「⚠️ 程序不存在（本轮跳过未移除）」两段；
   「全部完成」分支也要带上 `missing_root_reason`（否则群里只看到一片绿，其实是根目录没扫到）。
