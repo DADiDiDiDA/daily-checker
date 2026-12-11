@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.20"
+APP_VERSION = "1.7.21"
 
 # ==================== 监控配置 ====================
 
@@ -2202,6 +2202,14 @@ class Engine:
                 state.setdefault(k, v)
             return state
         except Exception:
+            # 和 config.json 一样留个现场：连续无错天数是用户攒了很久的徽章，
+            # 损坏时静默归零、下一轮又被正常写盘覆盖就再也找不回来了
+            try:
+                p = self._state_path()
+                if os.path.exists(p):
+                    shutil.copy2(p, p + ".corrupt")
+            except Exception:
+                pass
             return default
 
     def save_error_state(self, state: Dict) -> None:

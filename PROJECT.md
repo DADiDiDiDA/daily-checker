@@ -284,3 +284,11 @@ python app.py --check            # 命令行跑一轮，不发通知
   `showMinimized()` 退化成最小化到任务栏。
 - 回归：`_test/verify_dc_v1720.py`（14 项：只读回落 + 缓存、60 秒间隔、跨休眠补检查、
   时间回拨不误触发、关闭开关不检查、`start_check` 重置计时与占用时不重置）。
+
+## v1.7.21 补记
+
+`Engine.load_error_state()` 读 `error_detect_state.json` 失败时，除了回默认字典，
+先把坏文件复制成 `<原文件名>.corrupt`（与 `config.json` 的做法一致）。
+连续无错天数是长期累积的徽章，静默归零又被下一轮写盘覆盖就无法恢复。
+注意 `_state_path()` 由 `_cache_root()` 决定（可被 `check.cache_dir` 覆盖），
+备份文件跟着状态文件走，不要写死程序根目录。

@@ -8,7 +8,7 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · PyInstaller（单文件 exe，便携免安装） |
-| 当前版本 | **v1.7.20** |
+| 当前版本 | **v1.7.21** |
 | 仓库 | [DADiDiDiDA/daily-checker](https://github.com/DADiDiDiDA/daily-checker) |
 
 ## 目录
@@ -131,7 +131,7 @@ DailyChecker.exe --show
 | 路径（相对程序根目录） | 内容 |
 | --- | --- |
 | `config/config.json` | 全部设置、规则库、游戏绑定、手动状态。 |
-| `error_detect_state.json` | 异常监控状态与连续无错天数（原子写入，带 `.tmp` 过渡） |
+| `error_detect_state.json` | 异常监控状态与连续无错天数（原子写入，带 `.tmp` 过渡；损坏时备份为 `.corrupt` 再回默认） |
 | `notify_state.json` | 今天是否已推送过（日期 / 时间 / 来源）。删掉即当作今天没推过，下次检查会重新自动推送 |
 | `DailyCheck.txt` | 最近一次日常检查的日报 |
 | `crash.log` | Qt 事件循环异常的兜底日志（超过 1MB 自动轮转为 `.log.1`，同类异常 60 秒内折叠） |
