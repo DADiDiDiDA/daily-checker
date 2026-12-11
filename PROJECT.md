@@ -85,8 +85,9 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py
 `check` 段重点键：`threshold_mb`(默认 10) · `thresholds`(单游戏覆盖) · `log_threshold_check`(总开关) · `threshold_enabled`(分项开关) · `cache_dir`(数据目录覆盖，空 = 程序根目录) · `excluded` · `rules`(`None` = 用内置规则库) · `rule_map`(游戏→规则 id) · `default_rule` · `custom_games` · `methods` · `log_folders` · `folder_map` / `folder_map_removed` · `fixed_marks` · `manual_states` · `summary_sort` · `sort_mode` / `sort_special` / `manual_order` · `rules_sort` / `rules_unbound_first` · `scan_dirs` / `scan_excludes` / `scan_depth`。
 
 **路径约定**（容易踩）：
-- `config_dir()` / `default_cache_root()` → 程序根目录；`cache_dir()` → `程序根目录/config`（**名字叫 cache，实际放 `config.json`**）。
-- `config_path()` = `config/config.json`；`error_detect_state.json` 与 `DailyCheck.txt` 在**程序根目录**（由 `Engine._cache_root()` 决定，可被 `check.cache_dir` 覆盖）。
+- `config_dir()` → **先探测可写性**：程序根目录可写就用它（便携），否则回落 `%APPDATA%\DailyChecker`；结果缓存在 `_CONFIG_DIR_CACHE`（v1.7.20）。**测试/截图脚本用 `core.config_dir = lambda: TMP` 整体覆盖，不走缓存**。
+- `default_cache_root()` = `config_dir()`（跟随回落）；`cache_dir()` → `config_dir()/config`（**名字叫 cache，实际放 `config.json`**）。
+- `config_path()` = `config/config.json`；`error_detect_state.json` 与 `DailyCheck.txt` 在**数据根目录**（由 `Engine._cache_root()` 决定，可被 `check.cache_dir` 覆盖）。
 - 旧版默认数据目录 `D:\Automate\Cache` 由 `migrate_cache_state()` 一次性迁移，条件是「未手动设目录 + 新位置无文件 + 旧位置有文件」。
 - 状态文件原子写：先写 `.tmp` + `fsync` 再 `os.replace`；配置损坏时先备份 `.corrupt`。
 
@@ -263,3 +264,23 @@ python app.py --check            # 命令行跑一轮，不发通知
   `_test/verify_dc_programs.py` 按新语义重写（69 项，含内置程序必须用 `removed_games` 隔离，
   否则真机上少装的那一款会让「本轮移除」计数随机变）；`verify_dc_v173` 的
   「真实结果接管」改用真实存在的空目录（目录不存在现在不算失败）。
+
+## 17. v1.7.20 补记：只读目录回落 / 调度墙钟补偿 / 托盘不可用降级
+
+- **`config_dir()` 可写探测 + 缓存**：程序放进 Program Files、只读盘、网络盘或 U 盘拔出时，
+  以前 `save_config()` 直接抛 `OSError`（Qt 槽里的异常只进 `crash.log`），用户的开关/规则/
+  手动标记静默丢失。现在按「程序根目录 → `%APPDATA%\DailyChecker`」顺序写探针试可写，
+  第一个成功的作为配置目录并记进 `_CONFIG_DIR_CACHE`。**改 `config_dir` 的测试脚本
+  必须整体替换函数**（`core.config_dir = lambda: TMP`），设置缓存变量无效。
+- **调度器改 60 秒粒度 + 墙钟比对**：`QTimer` 在系统休眠期间不推进，「一次性设满
+  `interval_min*60000`」的写法会让合盖睡一晚的机器醒来后继续等剩余时间。现在
+  `_apply_schedule()` 固定 `start(60_000)`，`_on_schedule_tick()` 用 `time.time()` 判断
+  `now - _sched_last_run >= interval_min*60`；`start_check()` 开头统一记 `_sched_last_run`
+  （手动 / 首检 / 自动三入口共用，避免「刚手动查完又被自动补一轮」）。时间回拨时
+  差值为负 → 不触发，天然安全。
+- **`closeEvent` 托盘降级**：`self.tray is not None` 不代表图标真的显示出来了。
+  Server Core / 资源管理器异常重启期间 `QSystemTrayIcon.show()` 静默失败，旧逻辑仍
+  `hide()` → 窗口彻底消失且没有图标入口。现在先判 `self.tray.isVisible()`，不可用时
+  `showMinimized()` 退化成最小化到任务栏。
+- 回归：`_test/verify_dc_v1720.py`（14 项：只读回落 + 缓存、60 秒间隔、跨休眠补检查、
+  时间回拨不误触发、关闭开关不检查、`start_check` 重置计时与占用时不重置）。

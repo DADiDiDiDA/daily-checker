@@ -765,6 +765,9 @@ class MainWindow(QWidget):
     def _init_scheduler(self) -> None:
         self.sched_timer = QTimer(self)
         self.sched_timer.timeout.connect(self._on_schedule_tick)
+        # 墙钟记录「上次真正发起检查」的时刻：QTimer 在系统休眠期间不推进，
+        # 按「一次性设满整段间隔」计时的话，合盖睡一晚醒来还要再等好几个小时。
+        self._sched_last_run = 0.0
         self._apply_schedule()
 
     def _apply_schedule(self) -> None:
@@ -773,12 +776,25 @@ class MainWindow(QWidget):
             return
         self.sched_timer.stop()
         if bg.get("check_enabled", False):
-            minutes = max(5, int(bg.get("interval_min", 720) or 720))
-            self.sched_timer.start(minutes * 60_000)
+            # 固定 60 秒粒度，每次 tick 按墙钟判断是否已到间隔：休眠唤醒后最多
+            # 1 分钟就补上检查，而不是继续等大间隔的剩余时间
+            self.sched_timer.start(60_000)
 
     def _on_schedule_tick(self) -> None:
+        bg = self.cfg.setdefault("background", {})
+        if not bg.get("check_enabled", False):
+            return
+        try:
+            minutes = max(5, int(bg.get("interval_min", 720) or 720))
+        except (TypeError, ValueError):
+            minutes = 720
+        now = time.time()
+        # 时间被回拨（NTP 校时）时 now - last 可能为负，按「还没到点」处理即可
+        if self._sched_last_run and (now - self._sched_last_run) < minutes * 60:
+            return
         if self.check_worker and self.check_worker.isRunning():
             return
+        self._sched_last_run = now
         self.start_check(silent=True)
 
     def show_main(self, page: str | None = None) -> None:
@@ -923,6 +939,9 @@ class MainWindow(QWidget):
     def start_check(self, silent: bool = False) -> None:
         if self.check_worker and self.check_worker.isRunning():
             return
+        # 手动 / 启动首检 / 自动调度共用这一个入口：都算「最近一次检查」，
+        # 避免刚手动查完调度器又立刻补一轮
+        self._sched_last_run = time.time()
         self._silent_check = silent
         # 检查前先同步扫描目录：新装的自动化程序自动进清单（只新增，不删除）
         self._sync_programs(notify=not silent)
@@ -1807,10 +1826,17 @@ class MainWindow(QWidget):
 
     def closeEvent(self, e):
         bg = self.cfg.get("background", {})
-        if (not self._quitting and bg.get("close_to_tray", True)
-                and self.tray is not None):
+        want_tray = not self._quitting and bg.get("close_to_tray", True) and self.tray is not None
+        if want_tray and self.tray.isVisible():
             e.ignore()
             self.hide()
+            return
+        if want_tray:
+            # 托盘图标没显示出来（Server Core、资源管理器异常重启中）：此时 hide()
+            # 会让窗口彻底消失且没有任何图标能点回来。退化成最小化到任务栏，
+            # 用户至少还能从任务栏恢复窗口
+            e.ignore()
+            self.showMinimized()
             return
         self._shutdown()
         super().closeEvent(e)

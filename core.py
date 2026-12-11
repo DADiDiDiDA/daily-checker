@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.19"
+APP_VERSION = "1.7.20"
 
 # ==================== 监控配置 ====================
 
@@ -768,13 +768,39 @@ def app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+_CONFIG_DIR_CACHE = ""
+
+
 def config_dir() -> str:
-    return app_dir()
+    """配置/数据目录：exe 同目录可写就用旁边，否则回落到 %APPDATA%\\DailyChecker。
+
+    程序放进 Program Files、只读盘、网络盘，或 exe 所在 U 盘已拔出时，exe 目录写不
+    进去——以前 save_config 会直接抛 OSError，用户的设置改动、检查记录静默丢失。
+    这里先探测可写性再决定位置，结果缓存（目录不会频繁变，避免每次调用都写探针）。
+    """
+    global _CONFIG_DIR_CACHE
+    if _CONFIG_DIR_CACHE:
+        return _CONFIG_DIR_CACHE
+    fallback = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "DailyChecker")
+    for cand in (app_dir(), fallback):
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe = os.path.join(cand, ".write_test")
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            _CONFIG_DIR_CACHE = cand
+            return cand
+        except Exception:
+            continue
+    # 都不可写：退回 exe 目录，让写盘失败照常暴露（上层记录 crash.log）
+    _CONFIG_DIR_CACHE = app_dir()
+    return _CONFIG_DIR_CACHE
 
 
 def default_cache_root() -> str:
-    """检测数据目录默认 = 程序根目录（exe 所在目录 / 源码目录）。"""
-    return app_dir()
+    """检测数据目录默认 = 程序根目录；根目录不可写时跟随 config_dir() 落 APPDATA。"""
+    return config_dir()
 
 
 LEGACY_CACHE_ROOT = r"D:\Automate\Cache"      # 旧版默认位置（迁移用）
