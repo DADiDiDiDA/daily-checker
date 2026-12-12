@@ -263,8 +263,9 @@ class MainWindow(QWidget):
 
         self.engine = core.Engine(self.cfg)
         self.games: list[core.Game] = []
-        self._default_mb_seen = int((self.cfg.get("check") or {}).get(
-            "threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB))
+        self._default_mb_seen = core.as_int(
+            (self.cfg.get("check") or {}).get("threshold_mb"),
+            core.DEFAULT_LOG_THRESHOLD_MB)
         self.last_result: dict | None = None
         self.check_worker = None
         self.notify_worker = None
@@ -1310,7 +1311,7 @@ class MainWindow(QWidget):
         """改一款游戏的日志阈值；等于默认值就删掉覆盖，回到跟随默认。"""
         it = next((i for i in self.games if i.name == name), None)
         ck = self.cfg.setdefault("check", {})
-        default = int(ck.get("threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB))
+        default = core.as_int(ck.get("threshold_mb"), core.DEFAULT_LOG_THRESHOLD_MB)
         mb = int(mb)
         core.set_threshold_mb(self.cfg, name, mb)
         self._save_cfg()
@@ -1815,8 +1816,8 @@ class MainWindow(QWidget):
 
     def _sync_default_threshold(self) -> None:
         """默认阈值改过之后，判定规则页里跟随默认的那些步进器要跟着变。"""
-        cur = int((self.cfg.get("check") or {}).get(
-            "threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB))
+        cur = core.as_int((self.cfg.get("check") or {}).get("threshold_mb"),
+                          core.DEFAULT_LOG_THRESHOLD_MB)
         if cur == getattr(self, "_default_mb_seen", cur):
             return
         self._default_mb_seen = cur

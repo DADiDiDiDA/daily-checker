@@ -580,8 +580,9 @@ class GameRuleRow(QWidget):
         self.cfg = cfg
         self.game = game
         self._building = True
-        self._default_mb = int((cfg.get("check") or {}).get(
-            "threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB))
+        self._default_mb = core.as_int(
+            (cfg.get("check") or {}).get("threshold_mb"),
+            core.DEFAULT_LOG_THRESHOLD_MB)
 
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
@@ -916,8 +917,8 @@ class GameRulesView(QWidget):
         ol.addSpacing(16)
         ol.addWidget(_label("默认日志阈值", 11, "text_muted"))
         self.thr_spin = NumberStepper(
-            int((self.cfg.get("check") or {}).get(
-                "threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB)),
+            core.as_int((self.cfg.get("check") or {}).get("threshold_mb"),
+                        core.DEFAULT_LOG_THRESHOLD_MB),
             1, 500, 1, " MB", 108)
         self.thr_spin.valueChanged.connect(self._save_check_opts)
         self.thr_spin.setToolTip("调成默认值后，各游戏行会回到「跟随默认」")
@@ -988,8 +989,9 @@ class GameRulesView(QWidget):
         self.log_thr_toggle.setChecked(core.log_threshold_check_enabled(self.cfg))
         self.log_thr_toggle.blockSignals(False)
         self.thr_spin.blockSignals(True)
-        self.thr_spin.setValue(int((self.cfg.get("check") or {}).get(
-            "threshold_mb", core.DEFAULT_LOG_THRESHOLD_MB)))
+        self.thr_spin.setValue(core.as_int(
+            (self.cfg.get("check") or {}).get("threshold_mb"),
+            core.DEFAULT_LOG_THRESHOLD_MB))
         self.thr_spin.blockSignals(False)
         self.thr_spin.setEnabled(self.log_thr_toggle.isChecked())
 
@@ -2677,7 +2679,7 @@ class SettingsPage(QWidget):
 
         mins_opts = [(15, "15 分钟"), (30, "30 分钟"), (60, "1 小时"), (180, "3 小时"),
                      (360, "6 小时"), (720, "12 小时"), (1440, "24 小时")]
-        cur = int(bg.get("interval_min", 720) or 720)
+        cur = core.as_int(bg.get("interval_min") or 720, 720)
         # 旧配置可能是 45 / 90 这类非标准值：把它作为选项加进去，
         # 否则下拉显示「1 小时」而定时器实际按 45 分钟跑，用户完全看不出来
         if cur not in [m for m, _ in mins_opts]:
@@ -2708,7 +2710,7 @@ class SettingsPage(QWidget):
         if not bg.get("check_enabled", False):
             self.sched_row.set_desc("定时检查已关闭，只能在主界面或托盘手动检查")
             return
-        mins = int(bg.get("interval_min", 720) or 720)
+        mins = core.as_int(bg.get("interval_min") or 720, 720)
         span = f"{mins} 分钟" if mins < 60 else f"{mins // 60} 小时"
         self.sched_row.set_desc(f"每 {span}自动检查一次；关闭主窗口不会退出程序")
 

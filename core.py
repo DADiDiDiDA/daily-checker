@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.21"
+APP_VERSION = "1.7.22"
 
 # ==================== 监控配置 ====================
 
@@ -1451,20 +1451,32 @@ def sync_discovered_programs(cfg: dict) -> List[str]:
     return sorted(added, key=str.lower)
 
 
+def as_int(value, default: int) -> int:
+    """把配置里的任意值安全转成 int；类型不对（"abc"/[1]/null/bool）给默认值。
+
+    配置是用户可以直接手改的 JSON，threshold_mb / interval_min 这类数值键
+    被写坏后，裸 int() 会在启动构建界面时直接抛 ValueError。
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def get_threshold_mb(cfg: dict, game_name: str) -> int:
     """指定游戏的日志体积阈值（MB）：单游戏覆盖 > 全局默认。"""
-    overrides = (cfg.get("check") or {}).get("thresholds") or {}
-    default = int((cfg.get("check") or {}).get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB))
-    try:
-        return int(overrides.get(game_name, default))
-    except Exception:
-        return default
+    ck = cfg.get("check") or {}
+    default = as_int(ck.get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB),
+                     DEFAULT_LOG_THRESHOLD_MB)
+    overrides = ck.get("thresholds") or {}
+    return as_int(overrides.get(game_name, default), default)
 
 
 def set_threshold_mb(cfg: dict, game_name: str, mb: int) -> None:
     """设置单游戏日志阈值；等于默认值就删掉覆盖（回到跟随默认）。"""
     ck = cfg.setdefault("check", {})
-    default = int(ck.get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB))
+    default = as_int(ck.get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB),
+                     DEFAULT_LOG_THRESHOLD_MB)
     thr = dict(ck.get("thresholds") or {})
     mb = int(mb)
     if mb == default:
