@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.22"
+APP_VERSION = "1.7.23"
 
 # ==================== 监控配置 ====================
 
@@ -896,8 +896,10 @@ def load_config() -> dict:
         for k, v in stored.items():
             if k in cfg and isinstance(cfg[k], dict) and isinstance(v, dict):
                 cfg[k].update(v)
-            elif k in cfg and isinstance(cfg[k], dict) and v is None:
-                # 配置里写 null（手动改坏/旧版导出）会导致 .get() 崩溃，保留默认值
+            elif k in cfg and isinstance(cfg[k], dict) and not isinstance(v, dict):
+                # 配置里把对象键写成 null / 数组 / 字符串（手改坏、旧版导出、编辑器
+                # 误操作）时，原样合入会让后面所有 .get() 抛 AttributeError 白屏。
+                # 保留整组默认值，用户其它正确设置不受影响。
                 continue
             else:
                 cfg[k] = v
