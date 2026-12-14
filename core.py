@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.24"
+APP_VERSION = "1.7.25"
 
 # ==================== 监控配置 ====================
 
@@ -2179,6 +2179,9 @@ def _contains_gbk(path: str, target: str) -> bool:
     return False
 
 
+_ERROR_STATE_LOCK = threading.RLock()
+
+
 class Engine:
     """扫描 / 检查引擎。耗时操作在 worker 线程里跑，cancel 可中途停止。"""
 
@@ -2227,15 +2230,20 @@ class Engine:
             return default
 
     def save_error_state(self, state: Dict) -> None:
-        """原子写状态：写一半崩溃会导致连续无错天数/错误记录丢失。"""
-        os.makedirs(self._cache_root(), exist_ok=True)
-        p = self._state_path()
-        tmp = p + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, p)
+        """原子写状态：写一半崩溃会导致连续无错天数/错误记录丢失。
+
+        与 config.json 同样的理由加进程内锁 + 按 pid 命名临时文件：检查线程写
+        这里、界面线程写配置，两个进程/线程撞上同一个 .tmp 会互相截断。
+        """
+        with _ERROR_STATE_LOCK:
+            os.makedirs(self._cache_root(), exist_ok=True)
+            p = self._state_path()
+            tmp = "%s.%d.tmp" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
 
     def save_daily_log(self, success: List[str], failed: List[str],
                        suspicious: Dict[str, int]) -> None:

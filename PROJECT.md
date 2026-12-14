@@ -143,6 +143,8 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py
 - **CLI（v1.7.9；v1.7.12 改强制退出）**：`--check` / `--notify` / `--quit-after` / `--hidden`（别名 `--tray`/`--silent`/`--background`/`-t`）/ `--show` / `--help`。`--show` 只叫出窗口且优先于 hidden。**`quit_after` 现在强制生效**：转发给常驻实例时也保留，常驻实例完成那轮后退出；带 `--check`/`--notify` 的触发进程登记到 `win._cli_waiters`，在 `_complete_cli_round()` 回执 `{done,req_id}` 后才返回，让调用方用「进程退出」判断这步完成（旧版是秒退 + 剥掉 quit_after，链条会抢跑）。
 - **推送模板（v1.7.12）**：`dingtalk.templates` 存四条正文模板；`get_notify_templates`/`set_notify_template` 读写，`render_notify_template` 按 `{占位符}` 替换动态清单。`Engine._render_notify()` 在模板与内置相同时直接返回内置文案，保证旧配置逐字不变；设置页 `NotifyTemplateDialog` 是二级窗口。
 - 开机自启值名固定 `DailyChecker`；默认配置**不得**内置任何真实钉钉凭证。
+  `autostart.current_value()` 会解析 Run 值里的程序路径：绝对路径对应的文件已不存在
+  （程序被搬走/删掉）时按「未开启」处理，重新打开开关即写回当前 exe 路径。
 - 规则页排序（`check.rules_sort` + `rules_unbound_first`）由 `MainWindow` 注入 `scan_items_provider=lambda: self.games`；改排序只调行顺序（`removeWidget` / `insertWidget`），**不重建行控件**。
 - 规则库内置条目不允许删除（在用时）；`default_rule` 同时只有一条。
 - `sort_items` 的 `cfg` 参数漏传是最常见的「排序不尊重手动状态」原因。

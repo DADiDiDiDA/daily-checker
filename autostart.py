@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import sys
 
 try:
@@ -59,13 +60,37 @@ def launch_command(silent: bool = True) -> str:
     return f'"{runner}" "{script}"{flag}'
 
 
+def _command_target(value: str) -> str:
+    """从 Run 键值里取出被启动的程序路径；解析不出来返回空串。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    try:
+        parts = shlex.split(s, posix=False)
+    except ValueError:
+        parts = s.split()
+    if not parts:
+        return ""
+    return str(parts[0]).strip('"').strip("'")
+
+
 def current_value() -> str:
+    """返回有效的自启命令；程序被搬走/删除后按「未开启」处理。
+
+    Run 键里留着一个指向旧路径的命令时，开关看着是开的，开机却什么都不会
+    启动。这里只拒绝「绝对路径 + 文件已不存在」这一种确定失效的情况；
+    相对命令、解析失败的旧格式一律沿用原值，避免误判。
+    """
     if winreg is None:
         return ""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
             v, _ = winreg.QueryValueEx(k, VALUE_NAME)
-            return str(v or "")
+        raw = str(v or "")
+        target = _command_target(raw)
+        if target and os.path.isabs(target) and not os.path.exists(target):
+            return ""
+        return raw
     except Exception:
         return ""
 
