@@ -294,3 +294,23 @@ python app.py --check            # 命令行跑一轮，不发通知
 连续无错天数是长期累积的徽章，静默归零又被下一轮写盘覆盖就无法恢复。
 注意 `_state_path()` 由 `_cache_root()` 决定（可被 `check.cache_dir` 覆盖），
 备份文件跟着状态文件走，不要写死程序根目录。
+
+## v1.7.26 补记：坏状态与坏嵌套配置
+
+- **状态文件逐字段归一**（`load_error_state`）：顶层非对象 → 按损坏处理（留 `.corrupt`
+  后回默认）；`games` 只保留可 `int()` 的值并夹到 ≥0，`game_last_dates` 只保留非空字符串，
+  `last_run_date` 非字符串置 `None`。`update_streaks` 与回填 streak 不再假设
+  `self.state` / `games_state` 一定是 dict，累加前 `as_int` 兜底。
+- **`check` 嵌套字段清洗**（`_sanitize_check_cfg`，在 `load_config()` 末尾调用）：
+  对象型键 `thresholds / methods / rule_map / error_check_map / fixed_marks /
+  manual_states / folder_map / file_targets` 写成非 dict 就 `pop`（回退默认）；
+  列表型键 `excluded / custom_games / removed_games / log_folders /
+  folder_map_removed / manual_order / target_folders / scan_dirs / default_methods`
+  写成非 list/tuple 就 `pop`；`rules` 非 list（且非 None）`pop`；`rule_map` 值只留
+  非空字符串，`methods` 值只留字符串或字符串列表，`custom_games` 只留 dict。
+  **新增 dict / list 型 check 字段时要同步加进 `_CHECK_DICT_FIELDS` /
+  `_CHECK_LIST_FIELDS`**，否则手改坏的配置仍可能让 getter 抛异常。
+- getter 层再做一次直接防御：`get_threshold_mb / set_threshold_mb / get_scan_dirs /
+  get_target_folders / get_excluded / get_folder_map / rule_id_for / rule_of /
+  is_game_bound / _legacy_rule_id` 不假设嵌套字段类型正确（测试脚本直接构造
+  未清洗 cfg 也不崩）。

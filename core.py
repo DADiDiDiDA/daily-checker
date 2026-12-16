@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.25"
+APP_VERSION = "1.7.26"
 
 # ==================== 监控配置 ====================
 
@@ -469,14 +469,16 @@ def _legacy_rule_id(cfg: dict, game_name: str) -> str:
     """旧配置里的单游戏方式：如果和某条规则的判定方式、文件名、关键字完全一致，
     就直接认作引用了那条规则（界面里显示成规则，不再是一笔糊涂账）。"""
     ck = cfg.get("check") or {}
-    if game_name not in (ck.get("methods") or {}):
+    methods_all = ck.get("methods")
+    if not isinstance(methods_all, dict) or game_name not in methods_all:
         return ""
-    raw = ck["methods"][game_name]
-    ms = [raw] if isinstance(raw, str) else list(raw or [])
-    ms = [m for m in ms if m in METHOD_KEYS]
+    raw = methods_all[game_name]
+    ms = [raw] if isinstance(raw, str) else list(raw or []) if isinstance(raw, (list, tuple)) else []
+    ms = [m for m in ms if isinstance(m, str) and m in METHOD_KEYS]
     if not ms:
         return ""
-    ft = str((ck.get("file_targets") or {}).get(game_name, "")).strip()
+    ft_raw = ck.get("file_targets")
+    ft = str(ft_raw.get(game_name, "") if isinstance(ft_raw, dict) else "").strip()
     g = game_config(game_name, cfg)
     kw = g.target if g else ""
     for r in get_rules(cfg):
@@ -493,8 +495,8 @@ def rule_id_for(cfg: dict, game_name: str) -> str:
     所有没显式绑定的游戏都用它） > 旧版单游戏方式（能对上规则就认） > 内置默认规则。
     显式绑过但规则被删掉的悬空 id，认作「未设定」跟默认规则走。"""
     ck = cfg.get("check") or {}
-    stored = ck.get("rule_map") or {}
-    if game_name in stored:
+    stored = ck.get("rule_map")
+    if isinstance(stored, dict) and game_name in stored:
         rid = str(stored.get(game_name) or "")
         if rid and get_rule(cfg, rid):
             return rid
@@ -505,7 +507,8 @@ def rule_id_for(cfg: dict, game_name: str) -> str:
     legacy = _legacy_rule_id(cfg, game_name)
     if legacy:
         return legacy
-    if game_name in (ck.get("methods") or {}):
+    methods_all = ck.get("methods")
+    if isinstance(methods_all, dict) and game_name in methods_all:
         return ""                       # 旧配置里的自定义方式，交给 rule_of 合成
     return DEFAULT_RULE_MAP.get(game_name, "")
 
@@ -535,7 +538,8 @@ def set_default_rule(cfg: dict, rid: str) -> None:
 
 def is_game_bound(cfg: dict, game_name: str) -> bool:
     """游戏是否显式设置过规则（下拉里选过一条，选默认规则也算；区别于「未设定」）。"""
-    rid = str(((cfg.get("check") or {}).get("rule_map") or {}).get(game_name) or "")
+    rm = (cfg.get("check") or {}).get("rule_map")
+    rid = str((rm.get(game_name) if isinstance(rm, dict) else "") or "")
     return bool(rid) and bool(get_rule(cfg, rid))
 
 
@@ -548,12 +552,17 @@ def rule_of(cfg: dict, game_name: str) -> dict:
             return r
     g = game_config(game_name, cfg)
     ck = cfg.get("check") or {}
-    methods = ck.get("methods", {}).get(game_name) or get_default_methods(cfg)
+    methods_all = ck.get("methods")
+    methods = (methods_all.get(game_name) if isinstance(methods_all, dict) else None) \
+        or get_default_methods(cfg)
     if isinstance(methods, str):
         methods = [methods]
-    ft = str((ck.get("file_targets") or {}).get(game_name, "")).strip()
+    if not isinstance(methods, (list, tuple)):
+        methods = []
+    ft_all = ck.get("file_targets")
+    ft = str(ft_all.get(game_name, "") if isinstance(ft_all, dict) else "").strip()
     return {"id": "", "name": "旧版自定义（未绑定规则）",
-            "methods": [m for m in methods if m in METHOD_KEYS] or [DEFAULT_METHOD],
+            "methods": [m for m in methods if isinstance(m, str) and m in METHOD_KEYS] or [DEFAULT_METHOD],
             "keyword": g.target if g else "", "file_target": ft,
             "ext": (g.extension if g else "") or "",
             "note": "旧配置里的单游戏判断方式；在界面里绑一条规则即可统一管理"}
@@ -922,7 +931,67 @@ def load_config() -> dict:
     _migrate_merge_m9a(cfg)
     _migrate_rule_advanced(cfg)
     _migrate_missing_program(cfg)
+    _sanitize_check_cfg(cfg)
     return cfg
+
+
+_CHECK_DICT_FIELDS = ("thresholds", "methods", "rule_map", "error_check_map",
+                      "fixed_marks", "manual_states", "folder_map", "file_targets")
+_CHECK_LIST_FIELDS = ("excluded", "custom_games", "removed_games", "log_folders",
+                      "folder_map_removed", "manual_order", "target_folders",
+                      "scan_dirs", "default_methods")
+
+
+def _sanitize_check_cfg(cfg: dict) -> None:
+    """把 check 里类型写坏的子项摘掉/规整，让后续 getter 不必到处判类型。
+
+    场景：手改 config.json、旧版本/同步工具写坏、把数组写成对象等。
+    顶层 check 已是 dict（load_config 合并时保证），但 thresholds / methods /
+    rule_map / folder_map 等嵌套字段若被写成标量，getter 里 `.get()` / `.items()`
+    会抛 AttributeError，表现为启动白屏或整轮检查直接 fatal。
+    这里的策略是「保留默认行为」：类型不对的键直接丢弃（缺省即回退默认），
+    能规整成安全值的做最小清洗，不动合法的用户数据。
+    """
+    if not isinstance(cfg, dict):
+        return
+    ck = cfg.get("check")
+    if not isinstance(ck, dict):
+        return
+    for k in _CHECK_DICT_FIELDS:
+        if k in ck and not isinstance(ck[k], dict):
+            ck.pop(k, None)
+    for k in _CHECK_LIST_FIELDS:
+        if k in ck and not isinstance(ck[k], (list, tuple)):
+            ck.pop(k, None)
+    if "rules" in ck and ck["rules"] is not None and not isinstance(ck["rules"], list):
+        ck.pop("rules", None)
+    # 列表内的脏元素：只留本项期望的类型，避免下游迭代/解包时崩
+    if isinstance(ck.get("excluded"), (list, tuple)):
+        ck["excluded"] = [str(x) for x in ck["excluded"] if isinstance(x, (str, int, float))]
+    if isinstance(ck.get("custom_games"), list):
+        ck["custom_games"] = [d for d in ck["custom_games"] if isinstance(d, dict)]
+    if isinstance(ck.get("log_folders"), (list, tuple)):
+        ck["log_folders"] = [str(x) for x in ck["log_folders"]
+                             if isinstance(x, (str, int, float))]
+    # rule_map 的值必须是规则 id 字符串；写成对象/数组时不能当规则用，丢弃该条
+    if isinstance(ck.get("rule_map"), dict):
+        ck["rule_map"] = {str(k): v for k, v in ck["rule_map"].items()
+                          if isinstance(v, str) and v.strip()}
+    # methods 的值可以是字符串或字符串列表；其它类型丢弃该条
+    if isinstance(ck.get("methods"), dict):
+        clean_m = {}
+        for k, v in ck["methods"].items():
+            if isinstance(v, str):
+                clean_m[str(k)] = v
+            elif isinstance(v, (list, tuple)):
+                ms = [str(x) for x in v if isinstance(x, str)]
+                if ms:
+                    clean_m[str(k)] = ms
+        ck["methods"] = clean_m
+    # 文本型枚举：非字符串回退默认（getter 也会兜底，这里让写盘内容干净）
+    for k in ("default_method", "sort_mode", "sort_special", "summary_sort", "cache_dir"):
+        if k in ck and not isinstance(ck[k], str):
+            ck.pop(k, None)
 
 
 def _migrate_missing_program(cfg: dict) -> None:
@@ -1470,7 +1539,9 @@ def get_threshold_mb(cfg: dict, game_name: str) -> int:
     ck = cfg.get("check") or {}
     default = as_int(ck.get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB),
                      DEFAULT_LOG_THRESHOLD_MB)
-    overrides = ck.get("thresholds") or {}
+    overrides = ck.get("thresholds")
+    if not isinstance(overrides, dict):
+        overrides = {}
     return as_int(overrides.get(game_name, default), default)
 
 
@@ -1479,7 +1550,8 @@ def set_threshold_mb(cfg: dict, game_name: str, mb: int) -> None:
     ck = cfg.setdefault("check", {})
     default = as_int(ck.get("threshold_mb", DEFAULT_LOG_THRESHOLD_MB),
                      DEFAULT_LOG_THRESHOLD_MB)
-    thr = dict(ck.get("thresholds") or {})
+    raw_thr = ck.get("thresholds")
+    thr = dict(raw_thr) if isinstance(raw_thr, dict) else {}
     mb = int(mb)
     if mb == default:
         thr.pop(game_name, None)
@@ -1615,9 +1687,12 @@ def get_folder_map(cfg: dict) -> Dict[str, str]:
     """文件夹关键词 → 游戏显示名；内置 13 条可编辑 / 可删，用户配置叠加其上。"""
     ck = cfg.get("check") or {}
     merged = dict(FOLDER_NAME_MAP)
-    for k in (ck.get("folder_map_removed") or []):
+    removed_fm = ck.get("folder_map_removed")
+    for k in (removed_fm if isinstance(removed_fm, (list, tuple, set)) else []):
         merged.pop(str(k), None)
-    extra = ck.get("folder_map") or {}
+    extra = ck.get("folder_map")
+    if not isinstance(extra, dict):
+        return merged
     for k, v in extra.items():
         k, v = str(k).strip(), str(v).strip()
         if k and v:
@@ -1698,6 +1773,10 @@ def get_scan_dirs(cfg: dict) -> List[str]:
     """要扫描的自动化程序根目录（默认 D:\\Automate，可在设置里增删）。"""
     raw = (cfg.get("check") or {}).get("scan_dirs")
     if raw is None:
+        return list(DEFAULT_SCAN_DIRS)
+    if isinstance(raw, str):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple, set)):
         return list(DEFAULT_SCAN_DIRS)
     out = []
     for x in raw or []:
@@ -1835,6 +1914,10 @@ def get_target_folders(cfg: dict) -> List[str]:
     """异常监控要检测的文件夹名（on_error / screencap 等）。"""
     raw = (cfg.get("check") or {}).get("target_folders")
     if raw is None:
+        return list(TARGET_FOLDERS)
+    if isinstance(raw, str):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple, set)):
         return list(TARGET_FOLDERS)
     out = []
     for x in raw:
@@ -2124,6 +2207,10 @@ def sort_summary_items(items: list, cfg: dict, mode: str = "") -> list:
 
 def get_excluded(cfg: dict) -> List[str]:
     raw = (cfg.get("check") or {}).get("excluded") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple, set)):
+        return []
     return [str(x) for x in raw]
 
 
@@ -2215,8 +2302,31 @@ class Engine:
         try:
             with open(self._state_path(), "r", encoding="utf-8") as f:
                 state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError("状态文件顶层不是对象")
             for k, v in default.items():
                 state.setdefault(k, v)
+            # 逐字段规整：坏字段只丢那一个，不让整份状态被当成损坏而清零
+            # （用户攒了很久的无错天数）。games 的值必须是可比较的整数，
+            # game_last_dates 必须是对象，否则 update_streaks / 回填 streak 崩。
+            raw_games = state.get("games")
+            games: Dict[str, int] = {}
+            if isinstance(raw_games, dict):
+                for k, v in raw_games.items():
+                    try:
+                        games[str(k)] = max(0, int(v))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+            state["games"] = games
+            raw_dates = state.get("game_last_dates")
+            dates: Dict[str, str] = {}
+            if isinstance(raw_dates, dict):
+                for k, v in raw_dates.items():
+                    if isinstance(v, str) and v.strip():
+                        dates[str(k)] = v.strip()[:32]
+            state["game_last_dates"] = dates
+            if not isinstance(state.get("last_run_date"), str):
+                state["last_run_date"] = None
             return state
         except Exception:
             # 和 config.json 一样留个现场：连续无错天数是用户攒了很久的徽章，
@@ -2554,8 +2664,14 @@ class Engine:
         if not streak_check_enabled(self.cfg):
             return                     # 关掉后既不清零也不累加，状态文件原样保留
         today = time.strftime("%Y-%m-%d")
-        games_state: Dict[str, int] = self.state.setdefault("games", {})
-        last_dates: Dict[str, str] = self.state.setdefault("game_last_dates", {})
+        games_state = self.state.get("games")
+        if not isinstance(games_state, dict):
+            games_state = {}
+            self.state["games"] = games_state
+        last_dates = self.state.get("game_last_dates")
+        if not isinstance(last_dates, dict):
+            last_dates = {}
+            self.state["game_last_dates"] = last_dates
         for game in all_games:
             if last_dates.get(game) == today:
                 # 今天已计过，但本轮失败仍要把连续天数清零
@@ -2565,7 +2681,7 @@ class Engine:
             if game in error_games or game in daily_failed:
                 games_state[game] = 0
             else:
-                games_state[game] = games_state.get(game, 0) + 1
+                games_state[game] = max(0, as_int(games_state.get(game, 0), 0)) + 1
             last_dates[game] = today
         self.state["last_run_date"] = today
         self.save_error_state(self.state)
@@ -2667,8 +2783,10 @@ class Engine:
 
         # 把最新无错天数写回条目
         streaks = self.state.get("games", {}) or {}
+        if not isinstance(streaks, dict):
+            streaks = {}
         for it in games:
-            it.streak = int(streaks.get(it.name, it.streak) or 0)
+            it.streak = max(0, as_int(streaks.get(it.name, it.streak), 0))
 
         # 存疑剔除：已在日常失败 / 错误捕获里出现过的不再重复报
         already = set(failed) | set(folder_error_games)
