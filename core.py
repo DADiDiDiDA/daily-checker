@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.27"
+APP_VERSION = "1.7.28"
 
 # ==================== 监控配置 ====================
 
@@ -2868,23 +2868,18 @@ class Engine:
         return "✅ 未发现存疑"
 
     def _missing_note_lines(self) -> List[str]:
-        """程序不存在时的通知片段：已自动移除的与跳过没删的分开写。
+        """程序不存在时的通知片段：只报没被移除的，已自动移除的静默。
 
-        自动移除必须让用户知道清单变了（还能恢复），否则第二天发现少了一款
-        会以为是程序出错；跳过要说清为什么这轮没删（盘符没挂上 / 根目录打不开），
-        免得用户以为被偷偷清掉了。
+        按用户设定，自动移除不再通知——清单变化本身可在「判定规则 →
+        程序检查规则」页查到并恢复；这里只说没被移除的：关着开关是程序不存在
+        提醒，开着却被留下是护栏拦下（盘符没挂上 / 根目录打不开），都要说清。
         """
         miss = self.missing_programs or {}
         if not miss:
             return []
-        pruned = [g for g in self.sort_by_order(self.pruned) if g in miss]
-        pruned_set = set(pruned)
+        pruned_set = set(self.pruned or ())
         skipped = [g for g in self.sort_by_order(list(miss)) if g not in pruned_set]
         out: List[str] = []
-        if pruned:
-            out += ["", f"🧹 已自动移除 {len(pruned)} 款程序（目录不存在，"
-                        "可在「判定规则 → 程序检查规则」页恢复）："]
-            out += [f"  · {g} — {miss[g]}" for g in pruned]
         if skipped:
             if prune_missing_program(self.cfg):
                 # 开关开着却没删：是环境护栏拦下的（盘符没挂上 / 根目录打不开 /
