@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.26"
+APP_VERSION = "1.7.27"
 
 # ==================== 监控配置 ====================
 
@@ -2886,8 +2886,16 @@ class Engine:
                         "可在「判定规则 → 程序检查规则」页恢复）："]
             out += [f"  · {g} — {miss[g]}" for g in pruned]
         if skipped:
-            out += ["", f"⚠️ 程序不存在（{len(skipped)} 个，本轮跳过未移除；"
-                        "盘符恢复后会继续检查）："]
+            if prune_missing_program(self.cfg):
+                # 开关开着却没删：是环境护栏拦下的（盘符没挂上 / 根目录打不开 /
+                # 大面积缺失），要说清为什么没删，免得用户以为被偷偷清掉了。
+                out += ["", f"⚠️ 程序不存在（{len(skipped)} 个，本轮未移除；"
+                            "盘符恢复后会继续检查）："]
+            else:
+                # 开关关着：按用户设定「不自动移除，但要通知程序不存在」，
+                # 明确报出哪些程序找不到，而不是含糊地说「跳过」。
+                out += ["", f"⚠️ 程序不存在（{len(skipped)} 个，已关闭自动移除，"
+                            "未从清单移除）："]
             out += [f"  · {g} — {miss[g]}" for g in skipped]
         return out
 

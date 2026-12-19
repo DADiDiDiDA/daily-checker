@@ -1077,7 +1077,12 @@ class MainWindow(QWidget):
             if pruned:
                 msg += f"　·　已移除 {len(pruned)} 款程序（目录不存在）"
             elif skipped:
-                msg += f"　·　{len(skipped)} 款程序不存在（本轮跳过未移除）"
+                # 关闭自动移除时明确是「程序不存在提醒」；开着却没删是护栏拦下，
+                # 保留「未移除」的措辞，两种场景别混成一句「跳过」。
+                if core.prune_missing_program(self.cfg):
+                    msg += f"　·　{len(skipped)} 款程序不存在（本轮未移除）"
+                else:
+                    msg += f"　·　{len(skipped)} 款程序不存在（已通知）"
             if should_notify:
                 tail = "　·　正在自动推送通知"
             elif cancelled:
