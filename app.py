@@ -260,6 +260,8 @@ class MainWindow(QWidget):
         core.migrate_cache_state(self.cfg)
         if core.expire_marks(self.cfg):
             core.save_config(self.cfg)
+        # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
+        core.cleanup_runtime()
 
         self.engine = core.Engine(self.cfg)
         self.games: list[core.Game] = []
@@ -2059,6 +2061,15 @@ def _excepthook(exc_type, exc, tb):
     try:
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{text}")
+        # 兜底截断：60 秒折叠只挡「同位置」刷屏，不同位置的异常轮流出现时
+        # 每条仍完整落盘，长跑会无限累积。600 行封顶，与保存日志的截断一致。
+        # 注意不能用字节数估算行数（短异常行 600 行只有几 KB，估算会漏截），
+        # 异常本身是低频事件（60 秒折叠后每分钟最多一条），全量读开销可忽略。
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > 600:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-600:])
     except Exception:
         pass
     sys.__excepthook__(exc_type, exc, tb)

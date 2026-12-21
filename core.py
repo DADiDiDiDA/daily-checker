@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.29"
+APP_VERSION = "1.7.30"
 
 # ==================== 监控配置 ====================
 
@@ -851,6 +851,49 @@ def cache_dir() -> str:
 
 def config_path() -> str:
     return os.path.join(cache_dir(), "config.json")
+
+
+_RUNTIME_KEEP_DAYS = 7        # 运行期日志/残留文件统一保留 7 天
+
+
+def cleanup_runtime(keep_days: int = _RUNTIME_KEEP_DAYS) -> int:
+    """清理运行期累积的日志与残留文件，返回清理的文件数。
+
+    覆盖：crash.log* 轮转（当前 crash.log 每天都可能追加，mtime 保持新鲜，
+    超 7 天没再写过说明程序长期没跑，轮转出的 .1/.2 可以清）、配置目录下的
+    *.tmp 残留（原子写崩溃留下的半截文件）。
+    只删「超过 keep_days 天没再写过」的**垃圾文件**；绝不碰活跃状态文件：
+    error_detect_state.json（无错天数）、notify_state.json（推送记录）、
+    规则库/清单等用户数据——它们可能几天不被写，删了就是永久丢失。
+    """
+    removed = 0
+    base = config_dir()
+    # crash.log 当前文件永不删（保留最近崩溃现场）；只清轮转出的 .1/.2/.3
+    for n in ("crash.log.1", "crash.log.2", "crash.log.3"):
+        p = os.path.join(base, n)
+        try:
+            if os.path.isfile(p) and (time.time() - os.path.getmtime(p)) > keep_days * 86400:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+    # 配置目录下的 *.tmp 残留（原子写崩溃留下的半截文件）
+    for d in (cache_dir(), base):
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for n in entries:
+            if not n.endswith(".tmp"):
+                continue
+            p = os.path.join(d, n)
+            try:
+                if os.path.isfile(p) and (time.time() - os.path.getmtime(p)) > keep_days * 86400:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def open_in_explorer(path: str) -> None:
