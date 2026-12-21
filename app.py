@@ -952,17 +952,27 @@ class MainWindow(QWidget):
         # 避免刚手动查完调度器又立刻补一轮
         self._sched_last_run = time.time()
         self._silent_check = silent
-        # 检查前先同步扫描目录：新装的自动化程序自动进清单（只新增，不删除）
-        self._sync_programs(notify=not silent)
-        self.engine.cancel.clear()
-        games = self.engine.collect()
-        self.games = games
-        self.page_home.set_items(games)
-        self.page_games.set_items(games)
-        self.page_home.set_scan_state(True, 0, len(games), "正在扫描日志…")
-        if self.tray is not None:
-            self.tray.set_busy(True, "正在检查日常…")
-        self._update_brand()
+        try:
+            # 检查前先同步扫描目录：新装的自动化程序自动进清单（只新增，不删除）
+            self._sync_programs(notify=not silent)
+            self.engine.cancel.clear()
+            games = self.engine.collect()
+            self.games = games
+            self.page_home.set_items(games)
+            self.page_games.set_items(games)
+            self.page_home.set_scan_state(True, 0, len(games), "正在扫描日志…")
+            if self.tray is not None:
+                self.tray.set_busy(True, "正在检查日常…")
+            self._update_brand()
+        except Exception as e:
+            # 启动阶段的同步操作失败（collect / 页面构建）时，worker 根本没起来，
+            # _on_check_finished 不会执行 —— 不在这里复位，托盘会一直卡「正在检查」。
+            if self.tray is not None:
+                self.tray.set_busy(False)
+            self.page_home.set_scan_state(False)
+            self.toast.show_text(f"检查启动失败：{e}", ok=False)
+            self._complete_cli_round()
+            return
 
         self.check_worker = CheckWorker(self.engine, games)
         self.check_worker.item_ready.connect(self._on_item_checked)

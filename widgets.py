@@ -1260,6 +1260,7 @@ class Toast(QWidget):
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
         self._anim.start()
+        # 单次定时器：start() 会重新计时，连续弹新 toast 不会让旧淡出逻辑吞掉下一条
         self._timer.start(2600)
 
     def _fade_out(self) -> None:

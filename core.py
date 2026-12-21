@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.28"
+APP_VERSION = "1.7.29"
 
 # ==================== 监控配置 ====================
 
@@ -792,16 +792,24 @@ def config_dir() -> str:
         return _CONFIG_DIR_CACHE
     fallback = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "DailyChecker")
     for cand in (app_dir(), fallback):
+        # 探针文件必须每个进程一个名字：测试 / 截图脚本独立进程 import core 与
+        # 常驻 GUI 几乎同时探测时，共用一个 ".write_test" 会互相删除 —— 后到者
+        # os.remove 抛 FileNotFoundError，被判成「目录不可写」而回落到 %APPDATA%，
+        # 结果两个进程指着两份不同的 config.json，改配置一边不生效。
+        probe = os.path.join(cand, ".write_test_%d_%s"
+                             % (os.getpid(), os.urandom(3).hex()))
         try:
             os.makedirs(cand, exist_ok=True)
-            probe = os.path.join(cand, ".write_test")
             with open(probe, "w") as f:
                 f.write("1")
-            os.remove(probe)
-            _CONFIG_DIR_CACHE = cand
-            return cand
         except Exception:
             continue
+        try:
+            os.remove(probe)
+        except OSError:
+            pass            # 删不掉不代表写不进去，留着也无害
+        _CONFIG_DIR_CACHE = cand
+        return cand
     # 都不可写：退回 exe 目录，让写盘失败照常暴露（上层记录 crash.log）
     _CONFIG_DIR_CACHE = app_dir()
     return _CONFIG_DIR_CACHE
@@ -936,8 +944,11 @@ def load_config() -> dict:
 
 
 _CHECK_DICT_FIELDS = ("thresholds", "methods", "rule_map", "error_check_map",
-                      "fixed_marks", "manual_states", "folder_map", "file_targets")
-_CHECK_LIST_FIELDS = ("excluded", "custom_games", "removed_games", "log_folders",
+                      "fixed_marks", "manual_states", "folder_map", "file_targets",
+                      # removed_games 一直是 dict（名称 → 目录/完整信息）；曾误放
+                      # 在列表类字段里，重启后整张移除记录被清洗掉、程序悄悄复活。
+                      "removed_games")
+_CHECK_LIST_FIELDS = ("excluded", "custom_games", "log_folders",
                       "folder_map_removed", "manual_order", "target_folders",
                       "scan_dirs", "default_methods")
 
@@ -1093,11 +1104,21 @@ def save_config(cfg: dict) -> None:
         os.makedirs(cache_dir(), exist_ok=True)
         p = config_path()
         tmp = "%s.%d.tmp" % (p, os.getpid())
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, p)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        except Exception:
+            # 写盘失败（磁盘满 / 并发迭代异常 / 权限）：清掉残留临时文件再抛出，
+            # 别让一堆 *.tmp 长期躺在配置目录里（下次启动被当成脏数据）
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            raise
 
 
 # ==================== 每日推送状态 ====================
@@ -1196,6 +1217,8 @@ def plan_notify(*, cli_mode: bool, cli_notify: bool, auto: bool,
     返回 (是否发送, 来源)；来源用于记录「今天这条是谁发的」。
     """
     source = "cli" if cli_mode else "auto"
+    # cancelled 优先于 cli 显式 --notify：检查被停止时整轮结果不可信，
+    # 哪怕是命令行触发也不该把半截结果推给用户（顺带避免触发进程死等回执）。
     if cancelled or not channels:
         return False, source
     if cli_mode:
@@ -1301,17 +1324,29 @@ def rename_game(cfg: dict, old: str, new: str) -> bool:
     return True
 
 
-def _removed_raw(cfg: dict) -> Dict[str, str]:
-    """check.removed_games 的规范化读取：程序名 → 原程序目录。
+def _removed_raw(cfg: dict) -> Dict[str, dict]:
+    """check.removed_games 的规范化读取：程序名 → 完整信息（至少含 folder）。
 
-    存成 dict 是为了恢复自定义程序时能把目录一起还原；早期试过写列表，
-    这里一并兼容（列表项当成「只有名字」）。
+    v1.7.29 之前只存「名称 → 目录」字符串，恢复自定义程序时成功关键字 / 后缀 /
+    完成文案都会丢。现在存完整信息（folder / keyword / ext / success_message），
+    恢复时能原样还原；旧字符串 / 列表形态照常兼容（当成目录、无其它字段）。
     """
     raw = (cfg.get("check") or {}).get("removed_games")
     if isinstance(raw, dict):
-        return {str(k): str(v or "") for k, v in raw.items() if str(k).strip()}
+        out: Dict[str, dict] = {}
+        for k, v in raw.items():
+            name = str(k).strip()
+            if not name:
+                continue
+            if isinstance(v, dict):
+                info = {kk: str(vv or "") for kk, vv in v.items()
+                        if kk in ("folder", "keyword", "ext", "success_message")}
+            else:
+                info = {"folder": str(v or "")}
+            out[name] = info
+        return out
     if isinstance(raw, list):
-        return {str(x): "" for x in raw if str(x).strip()}
+        return {str(x).strip(): {"folder": ""} for x in raw if str(x).strip()}
     return {}
 
 
@@ -1340,13 +1375,18 @@ def remove_game(cfg: dict, name: str) -> bool:
     if not builtin and not hit:
         return False
     folder = ""
+    info = {}
     if builtin:
         folder = next((g.folder for g in DAILY_GAMES if g.name == name), "")
+        info = {"folder": folder}
     else:
         folder = str(hit[0].get("folder") or "")
+        # 连关键字 / 后缀 / 完成文案一起存档：恢复时原样还原，不能只还目录
+        info = {k: str(hit[0].get(k) or "") for k in
+                ("folder", "keyword", "ext", "success_message")}
         ck["custom_games"] = [d for d in items if d not in hit]
     removed = _removed_raw(cfg)
-    removed.setdefault(name, folder)
+    removed.setdefault(name, info)
     ck["removed_games"] = removed
     ck["excluded"] = [x for x in (ck.get("excluded") or []) if x != name]
     ck["manual_order"] = [x for x in (ck.get("manual_order") or []) if x != name]
@@ -1358,19 +1398,24 @@ def remove_game(cfg: dict, name: str) -> bool:
 
 
 def restore_game(cfg: dict, name: str) -> bool:
-    """恢复一款被移除的程序；自定义程序按记下的目录重新加回清单。"""
+    """恢复一款被移除的程序；自定义程序按记下的完整信息重新加回清单。"""
     name = str(name or "").strip()
     removed = _removed_raw(cfg)
     if name not in removed:
         return False
-    folder = removed.pop(name)
+    info = removed.pop(name)
     ck = cfg.setdefault("check", {})
     if removed:
         ck["removed_games"] = removed
     else:
         ck.pop("removed_games", None)
+    folder = str(info.get("folder") or "")
     if folder and not any(g.name == name for g in DAILY_GAMES):
-        add_game(cfg, name, folder, ext="", success_message="", rule_id="")
+        # 用存档里的原配置恢复：关键字 / 后缀 / 完成文案都在，行为与移除前一致
+        add_game(cfg, name, folder,
+                 ext=str(info.get("ext") or ""),
+                 success_message=str(info.get("success_message") or ""),
+                 keyword=str(info.get("keyword") or ""))
     return True
 
 
@@ -1406,6 +1451,9 @@ def set_threshold_enabled(cfg: dict, game_name: str, on: bool) -> None:
 
 def get_scan_depth(cfg: dict) -> int:
     """扫描深度（进入根目录下几层找异常文件夹 / 游戏目录；0 = 不限）。"""
+    # 与 as_int 同语义：bool / 非法值回退 0（深度 0 = 不限）
+    if isinstance((cfg.get("check") or {}).get("scan_depth"), bool):
+        return 0
     try:
         d = int((cfg.get("check") or {}).get("scan_depth", 0))
     except Exception:
@@ -1526,8 +1574,12 @@ def as_int(value, default: int) -> int:
     """把配置里的任意值安全转成 int；类型不对（"abc"/[1]/null/bool）给默认值。
 
     配置是用户可以直接手改的 JSON，threshold_mb / interval_min 这类数值键
-    被写坏后，裸 int() 会在启动构建界面时直接抛 ValueError。
+    被写坏后，裸 int() 会在启动构建界面时直接抛 ValueError。bool 也要拦：
+    int(True)==1，把 threshold_mb 手写成 true 会被当成 1MB 而不是默认值。
     """
+    # bool 是 int 的子类，必须先判：int(True)==1 会绕过 1 的假象
+    if isinstance(value, bool):
+        return default
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -2252,15 +2304,27 @@ def _file_contains(path: str, target: str) -> bool:
 
 
 def _contains_gbk(path: str, target: str) -> bool:
+    """GBK 等非 UTF-8 日志的分块扫描：读完整文件、逐块解码查找。
+
+    块边界保留 4 字节重叠（GB18030 最长单字 4 字节）防跨块截断；
+    不再只读头部 2MB —— 大日志的关键字通常在文件尾部（最新状态追加在末尾），
+    只扫头部会把「已完成」漏判成「未完成」。
+    """
     try:
+        tail = b""
         with open(path, "rb") as f:
-            raw = f.read(2 * 1024 * 1024)   # 兜底扫描限 2MB，避免超大文件二次全读
-        for enc in ("gb18030", "gbk", "utf-8-sig"):
-            try:
-                if target in raw.decode(enc):
-                    return True
-            except Exception:
-                continue
+            while True:
+                chunk = f.read(256 * 1024)
+                if not chunk:
+                    break
+                data = tail + chunk
+                tail = chunk[-4:] if len(chunk) > 4 else chunk
+                for enc in ("gb18030", "gbk", "utf-8-sig"):
+                    try:
+                        if target in data.decode(enc, errors="replace"):
+                            return True
+                    except Exception:
+                        continue
     except Exception:
         pass
     return False
@@ -2374,8 +2438,15 @@ class Engine:
             lines += ["", "【存疑】",
                       "  " + "、".join(suspicious) if suspicious else "  无",
                       "", "=" * 50]
-            with open(self._log_path(), "w", encoding="utf-8") as f:
+            # 原子写：检查进行中用户打开 DailyCheck.txt 查看时，
+            # 直接 open 截断会让对方读到半截文件；临时文件 + os.replace 一次成形
+            p = self._log_path()
+            tmp = "%s.%d.tmp" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
         except Exception:
             pass
 
@@ -2547,6 +2618,9 @@ class Engine:
         it.files_scanned = 0
         it.log_size = 0
         it.suspicious = False
+        # 程序都没了，上一轮的异常徽章（on_error / screencap）自然失效；
+        # 不清掉的话首页会出现「程序不存在 + 异常红点」并存的自相矛盾展示。
+        it.error_flags.clear()
         it.scanned = True
         it.state = "done"
 
@@ -2693,8 +2767,17 @@ class Engine:
         cancel 由调用方在启动 worker 前清理；这里再 clear 会把用户刚点下的
         「停止」一起抹掉（GUI 线程 set 与 worker 启动之间存在竞态）。
         """
-        # 新一轮检查开始：清掉昨天的首页记号（已修复 / 手动状态），今天的保留
-        expire_marks(self.cfg)
+        # 新一轮检查开始：清掉昨天的首页记号（已修复 / 手动状态），今天的保留。
+        # expire_marks 只改内存 cfg，不落盘的话 config.json 里会一直残留昨天
+        # 的失效记号（配置脏键膨胀，且同步配置时被带到新机器）。有变化就
+        # 立即存：save_config 有进程内锁 + pid 临时文件，worker 线程调用安全。
+        if expire_marks(self.cfg):
+            save_config(self.cfg)
+        # 清掉上一轮的错误徽章：scan_errors 对 error_flags 是 |= 累加、从不重置，
+        # 不在这里清空的话，某游戏上一轮有 on_error、这轮目录已恢复正常时，
+        # 首页红点会残留到重启为止（本轮 scan_errors 会重新累加真实的命中）。
+        for it in games:
+            it.error_flags.clear()
         total = len(games)
         failed: List[str] = []
         success: List[str] = []
@@ -3047,8 +3130,25 @@ class Engine:
             req = urllib.request.Request(
                 url, data=json.dumps(msg).encode("utf-8"),
                 headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                body = resp.read(64 * 1024).decode("utf-8", errors="replace")
+            # 直连优先：系统代理配置损坏 / 代理进程失效时，urlopen 默认走代理会
+            # 必挂（通知是每天一条的推送，挂一次就整日丢失）。
+            # HTTPError（4xx/5xx）表示服务器已响应，重试代理无意义，原样抛出；
+            # 只有网络层失败（连接拒绝 / 超时 / DNS）才改用系统代理兜底一次。
+            try:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}))
+                try:
+                    with opener.open(req, timeout=10) as resp:
+                        body = resp.read(64 * 1024).decode(
+                            "utf-8", errors="replace")
+                except urllib.error.HTTPError:
+                    raise               # 服务器已响应：不重试
+                except Exception:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        body = resp.read(64 * 1024).decode(
+                            "utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                raise
             try:
                 data = json.loads(body)
                 ok = int(data.get("errcode", -1)) == 0
