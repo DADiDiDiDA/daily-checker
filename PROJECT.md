@@ -35,7 +35,7 @@
 | `theme.py` | 主题 | 3 套皮肤 × 明暗共 6 套调色板；`THEME` 单例；`tint()` / `flat()` / `scoped()` 内联样式工具 |
 | `backdrop.py` | 背景 | 玻璃模糊背景绘制 / 实时取景 |
 | `tray.py` | 托盘 | 图标绘制（青绿渐变 + 白对勾 + 红点角标）、右键菜单、悬停提示 |
-| `autostart.py` | 系统 | 开机自启注册表读写，值名 `DailyChecker`（**不要**改成 `AutomateUpdater`，会与姊妹项目互相覆盖） |
+| `autostart.py` | 系统 | 开机自启注册表读写，值名 `DailyChecker`（**不要**改成 `AutomateUpdater`，会与姊妹项目互相覆盖）；`repair()` 便携自愈（启动时把 Run 键里指向旧位置的路径改写为当前路径） |
 | `DailyChecker.spec` | 构建 | PyInstaller onefile 配置，`assets/` 打进包，`console=False` |
 | `assets/` | 资源 | 图标 png / ico |
 

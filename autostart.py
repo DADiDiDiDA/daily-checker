@@ -125,3 +125,43 @@ def disable() -> bool:
 
 def set_enabled(on: bool, silent: bool = True) -> bool:
     return enable(silent) if on else disable()
+
+
+def repair(silent: bool = True) -> bool:
+    """便携自愈：程序被移动到新位置后，把 Run 键里的旧路径改写成当前路径。
+
+    返回 True 表示做了改写；不需要改写 / 自启本来就是关的返回 False。
+    移动 exe 后若不改这里，开机仍会尝试启动旧路径（不存在则失败），
+    而界面开关因为读的是同一把键，会一直显示「开」却什么也没启动。
+    """
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            v, _ = winreg.QueryValueEx(k, VALUE_NAME)
+    except FileNotFoundError:
+        return False                          # 自启本来就关，无需修
+    except Exception:
+        return False
+    raw = str(v or "")
+    target = _command_target(raw)
+    if not target:
+        return False
+    cur = os.path.abspath(sys.executable) if getattr(sys, "frozen", False) \
+        else os.path.join(app_dir(), "app.py")
+    # 路径没变才不写。必须拿「命令里是否已含当前程序自身路径」判断：
+    # 源码模式下第一个 token 是 pythonw.exe，和 app.py 永远不相等，
+    # 用 token 相等判断会漏判，导致每次启动都重写一遍注册表。
+    if os.path.normcase(cur) in os.path.normcase(raw):
+        return False
+    # 只重写「绝对路径 + 指向本程序类型」的条目，避免把别的程序的自启项改坏
+    low = os.path.normcase(str(raw))
+    if not (("dailychecker" in low and ".exe" in low) or "app.py" in low):
+        return False
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.SetValueEx(k, VALUE_NAME, 0, winreg.REG_SZ,
+                              launch_command(silent))
+        return True
+    except Exception:
+        return False

@@ -8,7 +8,7 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · PyInstaller（单文件 exe，便携免安装） |
-| 当前版本 | **v1.7.30** |
+| 当前版本 | **v1.7.31** |
 | 仓库 | [DADiDiDiDA/daily-checker](https://github.com/DADiDiDiDA/daily-checker) |
 
 ## 目录
@@ -138,6 +138,7 @@ DailyChecker.exe --show
 
 - 检测数据目录**默认就是程序根目录**（旧版 `D:\Automate\Cache` 会在首次启动时自动迁移，不丢无错天数），可用 `check.cache_dir` 覆盖。
 - **程序目录不可写时自动回落 `%APPDATA%\DailyChecker`**：程序放进 Program Files、只读盘、网络盘，或 exe 所在 U 盘已拔出时，配置与检测数据改存用户目录，不再出现「改完设置重启就丢」。整个文件夹搬到别的电脑仍然便携（目录可写时用同目录）。
+- **便携自愈（v1.7.31）**：开了「开机自启」后把整个文件夹搬去新位置，从新位置启动一次，注册表里的自启路径会自动改写为新位置，无需手动重开自启开关。
 - 配置采用「默认值 + 浅合并」加载，旧版本配置自动兼容；文件损坏时先备份为 `.corrupt` 再回退默认值。
 
 ## 常见问题

@@ -1887,6 +1887,11 @@ def main() -> int:
               "示例: DailyChecker.exe --check --notify --quit-after --hidden\n"
               "      DailyChecker.exe --show")
         return 0
+    # 便携自愈：程序被移动后，新路径启动时把 Run 键里的旧路径改回来
+    try:
+        autostart.repair()
+    except Exception:
+        pass
     show = "--show" in flags
     start_hidden = (any(a in ("--tray", "--silent", "--background", "--hidden", "-t")
                         for a in flags) and not show)
