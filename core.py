@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.32"
+APP_VERSION = "1.7.33"
 
 # ==================== 监控配置 ====================
 
@@ -2411,6 +2411,12 @@ class Engine:
         self.cfg = cfg
         self.cancel = threading.Event()
         self.state: Dict = {}
+        # H13（v1.7.33）：本轮检查的「逻辑日期」基准（epoch 秒）。
+        # 检查开始时刻定格，keyword_today / file_today / log_today / 无错天数
+        # 全部以它为「今天」，避免跨午夜运行（23:5x 启动、00:0x 扫完）时
+        # 同一轮内用最新时间反复判断、把刚写的日志判成「昨天」。
+        # 0.0 = 尚未开始整轮（单款重扫/首次被调用时按当前时刻兜底生成）。
+        self._check_date: float = 0.0
         # 上一轮「未发现自动化程序根目录」的原因（空 = 正常扫到了）；
         # 推送消息里要带上它，否则群里只看到一堆未完成、不知道是盘没挂上
         self.missing_root_reason = ""
@@ -2420,6 +2426,25 @@ class Engine:
         # （盘符没挂上 / 根目录找不到）跳过、没敢删的
         self.pruned: List[str] = []
         self.skipped_missing: Dict[str, str] = {}
+
+    # ---------- H13：检查基准「今天」 ----------
+    def _today_key(self, what: str = "date") -> str:
+        """本轮检查的基准日期 / 年月日三元组，检查开始时刻定格。
+
+        keyword_today / file_today / log_today / 无错天数全部以它为「今天」，
+        避免跨午夜运行时（23:5x 启动、00:0x 扫完）用最新时间反复判断，
+        把同一轮刚写的日志误判成「昨天」。
+
+        what="date" 返回 "YYYY-MM-DD"；what="yday" 返回 (tm_yday, tm_year)。
+        基准未开始整轮（单款重扫 / 首次调用）时按当前时刻兜底生成：
+        单款重扫没有 run_check 刷新，常驻实例跨午夜后仍能立刻用新日期，
+        不会沿用启动日的旧基准。
+        """
+        base = self._check_date if self._check_date > 0 else time.time()
+        lt = time.localtime(base)
+        if what == "yday":
+            return (lt.tm_yday, lt.tm_year)
+        return time.strftime("%Y-%m-%d", lt)
 
     # ---------- 状态文件（检测数据目录，默认在程序根目录） ----------
     def _cache_root(self) -> str:
@@ -2554,8 +2579,13 @@ class Engine:
 
     # ---------- 单游戏扫描 ----------
     @staticmethod
-    def _files_of(folder: str, ext: Optional[str], today_only: bool = False) -> List[str]:
-        """列出符合条件的日志文件；today_only 只保留今天修改过的。"""
+    def _files_of(folder: str, ext: Optional[str], today_only: bool = False,
+                  base_time: Optional[float] = None) -> List[str]:
+        """列出符合条件的日志文件；today_only 只保留「基准日」修改过的。
+
+        base_time：H13（v1.7.33）检查开始时刻（epoch 秒），今天=基准日。
+        默认按当前时刻（旧行为，供外部直接调用时兼容）。
+        """
         if not os.path.exists(folder):
             return []
         names = [f for f in os.listdir(folder)
@@ -2565,13 +2595,15 @@ class Engine:
             names = [f for f in names
                      if any(f.lower().endswith(e) for e in exts)]
         if today_only:
-            today = time.localtime().tm_yday
+            now = time.localtime(base_time if base_time is not None else time.time())
+            today = now.tm_yday
+            base_year = now.tm_year
             keep = []
             for f in names:
                 try:
                     mt = os.path.getmtime(os.path.join(folder, f))
-                    if time.localtime(mt).tm_yday == today \
-                            and time.localtime(mt).tm_year == time.localtime().tm_year:
+                    lt = time.localtime(mt)
+                    if lt.tm_yday == today and lt.tm_year == base_year:
                         keep.append(f)
                 except OSError:
                     continue
@@ -2580,7 +2612,8 @@ class Engine:
 
     @classmethod
     def _search_in_files(cls, folder: str, target: str, ext: Optional[str],
-                         method: str = "keyword") -> Tuple[bool, int, str]:
+                         method: str = "keyword",
+                         base_time: Optional[float] = None) -> Tuple[bool, int, str]:
         today_only = method in ("keyword_today", "log_today")
         if not os.path.exists(folder):
             return False, 0, f"自动化程序日志文件夹不存在：{folder}"
@@ -2589,11 +2622,12 @@ class Engine:
         if not (target or "").strip():
             return False, 0, "未设置完成关键字"
         if method == "log_today":
-            names = cls._files_of(folder, ext, today_only=True)
+            names = cls._files_of(folder, ext, today_only=True, base_time=base_time)
             return (True, len(names), "") if names else (False, 0, "")
         scanned = 0
         try:
-            names = cls._files_of(folder, ext, today_only=today_only)
+            names = cls._files_of(folder, ext, today_only=today_only,
+                                  base_time=base_time)
             for name in names:
                 path = os.path.join(folder, name)
                 try:
@@ -2628,8 +2662,13 @@ class Engine:
 
     @classmethod
     def _match_method(cls, folder: str, ext: Optional[str], method: str,
-                      keyword: str, file_target: str) -> Tuple[bool, int, str]:
-        """单种判断方式的判定：返回 (是否满足, 扫描文件数, 错误)。"""
+                      keyword: str, file_target: str,
+                      base_time: Optional[float] = None) -> Tuple[bool, int, str]:
+        """单种判断方式的判定：返回 (是否满足, 扫描文件数, 错误)。
+
+        base_time：H13（v1.7.33）检查开始时刻；file_today 的「今天」用它判断。
+        缺省用当前时刻（外部直接调用时兼容旧行为）。
+        """
         if method in FILE_METHODS:
             if not file_target:
                 return False, 0, "未设置目标文件名"
@@ -2641,13 +2680,14 @@ class Engine:
             if method == "file_today":
                 try:
                     mt = time.localtime(os.path.getmtime(path))
-                    now = time.localtime()
+                    now = time.localtime(
+                        base_time if base_time is not None else time.time())
                     if (mt.tm_yday, mt.tm_year) != (now.tm_yday, now.tm_year):
                         return False, 1, ""
                 except OSError:
                     return False, 1, ""
             return True, 1, ""
-        return cls._search_in_files(folder, keyword, ext, method)
+        return cls._search_in_files(folder, keyword, ext, method, base_time)
 
     def _candidate_folders(self, it: Game, rule: dict) -> List[str]:
         """日志文件夹判定：自动化程序目录 + 它下面指定的几个日志文件夹。
@@ -2712,10 +2752,12 @@ class Engine:
         done = False
         scanned = 0
         errs: List[str] = []
+        # H13：整轮检查的「今天」基准，判定循环只取一次
+        base_time = self._check_date if self._check_date > 0 else time.time()
         for m in methods:
             for idx, folder in enumerate(folders):
                 ok, n, err = self._match_method(folder, it.extension, m,
-                                                it.target, file_target)
+                                                it.target, file_target, base_time)
                 scanned += n
                 # 附加文件夹不存在是常态，只报主自动化程序目录的错误，别刷一屏
                 if err and idx == 0:
@@ -2839,7 +2881,7 @@ class Engine:
                        daily_failed: Set[str]) -> None:
         if not streak_check_enabled(self.cfg):
             return                     # 关掉后既不清零也不累加，状态文件原样保留
-        today = time.strftime("%Y-%m-%d")
+        today = self._today_key("date")   # H13：与判定同基准，跨午夜不漂移
         games_state = self.state.get("games")
         if not isinstance(games_state, dict):
             games_state = {}
@@ -2869,7 +2911,12 @@ class Engine:
         cancel 由调用方在启动 worker 前清理；这里再 clear 会把用户刚点下的
         「停止」一起抹掉（GUI 线程 set 与 worker 启动之间存在竞态）。
         """
-        # 新一轮检查开始：清掉昨天的首页记号（已修复 / 手动状态），今天的保留。
+        # 新一轮检查开始：先定格本轮「今天」基准（H13，v1.7.33）。
+        # keyword_today / file_today / log_today / 无错天数都以它为今天——
+        # 23:5x 启动、00:0x 才扫完的跨午夜轮，同一轮内始终按启动日判断，
+        # 不会把刚写的日志判成「昨天」，无错天数也不会记到新的一天。
+        self._check_date = time.time()
+        # 清掉昨天的首页记号（已修复 / 手动状态），今天的保留。
         # expire_marks 只改内存 cfg，不落盘的话 config.json 里会一直残留昨天
         # 的失效记号（配置脏键膨胀，且同步配置时被带到新机器）。有变化就
         # 立即存：save_config 有进程内锁 + pid 临时文件，worker 线程调用安全。
