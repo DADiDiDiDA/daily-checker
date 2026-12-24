@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.7.31"
+APP_VERSION = "1.7.32"
 
 # ==================== 监控配置 ====================
 
@@ -573,12 +573,19 @@ def rule_ext(rule: dict, game: Optional[GameConfig]) -> Optional[str]:
 
     空 = 不过滤，扫描所有文件。内置规则的 ext 一律为空（它们靠日志关键字判断），
     若不回退到 game.extension，扫描就会在自动化程序根目录下把所有文件
-    （exe / dll / 图片 / 配置）逐个整读一遍，既慢又容易在备份文件里误命中关键字。"""
+    （exe / dll / 图片 / 配置）逐个整读一遍，既慢又容易在备份文件里误命中关键字。
+
+    H5（v1.7.32）：规则与游戏后缀**双双为空**时（自定义游戏没填 ext、规则也没填），
+    回退 ".log" —— 本程序检查的是自动化程序日志，不该整读程序根目录下所有文件；
+    内置游戏 extension 本就是 ".log"，此回退不影响它们。用户想扫其它后缀（如 .txt）
+    可在规则里显式填写。"""
     ext = str((rule or {}).get("ext") or "").strip()
     if ext:
         return ext
     gext = str(getattr(game, "extension", "") or "").strip()
-    return gext or None
+    if gext:
+        return gext
+    return ".log"
 
 
 def parse_exts(ext: Optional[str]) -> Optional[List[str]]:
@@ -1832,16 +1839,26 @@ def folder_keyword_hit(name: str, folder_map: dict) -> bool:
 
 
 def _has_hit_subdir(path: str, folder_map: dict, excludes) -> bool:
-    """该目录的子目录里是否还有命中项 —— 用来识别「装着一堆游戏的分组目录」。
+    """该目录的子目录里是否还装着「独立游戏程序根目录」—— 用来识别分组目录。
 
-    My-maawork 这类容器目录本身命中 "maa" 关键词，但它下面每个游戏目录也命中；
-    只看顶层目录名会把容器当成一款游戏。读不到就返回 False（宁可保留）。
+    My-maawork 这类容器目录本身命中 "maa" 关键词（会被当成明日方舟），但它
+    下面每个 MFAAxxx 子目录也都是独立游戏。只看顶层目录名会把容器当成一款游戏。
+
+    判断「子目录是独立程序根目录」不能只看关键字命中：Maa_bbb 自带的
+    MaaAgentBinary / maafw 子目录也含 "maa"，但它们不是游戏，只是同款程序的
+    内部组件（旧实现把 Maa_bbb 误判成容器 → 崩坏三无错天数被踢出统计/H1）。
+    所以这里要求子目录名是「MFAA 系程序根目录」形态：以 mfaa 开头，或与映射表
+    键精确相等（覆盖用户自定义/非 MFAA 命名的容器）。读不到就返回 False
+    （宁可保留，也不要误删）。
     """
     try:
+        exact = {str(k).lower() for k in folder_map}
         for n in os.listdir(path):
             p = os.path.join(path, n)
-            if os.path.isdir(p) and folder_keyword_hit(n, folder_map) \
-                    and not is_excluded_dir(p, excludes):
+            if not os.path.isdir(p) or is_excluded_dir(p, excludes):
+                continue
+            low = str(n).lower()
+            if low.startswith("mfaa") or low in exact:
                 return True
     except Exception:
         pass
@@ -2744,7 +2761,9 @@ class Engine:
                 hits = [d for d in dirnames if d in target_set]
                 if not hits:
                     continue
-                display = self._resolve_game_name(dirpath, folder_map, by_name)
+                display = self._resolve_game_name(
+                    dirpath, folder_map, by_name, scan_roots=roots,
+                    excludes=excludes)
                 if (not display or display in set(get_excluded(self.cfg))
                         or display in disabled):
                     continue                    # 认不出 / 被排除 / 单独关掉 onerror 的，都不写进统计
@@ -2758,23 +2777,52 @@ class Engine:
         return found
 
     @staticmethod
-    def _resolve_game_name(dirpath: str, folder_map: dict, by_name: dict) -> str:
+    def _resolve_game_name(dirpath: str, folder_map: dict, by_name: dict,
+                           scan_roots=None, excludes=None) -> str:
         """沿目录树往上找能对应到已知游戏的一层。
 
         异常目录可能嵌在 debug/ 之类的子目录里，只取父目录名会凭空造出
         一个叫「debug」的游戏条目，污染通知和天数统计。
+
+        匹配优先级（v1.7.32，修 H2）：
+        1. 目录路径精确命中某款游戏的实际程序目录（program_dir / folder → 直接归属）。
+           My-maawork\\MFAACookie 这类自定义游戏目录名没有映射关键词，以前会被
+           上溯误挂到「明日方舟」（My-maawork 含子串 maa）；精确匹配保证异常归到
+           游戏本身，不再连坐清零别的游戏的无错天数。
+        2. 当前目录若是容器父层（My-maawork 这类，子目录里还装着独立游戏程序目录），
+           不参与关键词映射，避免把容器里的零散异常记到错误游戏；真实游戏目录
+           （Maa_bbb / BetterGI，子目录是内部组件而非游戏）照常参与映射。
+        3. 文件夹名按映射解析成已知游戏（原有逻辑，兼容自动发现的程序目录）。
         """
+        games = list(by_name.values())
+        exact = []
+        for g in games:
+            for cand in (g.program_dir, g.folder):
+                s = str(cand or "").strip()
+                if s:
+                    exact.append((os.path.normcase(os.path.normpath(s)), g.name))
+        scan_roots = {os.path.normcase(os.path.normpath(d))
+                      for d in (scan_roots or [])}
+        excludes = excludes or []
         cur = os.path.normpath(dirpath)
         while True:
             name = os.path.basename(cur)
+            cur_norm = os.path.normcase(os.path.normpath(cur))
             if name:
-                mapped = resolve_folder_name(name, folder_map)
-                if mapped in by_name:
-                    return mapped
-            parent = os.path.dirname(cur)
-            if parent == cur:
+                for np_, gname in exact:
+                    if np_ == cur_norm:
+                        return gname
+                # 容器父层跳过：只有真正「子目录里装着独立游戏」的目录才跳过映射
+                # （My-maawork → 子目录 mfaa*/映射键）；Maa_bbb 子目录是
+                # MaaAgentBinary/maafw（内部组件），不判定为容器，照常映射到崩坏三。
+                if not _has_hit_subdir(cur, folder_map, excludes):
+                    mapped = resolve_folder_name(name, folder_map)
+                    if mapped in by_name:
+                        return mapped
+            par = os.path.dirname(cur)
+            if par == cur:
                 return ""
-            cur = parent
+            cur = par
 
     def update_streaks(self, all_games: List[str], error_games: Set[str],
                        daily_failed: Set[str]) -> None:
@@ -2901,11 +2949,8 @@ class Engine:
                 return {"cancelled": True}
         folder_error_games = sorted(error_found.keys())
         excluded_disp = set(get_excluded(self.cfg))
-        folder_map = get_folder_map(self.cfg)
-        all_games = sorted(resolve_folder_name(n, folder_map)
-                           for n in self._maawork_dirs()
-                           if resolve_folder_name(n, folder_map) not in excluded_disp)
-        self.update_streaks(all_games, set(folder_error_games), set(failed))
+        streak_names = self._streak_game_names(excluded_disp)
+        self.update_streaks(streak_names, set(folder_error_games), set(failed))
 
         # 把最新无错天数写回条目
         streaks = self.state.get("games", {}) or {}
@@ -2935,7 +2980,21 @@ class Engine:
             "skipped_missing": dict(self.skipped_missing),
         }
 
+    def _streak_game_names(self, excluded: Set[str]) -> List[str]:
+        """无错天数统计的「游戏全集」：全部清单游戏（内置 + 自定义，去掉已移除），
+        剔除被排除的。以前用 _maawork_dirs() 的「扫描结果」当全集，My-maawork
+        下的 MFAA 游戏和其它非顶层映射游戏（如崩坏三）不参与统计，日期永远不推进。
+        """
+        names = [g.name for g in all_games(self.cfg) if g.name not in excluded]
+        return sorted(set(names), key=str.lower)
+
     def _maawork_dirs(self) -> List[str]:
+        """[已废弃，仅保留兼容外部脚本引用] 扫描根顶层的「自动化程序目录名」。
+
+        v1.7.32 起无错天数统计改用 `_streak_game_names()`（all_games 全集），
+        不再用本方法的扫描结果当全集（那是 H1 冻结的根因之一）。保留定义
+        以免仓库外的回归脚本引用时报错，但**不要再用于任何统计口径**。
+        """
         folder_map = get_folder_map(self.cfg)
         excludes = get_scan_excludes(self.cfg)
         cand: List[tuple] = []          # [(目录名, 完整路径)]
@@ -2969,9 +3028,8 @@ class Engine:
     def build_error_message(self, result: dict) -> str:
         error_found: Dict[str, Set[str]] = result["folder_errors"]
         games_state = self.state.get("games", {}) or {}
-        folder_map = get_folder_map(self.cfg)
-        all_games = sorted(resolve_folder_name(n, folder_map)
-                           for n in self._maawork_dirs())
+        excluded_disp = set(get_excluded(self.cfg))
+        all_games = self._streak_game_names(excluded_disp)
         error_games = set(error_found.keys()) | set(result["failed"])
         lines: List[str] = []
         if error_found:

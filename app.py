@@ -284,6 +284,12 @@ class MainWindow(QWidget):
         # 等到检查+通知都结束再退出（调用方靠「进程退出」判断这步完成）。
         self._cli_waiters: list = []
         self._cli_quit_after = bool(self._cli.get("quit_after"))
+        # H12：CLI 忙时排队的检查/通知轮次。常驻实例检查进行中收到转发 --check
+        # 时，不能消费「正在跑的旧一轮」的 _cli_override（会把该轮自动推送吞掉），
+        # 也不能立刻回执（触发进程会误以为新检查已完成）。统一排到当前轮彻底
+        # 结束（含通知收发完）再补跑、再回执；带 --quit-after 的照常最后退出。
+        self._cli_queue: list = []       # 排队待补跑的 CLI 检查参数（dict 栈为先进先出）
+        self._cli_notify_queue = False   # 通知 worker 忙时转发的 --notify 是否在等补发
         self._dragging = False
         self._drag_pos = QPoint()
         self._bg = None
@@ -891,11 +897,30 @@ class MainWindow(QWidget):
         self._shutdown()
 
     def _complete_cli_round(self) -> None:
-        """一轮带 --quit-after 的检查/通知真正结束：回执触发进程后必定退出。
+        """一轮 CLI 检查/通知真正结束：先补跑排队轮次，再回执触发进程、按需退出。
 
-        检查完成但没发通知、或通知 worker 发完，都走这里；单实例转发的触发
-        进程收到回执才退出，调用方据此判断「这步跑完了」再往下走。
+        H12 之前：检查进行中收到转发 --check 会消费正在跑的旧一轮 _cli_override
+        （自动推送被吞）并拿旧轮回执（触发进程以为新检查已完成）。现在统一在
+        这里先检查是否有排队的 CLI 检查/通知：
+          - _cli_queue 有项 → 补跑（触发进程等的正是这一轮），不回执不退；
+          - _cli_notify_queue 为真 → 通知 worker 忙时排队的 --notify，等补发完；
+          - 检查 worker 仍在跑 → 绝不提前回执（排队轮次还没出结果）。
+        都清空后才回执触发进程；带 --quit-after 的照常最后退出。
         """
+        # H12：补跑排队的 CLI 检查轮次（触发进程等的是这一轮的结果）
+        if self._cli_queue and not (self.check_worker and self.check_worker.isRunning()):
+            c = self._cli_queue.pop(0)
+            self._cli_override = c
+            QTimer.singleShot(0, lambda: self.start_check(silent=True))
+            return
+        # H12：通知 worker 忙时排队的 --notify，等当前通知发完再补发
+        if self._cli_notify_queue and not (self.notify_worker and self.notify_worker.isRunning()):
+            self._cli_notify_queue = False
+            QTimer.singleShot(0, self._cli_send_notify)
+            return
+        # 排队的轮次还在跑：绝不提前回执
+        if self.check_worker and self.check_worker.isRunning():
+            return
         for sock, req_id in getattr(self, "_cli_waiters", []):
             try:
                 sock.write(json.dumps(
@@ -949,6 +974,13 @@ class MainWindow(QWidget):
 
     def start_check(self, silent: bool = False) -> None:
         if self.check_worker and self.check_worker.isRunning():
+            # H12：CLI 转发 --check 撞上正在运行的检查时，不消费旧轮、不吞自动推送。
+            # 把这一轮参数和等待连接都挪进队列，等当前轮彻底结束（含通知）再补跑。
+            # 手动 F5 / 定时器触发的 start_check 不排队（它们不等待回执，语义也是
+            # 轮询式的，重入不会造成语义错误）。
+            if getattr(self, "_cli_override", None) is not None:
+                self._cli_queue.append(dict(self._cli_override))
+                self._cli_override = None
             return
         # 手动 / 启动首检 / 自动调度共用这一个入口：都算「最近一次检查」，
         # 避免刚手动查完调度器又立刻补一轮
@@ -1190,6 +1222,11 @@ class MainWindow(QWidget):
 
     def _cli_send_notify(self) -> None:
         """CLI 转发过来的纯 --notify：没结果/没渠道也要回执，别让触发进程干等。"""
+        if self.notify_worker and self.notify_worker.isRunning():
+            # H12：通知 worker 忙时排队的 --notify 不消费旧轮结果，也不提前回执；
+            # 等当前通知发完由 _complete_cli_round 触发补发。
+            self._cli_notify_queue = True
+            return
         self.send_notify(source="cli")
         if not (self.notify_worker and self.notify_worker.isRunning()):
             self._complete_cli_round()
