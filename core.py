@@ -1203,13 +1203,24 @@ def load_notify_state(cfg: dict) -> dict:
         with open(notify_state_path(cfg), "r", encoding="utf-8") as f:
             st = json.load(f)
         if not isinstance(st, dict):
-            return dict(default)
+            raise ValueError("notify_state.json 顶层不是对象")
         for k, v in default.items():
             st.setdefault(k, v)
         return st
     except Exception:
         # 文件不存在 / 写坏 / 无权限：都当作「今天没推过」，宁可多推一次，
         # 也别因为一个坏文件把当天的通知彻底吞掉。
+        # H9（v1.7.32）：文件**存在但损坏**时，先把坏文件备份成 .corrupt
+        # 再回默认。这样「坏文件 → 今天没推过 → 多推一次」只发生一次：
+        # 下次 mark_notified 成功写盘会原子替换掉坏文件，不会反复多推；
+        # .corrupt 也保留原始内容供排查（与 error_detect_state 的做法一致）。
+        path = notify_state_path(cfg)
+        try:
+            if os.path.isfile(path):
+                import shutil
+                shutil.copy2(path, path + ".corrupt")
+        except Exception:
+            pass
         return dict(default)
 
 
@@ -2888,12 +2899,14 @@ class Engine:
             guard + "（检查盘符或「扫描目录」）" if guard else "")
         self.missing_programs: Dict[str, str] = {}
 
-        # 第三道护栏：一次性大面积缺失（≥5 款且占 3/4 以上）更像「扫描目录指错了」
-        # 而不是「用户把程序都删了」。这时候照单全删等于清空清单，宁可让用户手动处理。
+        # 第三道护栏：一次性大面积缺失更像「扫描目录指错了」而不是「用户把程序都删了」。
+        # 阈值（v1.7.32 收紧）：≥5 款**且** ≥2/3（约 67%）。旧值 ≥3/4（75%）在 20 款
+        # 清单下 6 款缺失（30%）就会触发，目录结构调整时照单全删太危险；改 2/3 后
+        # 20 款需 ≥14 款缺失才拦，中小清单（6~8 款）的 5 款绝对下限仍有效。
         considered = [it for it in games if not it.excluded]
         missing_cnt = sum(1 for it in considered if not it.program_exists)
         bulk_block = ""
-        if prune and missing_cnt >= 5 and missing_cnt >= len(considered) * 0.75:
+        if prune and missing_cnt >= 5 and missing_cnt >= len(considered) * 2 / 3:
             bulk_block = (f"本轮 {missing_cnt}/{len(considered)} 款程序同时找不到，"
                           "疑似扫描目录或盘符配置有误")
 

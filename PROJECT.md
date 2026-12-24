@@ -257,8 +257,9 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **三道安全护栏**（缺一个就会出现「盘没挂上 / 目录指错 → 整份清单被清空」）：
   - `core.missing_program_guard(cfg)`：配了扫描根目录但一个都打不开 → 整轮不删；
   - `core._drive_alive(path)`：这一款所在盘符不可用 → 单个不删；
-  - **大面积同时缺失**：`missing >= 5 且 >= 3/4` → 整轮不删（更像扫描目录指错，
-    而不是用户把程序都删了）。阈值写在 `Engine.run_check()` 里，命中时
+  - **大面积同时缺失**：`missing >= 5 且 >= 2/3`（v1.7.32 从 `>= 3/4` 收紧；20 款
+    清单下需 ≥14 款缺失才拦，目录结构调整误删风险更低）→ 整轮不删（更像扫描目录
+    指错，而不是用户把程序都删了）。阈值写在 `Engine.run_check()` 里，命中时
     `bulk_block` 文案进 `detail` 与通知。
   三者命中都走「本轮跳过未移除」，通知里单列并说明原因。
 - **通知**：`Engine.pruned` / `Engine.skipped_missing` 与 `missing_programs` 一起喂给
