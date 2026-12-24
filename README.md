@@ -132,7 +132,7 @@ DailyChecker.exe --show
 | --- | --- |
 | `config/config.json` | 全部设置、规则库、游戏绑定、手动状态。 |
 | `error_detect_state.json` | 异常监控状态与连续无错天数（原子写入，带 `.tmp` 过渡；损坏时备份为 `.corrupt` 再回默认） |
-| `notify_state.json` | 今天是否已推送过（日期 / 时间 / 来源）。删掉即当作今天没推过，下次检查会重新自动推送 |
+| `notify_state.json` | 今天是否已推送过（日期 / 时间 / 来源）。文件损坏时先备份为 `.corrupt` 再当作今天没推过；删掉同样当作今天没推过，下次检查会重新自动推送 |
 | `DailyCheck.txt` | 最近一次日常检查的日报 |
 | `crash.log` | Qt 事件循环异常的兜底日志（超过 1MB 自动轮转为 `.log.1`，同类异常 60 秒内折叠） |
 
@@ -177,6 +177,14 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 | --- | --- |
 | [README.md](README.md) | 本页：项目介绍、功能、使用与配置 |
 | [update.md](update.md) | 全部历史版本更新记录（按版本倒序） |
-| [PROJECT.md](PROJECT.md) | 给 AI / 开发者看的项目地图：模块职责、数据模型、主流程、关键不变量 |
+| [PROJECT.md](PROJECT.md) | 给 AI / 开发者看的项目地图：AI 接手须知、系统模型、关键不变量、扩展点与验证流程（§1–§9 权威，附录为历史原文） |
+
+## 给 AI 看的边界
+
+- **不做什么**：不读游戏客户端日志、不联网查游戏账号、不自动执行游戏/脚本、不修复异常、不更新程序（更新由 automate-updater 负责）。「游戏」在本项目中是一条指向自动化程序目录的监控项。
+- **不能破的约束**：所有业务判定只在 `core.py` 一处落地，UI 不复制一份；「未完成」走 `effective_failed()`，首页体系走 `home_attention_visible()`；本轮「今天」基准由 `Engine._check_date` 定格；无错天数全集走 `_streak_game_names()`；异常归属程序目录精确优先；程序自动移除过三道护栏；推送判定走 `plan_notify()`；自启值名固定 `DailyChecker`。完整清单与代码位置见 [PROJECT.md](PROJECT.md) §4。
+- **改完怎么验证**：核心逻辑改动补纯 Python 断言（惯例 `_test/verify_dc_v<版本>.py`），UI 改动补离屏 `MainWindow` 冒烟（`win._save_cfg` 打 no-op）；测试隔离 `core.config_dir` / `core.data_root`；打包 `python -m PyInstaller DailyChecker.spec --noconfirm --clean`。
+- **术语约定**：「游戏」= 监控项；「规则」= 判定方式 + 关键字/文件名 + 后缀；「高级规则」= 自带 `scan_folder` 的规则；「onerror / 错误检测」= `on_error` / `screencap` 异常目录监控；「展开层」不用于本项目（配置为单文件 `config/config.json`）。
+- **文档与代码不一致时**：以当前代码为准修订文档并单列清单供维护者复核，不顺手改代码或版本号。
 
 姊妹项目：[自动化更新器 AutomateUpdater](https://github.com/DADiDiDiDA/automate-updater) —— 批量检测并更新本机从 GitHub 下载的绿色版程序。

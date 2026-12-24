@@ -1,3 +1,159 @@
+# 日常检查器（DailyChecker）· AI 接手须知与项目地图
+
+> 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
+> 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.7.33"`。
+> 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
+> 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
+
+---
+
+## 1. 30 秒看懂
+
+| 问题 | 答案 |
+| --- | --- |
+| 解决什么 | 扫描本机**自动化程序**（MAA / BetterGI / March7thAssistant 等）写出的日志，判定内置 20 款 + 自定义游戏的「今日日常」是否完成；额外监控 `on_error` / `screencap` 异常目录、`debug` 日志体积、连续无错天数；GUI / 托盘 / 定时 / 钉钉通知 / 命令行一次性检查 |
+| 不做什么 | 不读游戏客户端日志、不联网查游戏账号、不自动执行游戏/脚本、不修复异常、**不更新任何程序**（那是姊妹项目 automate-updater 的职责） |
+| 入口在哪 | 应用入口 `app.py` `MainWindow` `:250`、`main()`；纯逻辑引擎 `core.py` `Engine` `:2406`；页面 `pages.py`；托盘 `tray.py`；自启 `autostart.py`（注册表值名固定 `DailyChecker`） |
+| 一轮检查 | `MainWindow.start_check()` `:975` → `CheckWorker` `:112` → `core.Engine.run_check()` `:2908` → `expire_marks()` → `collect()` → 逐款 `_candidate_folders()` / `_files_of()` / `_match_method()` → `scan_errors()` → `update_streaks()` → `save_error_state()` / `save_daily_log()` → `build_all_messages()` → 通知 |
+| 核心约定 | 所有业务判定集中在 `core.py`，**不要在 UI 里复制一份**；`core.py` 只依赖标准库、不 import PySide6；与 automate-updater 共用同源 UI 框架（`app.py` 前 ~110 行、`theme.py`、`backdrop.py`、`widgets.py`），修通用控件坑时评估同步 |
+
+## 2. 系统模型
+
+**依赖方向（单向，不要反向 import）**：
+
+```
+app.py ──> pages.py ──> widgets.py ──> theme.py
+   │             │                └──> backdrop.py
+   └──> core.py（纯标准库，不认识任何 Qt 类） <── pages.py 也直接调用
+```
+
+`app.py` 有 3 个 `QThread` worker：`CheckWorker` `:112`、`NotifyWorker` `:151`、`TestDingWorker` `:134`；通过 `Signal` 回主线程（Qt 槽异常被吞，靠 `_excepthook` 写 `crash.log`）。`pages.py` 通过行级 signal 把用户操作冒泡给 `MainWindow`，页面间不互相持有引用。
+
+**检查与判定数据流**：
+
+```
+扫描根目录 scan_dirs（depth + excludes）
+  ├─ collect()：内置 20 款 + custom_games，剔除 excluded / removed_games；program_dir_of() 保证指向自动化程序根目录
+  ├─ rule_id_for()：rule_map[name] → default_rule → 旧版 methods 推断 → DEFAULT_RULE_MAP
+  ├─ _candidate_folders()：高级规则用 rule_scan_folders() 直接定目录；否则 logs/log/debug/.log 顶层
+  ├─ _files_of() + _match_method()：5 种方式任一命中即 daily="done"；双空后缀回退 ".log"
+  ├─ scan_errors()：找 on_error/screencap → _resolve_game_name()（程序目录精确优先 → 容器判定 → 关键词映射最长匹配）→ game_error_check_enabled() 过滤
+  └─ update_streaks()：全集 = _streak_game_names()（all_games 剔除排除项/已移除），按自然日更新连续无错天数
+        ↓
+  save_error_state() / save_daily_log() / build_all_messages() → plan_notify() → NotifyWorker / 系统通知
+```
+
+**日期基准（v1.7.33）**：`Engine._check_date` 在 `run_check()` 开头定格本轮「今天」，`_today_key()` 统一供 `keyword_today` / `file_today` / `log_today` / `update_streaks()` 使用；单款重扫在基准未设时按当前时刻兜底。
+
+## 3. 模块职责表
+
+| 文件 | 层 | 职责 / 关键入口 |
+| --- | --- | --- |
+| `core.py` | 纯逻辑 | `BUILTIN_RULES`（6 条）/ `DAILY_GAMES`（20 款）/ `DEFAULT_RULE_MAP`；规则库 CRUD `rule_id_for()` `:491`、`rule_ext()` `:571`、`rule_is_advanced()` `:360`、`rule_scan_folders()` `:396`；路径与配置 `config_dir()` `:790`、`config_path()` `:859`、`load_config()` `:918`、`_sanitize_check_cfg()` `:1006`、`save_config()` `:1146`、`cleanup_runtime()` `:866`；推送状态 `plan_notify()` `:1269`、`load_notify_state()` `:1200`、`mark_notified()` `:1235`；`Engine` `:2406`：`run_check()` `:2908`、`scan_item()`、`scan_errors()` `:2785`、`_resolve_game_name()` `:2833`、`update_streaks()` `:2880`、`_streak_game_names()` `:3043`、`_today_key()` `:2431`；判定口径 `effective_failed()` `:2284`、`home_attention_visible()` `:2273`、`expire_marks()` `:2181`、`game_error_check_enabled()` `:2058`、`prune_missing_program()` `:1912`、`missing_program_guard()` `:1947`、`_has_hit_subdir()` `:1852` |
+| `app.py` | 应用 | `CheckWorker` / `NotifyWorker` / `TestDingWorker`；`MainWindow` `:250`（`_apply_schedule()` `:790`、`_on_schedule_tick()` `:800`、`_complete_cli_round()` `:899`、`start_check()` `:975`、`_on_check_finished()` `:1033`、`_flush_live_edits()` `:843`、`_shutdown()` `:861`）；命令行解析、单实例 IPC、`main()`、`_excepthook` |
+| `pages.py` | 页面 | `DashboardView`（总览）、`GameListView` / `GamesPage`、`RulesView` / `GameRulesView` / `FolderMapView`（判定规则三子页）、`SettingsPage`、`retint_subtree()` `:46`、全部 `ThemedDialog` |
+| `widgets.py` | 控件 | 与 automate-updater 同源：`NavButton` / `Card` / `Badge` / `Chip` / `GameRow` / `StatTile` / `Toast` / `ToggleSwitch` / `ThemedCombo` / `NumberStepper` / `WrapLabel` / `ElideLabel` / `SuffixMultiSelect` |
+| `theme.py` / `backdrop.py` | 主题 / 背景 | 3 套皮肤 × 明暗（6 套调色板）；`THEME` 单例；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
+| `tray.py` | 托盘 | 青绿渐变 + 白对勾 + 红点角标、右键菜单、悬停提示 |
+| `autostart.py` | 系统 | 开机自启注册表值名 `DailyChecker`；`repair()` `:130` 便携自愈 |
+| `DailyChecker.spec` / `assets/` | 构建 / 资源 | PyInstaller onefile，`console=False`；图标 png / ico |
+
+## 4. 关键不变量（改代码前必须看）
+
+| 不变量（一句话） | 代码位置 |
+| --- | --- |
+| 「未完成」唯一判定走 `effective_failed()`，首页统计/关注列表/托盘角标/侧栏数字统一走 `home_attention_visible()`；`forced` 完全退出首页体系，`done` 仍参与异常提醒 | `core.py:2284` / `:2273` |
+| 规则解析优先级固定 `rule_map[name]` 非空且有效 → `default_rule` → 旧版 `methods` 推断 → `DEFAULT_RULE_MAP`；`is_game_bound()` 只认有效显式绑定 | `core.py:491 rule_id_for()` / `:539 is_game_bound()` |
+| `rule_ext()` 在规则 `ext` 与游戏 `extension` 双空时回退 `".log"`，防止整读程序根目录 | `core.py:571 rule_ext()` |
+| 高级规则（`advanced=True` 且 `scan_folder` 非空）直接返回 `rule_scan_folders()` 的目录，不加程序根目录、不套 `check.log_folders` | `core.py:360 rule_is_advanced()` / `:396 rule_scan_folders()`、`core.py:2692 _candidate_folders()` |
+| 本轮「今天」基准由 `Engine._check_date` 定格，`keyword_today` / `file_today` / `log_today` / 无错天数必须同源 `_today_key()` | `core.py:2419` / `:2431` / `:2756` / `:2884` / `:2918` |
+| 无错天数全集走 `Engine._streak_game_names()`（`all_games` 剔除排除项与 `removed_games`）；容器判定 `_has_hit_subdir()` 只认 `mfaa*` 开头或与映射键精确相等 | `core.py:3043` / `:1852` |
+| 异常归属 `_resolve_game_name()` 先做程序目录精确匹配（`normcase` 逐层比对），再套容器判定跳过，最后才走关键词映射「包含即命中、取最长」 | `core.py:2833` |
+| `onerror` 过滤是总开关 AND 每行开关，唯一判定入口 `game_error_check_enabled()`，且过滤放在 `_resolve_game_name()` 之后 | `core.py:2058`、`core.py:2785 scan_errors()` |
+| 程序不存在自动移除只在主线程 `_on_check_finished()` 执行，且必须过三道护栏：`missing_program_guard`（全部根不可用）、`_drive_alive`（盘符不可用）、`bulk_block`（`missing >= 5 且 >= 2/3`）；自动移除的程序不再进通知与 toast | `core.py:1947`、`core.py:2955`、`app.py:1033` |
+| 推送判定唯一入口 `plan_notify()`；`mark_notified()` 只在真的发出去后调用；状态文件 `notify_state.json` 独立存储（不塞进 `config.json`），损坏备份 `.corrupt` 后回落「今天没推过」 | `core.py:1269` / `:1235` / `:1200` |
+| 单实例 IPC 消息 `{show, hidden, cli, req_id, wait}`；带 `--check`/`--notify` 的触发进程登记 `win._cli_waiters`，由 `_complete_cli_round()` 回执；忙时 CLI 检查入 `_cli_queue`、通知入 `_cli_notify_queue`，先补队列再回执；`--quit-after` 强制生效 | `app.py:291` / `:899` / `:982` |
+| `config_dir()` 可写探测按「程序根目录 → `%APPDATA%\DailyChecker`」，结果缓存 `_CONFIG_DIR_CACHE`；探针按 pid 命名，测试须整体替换 `core.config_dir` | `core.py:790` |
+| 状态文件原子写 `.tmp` + `fsync` + `os.replace`；`save_config()` 持 `_CFG_LOCK` + pid 临时文件；新增 dict/list 型 `check` 字段必须进 `_CHECK_DICT_FIELDS` / `_CHECK_LIST_FIELDS` | `core.py:996` / `:1006` / `:1146` |
+| 开机自启值名固定 `DailyChecker`（**不可**改成 `AutomateUpdater`）；默认配置不得内置任何真实钉钉凭证 | `autostart.py`、`core.py:71 DEFAULT_DING` |
+
+## 5. 常见坑（现象 → 原因 → 怎么避免）
+
+| 现象 | 原因 | 怎么避免 |
+| --- | --- | --- |
+| 跨午夜检查后误判未完成 / 无错天数记错日 | 判定与统计用 `time.localtime()` 最新时刻，跨零点后日志变成「昨天」 | 全链路用 `Engine._check_date` / `_today_key()` |
+| 15/20 款游戏无错天数冻结 | 全集只用 `_maawork_dirs()` 顶层命中项，容器判定把 `MaaAgentBinary` 当分组目录 | 走 `_streak_game_names()` + 收紧 `_has_hit_subdir()` |
+| 异常连坐挂到「明日方舟」并清零无错天数 | `_resolve_game_name` 只走关键词映射，`My-maawork` 含 "maa" | 程序目录精确优先于关键词映射 |
+| 规则/游戏后缀双空时扫描极慢 | `rule_ext` 返回 `None`（不过滤），整读程序根目录 | 双空回退 `".log"`；要扫其它后缀显式填 `ext` |
+| 「检查显示未完成但我做完了」 | 日志不在 `logs/log/debug` 顶层、规则选「仅今天」而文件时间不对、或 UTF-8 未命中但 GBK 尾部关键字（大日志） | 高级规则补 `scan_folder`；`_contains_gbk()` 全文件 256KB 分块 + 4 字节重叠扫描 |
+| 程序目录不可写后设置丢失 | 写盘抛 OSError 被 Qt 槽吞 | `config_dir()` 探测回落 `%APPDATA%\DailyChecker` |
+| 盘临时掉线导致整份清单被清空 | 自动移除无护栏 | 三道护栏 + `bulk_block`（≥5 且 ≥2/3 整轮不删） |
+| 手动标记在总览生效、列表页不生效 | 列表行直接看 `it.daily` | 徽章与边框只走 `effective_failed()`（`Game.eff_failed` 由 `MainWindow._annotate` 写） |
+| 检查结束后行上的 `streak` / `suspicious` 还是旧值 | 这些字段在全部 `item_ready` 之后才回写 | 等 `_on_check_finished()` 统一重刷行 |
+| 命令行 `--check` 单发等满 3600 秒 | `_cli_waiters` 非空但没调 `_complete_cli_round()` | 一轮结束即调，与 `--quit-after` 解耦 |
+| 主题切换后部分文字残留旧配色 | 内联着色控件未记 `_fg_key` | `refresh_theme()` 调 `pages.retint_subtree()` |
+| 关窗后托盘图标不可用导致窗口找不到 | `self.tray is not None` 不代表图标显示成功 | `closeEvent` 判 `tray.isVisible()`，不可用时 `showMinimized()` |
+
+## 6. 配置与状态文件
+
+数据根目录 `data_root(cfg)` 默认 = `config_dir()`（程序根目录可写就用同目录，否则 `%APPDATA%\DailyChecker`），可被 `check.cache_dir` 覆盖；`config_path()` = `<config_dir>/config/config.json`（名字叫 cache，实际放配置）。
+
+| 文件 | 写方 / 读方 | 损坏或回落行为 |
+| --- | --- | --- |
+| `config/config.json` | `save_config()`（主线程为主）写；`load_config()` 读并做 `_sanitize_check_cfg()` + 多代迁移 | 损坏先备份 `.corrupt` 再回落默认值；`_CHECK_DICT_FIELDS` / `_CHECK_LIST_FIELDS` 清洗坏嵌套类型；`_migrate_merge_m9a()` / `_migrate_missing_program()` / `_migrate_rule_advanced()` 一次性升级 |
+| `error_detect_state.json` | `Engine.save_error_state()` / `load_error_state()` | 顶层损坏留 `.corrupt` 回默认；`games` 逐项 `int()` 夹 ≥0，`game_last_dates` 只留非空字符串；连续无错天数长期累积，绝不进 `cleanup_runtime()` 删除名单 |
+| `notify_state.json`（`{last_date, last_time, last_source, last_count}`） | `mark_notified()` / `load_notify_state()` | 文件存在但 JSON 坏或顶层非对象 → 备份 `.corrupt` 后按「今天没推过」；文件不存在/无权限同样按没推过；原子写 + `_NOTIFY_LOCK` + pid 临时文件 |
+| `DailyCheck.txt` | `Engine.save_daily_log()` | 最近一次日报，可重建 |
+| `crash.log` | `_excepthook()` | 60 秒同类合并 + 1MB 轮转 + 600 行无条件真实行数截断；`cleanup_runtime()` 清超 7 天旧轮转与 `*.tmp` |
+
+## 7. 怎么扩展
+
+| 扩展点 | 固定接点 |
+| --- | --- |
+| 新增判定方式 | `core.py:METHODS` / `METHOD_KEYS` / `METHOD_SHORT` + `Engine._match_method()`；5 种方式任一命中即完成 |
+| 新增内置游戏 / 规则 / 文件夹映射 | `core.py:DAILY_GAMES` / `BUILTIN_RULES` / `DEFAULT_RULE_MAP` / `DEFAULT_FOLDER_MAP`；规则引号保持 ASCII 直引号（v1.7.32 H4 回归守护） |
+| 新增 `check` 配置键 | `load_config()` 默认值 + `_sanitize_check_cfg()` 对应 `_CHECK_DICT_FIELDS` / `_CHECK_LIST_FIELDS`（若为 dict/list）+ 迁移函数（若替代旧键） |
+| 新增通知模板 / 渠道 | `NOTIFY_TEMPLATE_KEYS` / `DEFAULT_NOTIFY_TEMPLATES` + `Engine._render_notify()` + `plan_notify()` / `NotifyWorker` |
+| 新增页面或页面控件 | `pages.py` 对应视图类 + `app.py` 导航映射；内联着色控件记 `_fg_key` 并在 `refresh_theme()` 调 `pages.retint_subtree()` |
+| 新增按游戏索引的配置表 | 改名必须走 `core.rename_game()` 全表迁移（涉及 `rule_map` / `methods` / `thresholds` / `threshold_enabled` / `error_check_map` / `folder_map` / `fixed_marks` / `manual_states` / `excluded` / `manual_order` 等） |
+
+## 8. 怎么验证
+
+```powershell
+pip install PySide6 pillow pyinstaller
+python app.py                       # 直接运行
+python app.py --check               # 命令行跑一轮，不自动发通知
+python -m PyInstaller DailyChecker.spec --noconfirm --clean
+```
+
+- 回归脚本惯例：放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
+- 测试隔离：`core.config_dir = lambda: TMP` 整体替换函数（改缓存变量无效）；截图/审计把 `core.data_root` 指到临时目录，避免误写「今天已推送」；截图前改 `core.APP_ID` 防撞单实例。
+- 仓库当前 `_test/` 仅有 `smoke_v1732.py` / `verify_dc_v1732.py` / `verify_dc_v1733.py`；历史版本的 `_test/verify_dc_v*.py` 与 `_audit_*` / `_shot_*` 脚本未随仓库保留，仅供追溯。
+- 提交前确认：`config/config.json`、真实钉钉凭证、状态文件未入库；版本号与 `core.APP_VERSION` 一致；`crash.log` 无新增异常。
+
+## 9. 已知边界与未验证项
+
+**已知边界**：
+- 只读自动化程序日志，不读游戏客户端日志；高级规则的 `scan_folder` 支持相对路径（相对 `Game.program_dir`）、绝对路径、`%ENV%`、`;` 分隔多条。
+- 默认配置不含任何真实钉钉 Webhook / 密钥；`update.md` v1.7.33 记录本机 `config/config.json` 曾含真实凭证，列为安全待办（建议轮换）。
+- 托盘图标不可用时（Server Core / 资源管理器异常）关窗退化为最小化到任务栏。
+
+**未验证 / 待验证（不要写成通过）**：
+- UI 全量走查（不同字体缩放 / 深浅主题 / 窄窗口下的布局与交互）：低优先级补测，未跑。
+- 长文本详情 / 大清单滚动 / 规则库边界输入：低优先级补测，未跑。
+- 本次文档核对未重新执行真实钉钉推送与 24h 后台定时长稳。
+
+---
+
+# 附录：原《PROJECT.md》全文与逐版本补记（原文保留）
+
+> 以下章节编号属于原始文档，与正文 §1–§9 无关。附录截止 v1.7.30，v1.7.31–v1.7.33
+> 的当前行为（便携自愈、无错天数/异常归属/CLI 忙时/双空后缀/大面积缺失阈值 2/3、
+> `notify_state.json` 损坏 `.corrupt`、跨午夜检查基准）请以正文 §4/§6 与 `update.md` 为准。
+
+---
+
 # PROJECT · 项目地图（给 AI / 开发者）
 
 > 本文面向「需要接着改这份代码」的人或 AI。读完应该能回答：代码在哪、数据怎么流、哪些约定不能破、改完怎么验证。
