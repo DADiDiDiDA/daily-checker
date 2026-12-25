@@ -536,7 +536,9 @@ class MainWindow(QWidget):
                      mp.games, self.page_settings):
             wrap = QWidget()
             wl = QVBoxLayout(wrap)
-            wl.setContentsMargins(22, 4, 18, 18)
+            # 顶边距 14：原来只有 4px，页面首行控件（标题/按钮/筛选 chip）
+            # 几乎贴着内容区白顶，视觉上很挤
+            wl.setContentsMargins(22, 14, 18, 18)
             wl.addWidget(page)
             self.stack.addWidget(wrap)
         self._page_wraps = [self.stack.widget(i) for i in range(self.stack.count())]
@@ -1587,9 +1589,7 @@ class MainWindow(QWidget):
         it.extension = core.rule_ext(r, g)
         it.rule = core.describe_rule(it.target, it.folder, it.extension,
                                      r.get("methods") or [core.DEFAULT_METHOD],
-                                     r.get("file_target", ""), True,
-                                     core.get_log_folders(self.cfg)
-                                     if core.log_folder_check_enabled(self.cfg) else None)
+                                     r.get("file_target", ""), True)
 
     def _after_rule_change(self, rescan: bool = False) -> None:
         """规则库变动后刷新页面；rescan=True 时把引用它的游戏全部重扫。"""

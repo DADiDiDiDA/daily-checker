@@ -2,7 +2,7 @@
 
 > 扫一遍本机自动化脚本写出的日志，告诉你 20 款游戏的日常今天做完没有、脚本有没有报错。
 
-一个玻璃风格的 Windows 桌面小工具，功能移植自 OneDragon ScriptChainer 的 `检查日常.py`。与姊妹项目 [自动化更新器](https://github.com/DADiDiDiDA/automate-updater) 共用同一套 PySide6 UI 框架。
+一个玻璃风格的 Windows 桌面小工具，功能移植自 OneDragon ScriptChainer 的 `检查日常.py`。与姊妹项目 [自动化更新器](https://github.com/DADiDiDiDA/automate-updater) 共用同一套 PySide6 UI 框架。界面统一了顶部留白与卡片间距，列表行卡片化，描述文案统一；有悬浮提示的标签带「ⓘ」标记，长段说明收纳进悬浮提示。
 
 | 项目 | 说明 |
 | --- | --- |

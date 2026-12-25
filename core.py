@@ -614,10 +614,12 @@ def rule_keyword(rule: dict, game: Optional[GameConfig] = None) -> str:
 
 def describe_rule(keyword: str, folder: str, ext: Optional[str],
                   methods: List[str], file_target: str = "",
-                  with_folder: bool = True, folders: Optional[List[str]] = None) -> str:
+                  with_folder: bool = True) -> str:
     """把判断方式翻译成一句可核对的具体规则：看哪些文件、比什么、以什么为准。
 
-    with_folder=False 时用「自动化程序日志」代替完整路径（界面里一行放得下）。"""
+    with_folder=False 时用「自动化程序日志」代替完整路径（界面里一行放得下）。
+    不再拼「只查哪些日志文件夹、不递归子目录」的尾巴：那是「日志文件夹判定」
+    开关的职责，在该设置行说明一次即可，不重复进每条规则描述。"""
     exts = parse_exts(ext)
     ext_txt = (" " + "、".join(f"*{e}" for e in exts) + " ") if exts else "文件"
     if with_folder:
@@ -637,10 +639,7 @@ def describe_rule(keyword: str, folder: str, ext: Optional[str],
             out.append(f"{where}存在「{file_target or '未设置文件名'}」就算完成（不看日期）")
         elif m == "file_today":
             out.append(f"{where}「{file_target or '未设置文件名'}」存在且今天修改过才算完成")
-    text = "；或 ".join(out)
-    if folders:
-        text += f"；只查自动化程序目录下的 {'、'.join(folders)} 日志文件夹，不递归子目录"
-    return text
+    return "；或 ".join(out)
 
 
 def rule_text(cfg: dict, game: GameConfig, rule: Optional[dict] = None,
@@ -654,11 +653,10 @@ def rule_text(cfg: dict, game: GameConfig, rule: Optional[dict] = None,
             where = "、".join(dirs) if with_folder else "规则指定的日志文件夹"
             return describe_rule(rule_keyword(r, game), where, rule_ext(r, game),
                                  r.get("methods") or [DEFAULT_METHOD],
-                                 r.get("file_target", ""), True, None)
+                                 r.get("file_target", ""), True)
     return describe_rule(rule_keyword(r, game), game.folder, rule_ext(r, game),
                          r.get("methods") or [DEFAULT_METHOD],
-                         r.get("file_target", ""), with_folder,
-                         get_log_folders(cfg) if log_folder_check_enabled(cfg) else None)
+                         r.get("file_target", ""), with_folder)
 
 
 def rule_name_of(cfg: dict, game_name: str) -> str:

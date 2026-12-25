@@ -290,6 +290,10 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py
 - **无父级 `show()` / `setVisible(True)` 会弹出顶层小窗**（历史上导致启动疯狂闪烁）。控件先加入布局再显示；重建列表用 `hide()` + `removeWidget()` + `deleteLater()`，**不要 `setParent(None)`**。
 - **无选择器的 `setStyleSheet` 会级联进 `QTipLabel` / 子按钮**（历史上 tooltip 变黑底灰字）。内联样式一律走 `theme.scoped()` / `tint()` / `flat()`；容器透明写 `QScrollArea > QWidget {…}` 这类带选择器规则。
 - 折行文字用 `widgets.WrapLabel`（同步 `heightForWidth` 的最小高度）；`setFixedHeight` 太小 + 垂直 padding 大会裁掉按钮文字。
+- **页面顶部间距规范**：页面包裹层 `app.py` `wl.setContentsMargins(22, 14, 18, 18)`；规则库 / 程序检查规则卡片顶边距 8（`card.lay.setContentsMargins(16, 8, 16, 16)`）；设置页滚动外壳顶边距 8。不要压回 4px——那是「标题/按钮贴卡片白顶」的根源；程序检查规则页的完整机制说明在标题 tooltip 里，不要恢复成整段灰字。
+- **列表行要卡片化**：规则库 / 程序检查规则的每一行都包在 `Card(padding=12)` 里（走 `card_color`，深色主题自动适配），不要裸排在渐变背景上，也不要用内联白色背景（深色主题刺眼）。
+- **悬浮提示要有 ⓘ 标记**：凡是有 tooltip 的标签/胶囊，文字后面加「ⓘ」（如「日志阈值 ⓘ」「x 款在用 ⓘ」），用户能看出哪里可悬停；纯按钮的 tooltip 不用加。规则库「引用游戏」清单收进「x 款在用 ⓘ」的 tooltip，不要单独占一行。
+- **描述文案统一**：规则描述不拼「只查…不递归子目录」这类尾巴（日志文件夹规则在设置行说明一次即可，`describe_rule` 已去掉 folders 参数）；标题式说法用「文件夹关键词映射」不用「文件夹部分映射」；描述行用「· 」分隔短句，句尾不加句号。
 - `QLineEdit.end()` 在 PySide6 需要显式 bool 参数，按数字键可能抛异常 → 用 `setCursorPosition(len(text))`。
 - `NumberStepper`：透明 `QLineEdit` 占满数值区，`_layout_editor` 由 `textChanged` 驱动，**单位由 `paintEvent` 紧跟文字绘制**并画 accent 高亮框；不要把单位画进 editor 背景。
 - **别拿模块名当局部变量**：`except Exception as re` 会让整个函数里的 `re.sub(...)` 抛 `UnboundLocalError`（姊妹项目 v1.6.1 曾因此让所有 Release 更新全废）。可用 AST 静态检查守卫。
