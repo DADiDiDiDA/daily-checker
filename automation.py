@@ -67,6 +67,12 @@ class ScriptStep:
     enabled: bool = True
     stop_on_fail: bool = True    # 失败时中断整条链
     close_windows: bool = False  # 完成后按窗口标题/进程树清理残留
+    # 完成后追加启动的程序（v1.10.0）：不等待、不判定、不影响链状态；
+    # 与 close_windows 清理互不冲突（清理先跑，再启动）。
+    post_type: str = "none"      # none | exe | python | bat
+    post_path: str = ""
+    post_args: str = ""
+    post_name: str = ""          # 程序库里的名称（仅展示用）
 
     @staticmethod
     def from_dict(d: dict) -> "ScriptStep":
@@ -74,7 +80,7 @@ class ScriptStep:
         st = ScriptStep()
         for f in ("name", "type", "path", "args", "workdir", "interpreter",
                   "finish", "window_keyword", "process_name", "log_file",
-                  "log_marker"):
+                  "log_marker", "post_path", "post_args", "post_name"):
             v = d.get(f)
             if isinstance(v, str):
                 setattr(st, f, v.strip())
@@ -86,6 +92,9 @@ class ScriptStep:
         st.enabled = bool(d.get("enabled", True))
         st.stop_on_fail = bool(d.get("stop_on_fail", True))
         st.close_windows = bool(d.get("close_windows", False))
+        st.post_type = str(d.get("post_type") or "none").strip() or "none"
+        if st.post_type not in ("none", "exe", "python", "bat"):
+            st.post_type = "none"
         if st.type not in TYPE_CHOICES:
             st.type = "exe"
         if st.finish not in FINISH_CHOICES or st.finish == "pid":
@@ -102,6 +111,8 @@ class ScriptStep:
             "log_marker": self.log_marker, "fixed_minutes": self.fixed_minutes,
             "timeout_minutes": self.timeout_minutes, "enabled": self.enabled,
             "stop_on_fail": self.stop_on_fail, "close_windows": self.close_windows,
+            "post_type": self.post_type, "post_path": self.post_path,
+            "post_args": self.post_args, "post_name": self.post_name,
         }
 
     def finish_desc(self) -> str:
@@ -134,6 +145,139 @@ def get_chain(cfg: dict, name: str) -> dict | None:
         if isinstance(c, dict) and c.get("name") == name:
             return c
     return None
+
+
+# ---------------------------------------------------------------- 程序库（v1.10.0）
+
+def _prog_norm(d: dict) -> dict:
+    """程序库条目规范化：name 必填非空，type 合法化，字符串全部 strip。"""
+    name = str(d.get("name") or "").strip()
+    path = str(d.get("path") or "").strip()
+    t = str(d.get("type") or "exe").strip()
+    if t not in TYPE_CHOICES:
+        t = "exe"
+    return {"name": name, "path": path, "args": str(d.get("args") or "").strip(),
+            "type": t}
+
+
+def get_programs(cfg: dict) -> list[dict]:
+    """自动化程序库：去重（同名留最后一个）、丢掉缺名字/路径的脏条目。"""
+    a = automation_cfg(cfg)
+    raw = a.get("programs")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for d in raw:
+        if not isinstance(d, dict):
+            continue
+        p = _prog_norm(d)
+        if not p["name"] or not p["path"]:
+            continue
+        if p["name"] in seen:
+            out = [x for x in out if x["name"] != p["name"]]
+        out.append(p)
+        seen.add(p["name"])
+    return out
+
+
+def upsert_program(cfg: dict, name: str, path: str, args: str = "",
+                   type_: str = "exe") -> bool:
+    """添加/覆盖一个程序（按名称唯一）；name/path 为空返回 False。"""
+    name = str(name or "").strip()
+    path = str(path or "").strip()
+    if not name or not path:
+        return False
+    a = automation_cfg(cfg)
+    progs = a.get("programs") if isinstance(a.get("programs"), list) else []
+    progs = [d for d in progs if not (isinstance(d, dict)
+                                      and str(d.get("name") or "").strip() == name)]
+    progs.append(_prog_norm({"name": name, "path": path, "args": args, "type": type_}))
+    a["programs"] = progs
+    return True
+
+
+def delete_program(cfg: dict, name: str) -> int:
+    """删除程序；返回删除的条数。"""
+    a = automation_cfg(cfg)
+    progs = a.get("programs") if isinstance(a.get("programs"), list) else []
+    keep = [d for d in progs if not (isinstance(d, dict)
+                                     and str(d.get("name") or "").strip() == str(name or "").strip())]
+    removed = len(progs) - len(keep)
+    if removed:
+        a["programs"] = keep
+    return removed
+
+
+class GameInfo:
+    """importable_games 的行：name + 程序目录 + 探测到的主 exe（可为空）。"""
+
+    def __init__(self, name: str, folder: str, exe: str = "") -> None:
+        self.name = name
+        self.folder = folder
+        self.exe = exe
+
+
+def importable_games(cfg: dict) -> list[GameInfo]:
+    """游戏列表里能导入程序库的程序：目录存在且能探测到主 exe。
+
+    命中 check.removed_games / excluded 的不导入（用户已明确不要它们）。
+    """
+    ck = cfg.get("check") or {}
+    skip = set(core.get_removed_games(cfg))
+    skip |= {str(x or "").strip() for x in (ck.get("excluded") or [])}
+    out: list[GameInfo] = []
+    seen: set[str] = set()
+    for g in core.all_games(cfg):
+        if g.name in seen or g.name in skip:
+            continue
+        seen.add(g.name)
+        folder = g.folder or ""
+        if not folder or not os.path.isdir(folder):
+            continue
+        out.append(GameInfo(name=g.name, folder=folder, exe=probe_main_exe(folder)))
+    return out
+
+
+def probe_main_exe(folder: str) -> str:
+    """从自动化程序目录里猜主 exe：优先目录同名 exe，其次体积最大的顶层 exe。"""
+    folder = (folder or "").strip()
+    if not folder or not os.path.isdir(folder):
+        return ""
+    try:
+        same_name = ""
+        best = ("", 0)
+        for n in os.listdir(folder):
+            if not n.lower().endswith(".exe"):
+                continue
+            p = os.path.join(folder, n)
+            if not os.path.isfile(p):
+                continue
+            stem = os.path.splitext(n)[0].lower()
+            if not same_name and (stem == os.path.basename(folder.rstrip("\\/")).lower()
+                                  or "maa" in stem):
+                same_name = p
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                size = 0
+            if size > best[1]:
+                best = (p, size)
+        if same_name:
+            return same_name
+        return best[0]
+    except OSError:
+        return ""
+
+
+def type_of_path(path: str) -> str:
+    """按扩展名猜程序类型：.py/.pyw → python，.bat/.cmd → bat，其余 exe。"""
+    low = (path or "").lower()
+    if low.endswith((".py", ".pyw")):
+        return "python"
+    if low.endswith((".bat", ".cmd")):
+        return "bat"
+    return "exe"
 
 
 # ---------------------------------------------------------------- 日志
@@ -491,6 +635,7 @@ class ChainRunner:
             results.append({"index": i, "name": step.name, "ok": ok, "detail": detail})
             if ok:
                 log.write("步骤 %d/%d「%s」完成：%s" % (i + 1, len(steps), step.name, detail))
+                self._launch_post(step, "步骤 %d/%d" % (i + 1, len(steps)))
             else:
                 failed = True
                 log.write("步骤 %d/%d「%s」失败：%s" % (i + 1, len(steps), step.name, detail),
@@ -540,6 +685,26 @@ class ChainRunner:
         p = os.path.expandvars(os.path.expanduser(step.path.strip()))
         d = os.path.dirname(p)
         return d if os.path.isdir(d) else ""
+
+    def _launch_post(self, step: ScriptStep, label: str) -> None:
+        """步骤完成后的追加程序（v1.10.0）：Popen 即走，不等也不判定。
+
+        失败只写日志，不影响本步/整条链的成功状态。"""
+        if step.post_type == "none" or not step.post_path.strip():
+            return
+        try:
+            fake = ScriptStep(name=step.post_name or "完成后程序",
+                              type=step.post_type if step.post_type != "none" else "exe",
+                              path=step.post_path, args=step.post_args)
+            cmd = self._build_cmd(fake)
+            wd = self._workdir(fake)
+            proc = subprocess.Popen(cmd, cwd=wd or None,
+                                    creationflags=CREATE_NO_WINDOW)
+            log.write("%s 完成后程序「%s」已启动 PID=%d"
+                      % (label, step.post_name or os.path.basename(step.post_path),
+                         proc.pid))
+        except Exception as e:
+            log.write("%s 完成后程序启动失败：%s" % (label, e), "ERROR")
 
     def _track_names(self, step: ScriptStep) -> list[str]:
         return [n.strip().lower() for n in (step.process_name or "").split(",") if n.strip()]

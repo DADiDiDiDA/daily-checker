@@ -14,12 +14,12 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QVBoxLayout, QWidget)
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from theme import (GLYPH, THEME, glyph_font, icon_font_family, qc, rgba,
                    scoped, tint)
-from widgets import (Card, ElideLabel, NumberStepper, SettingGroup, ThemedCombo,
-                     ToggleSwitch, WrapLabel)
+from widgets import (Card, ElideLabel, NumberStepper, SegmentedControl,
+                     SettingGroup, ThemedCombo, ToggleSwitch, WrapLabel)
 from pages import ThemedDialog, retint_subtree
 
 import automation
@@ -189,6 +189,7 @@ class StepDialog(ThemedDialog):
     def __init__(self, parent, step: automation.ScriptStep | None = None):
         super().__init__(parent, "编辑步骤" if step else "新增步骤", 580)
         self.step = step or automation.ScriptStep()
+        self._post_custom = ""     # 自定义完成后程序的路径（_custom 哨兵对应的真实值）
 
         self.body.addWidget(_label("名称", 11, "text_muted"))
         self.ed_name = _line_edit("如：原神日常", self.step.name)
@@ -278,6 +279,29 @@ class StepDialog(ThemedDialog):
         crow.addStretch(1)
         self.body.addLayout(crow)
 
+        # ---- 步骤完成后执行程序（v1.10.0）----
+        self.body.addSpacing(4)
+        self.body.addWidget(_label("步骤完成后执行程序（可选）", 11, "text_muted"))
+        prow = QHBoxLayout()
+        prow.setSpacing(8)
+        self.combo_post = ThemedCombo([], "none", 200)
+        prow.addWidget(self.combo_post)
+        self.btn_post_pick = _btn("浏览…", ghost=True)
+        self.btn_post_pick.setFixedWidth(70)
+        self.btn_post_pick.clicked.connect(self._pick_post)
+        prow.addWidget(self.btn_post_pick)
+        prow.addStretch(1)
+        self.body.addLayout(prow)
+        self.ed_post_args = _line_edit("程序参数（可选），如 --minimized",
+                                       self.step.post_args)
+        self.body.addWidget(self.ed_post_args)
+        self.post_hint = _label("完成后立即启动，不等待也不判定；失败只写日志，不影响链。",
+                                10, "text_muted", wrap=True)
+        self.body.addWidget(self.post_hint)
+        self._fill_post_combo()
+        self.combo_post.changed.connect(lambda _k: self._sync_post())
+        self._sync_post()
+
         self._sync_finish()
         self._sync_type()
         self.combo_finish.changed.connect(lambda _k: self._sync_finish())
@@ -291,6 +315,59 @@ class StepDialog(ThemedDialog):
 
     def _sync_type(self) -> None:
         self.interp_wrap.setVisible(self.combo_type.value() == "python")
+
+    # ---- 步骤完成后执行程序 ----
+    def _fill_post_combo(self) -> None:
+        # 程序库实时从磁盘配置取（本对话框打开期间游戏列表可能刚被同步进来）
+        lib = automation.get_programs(core.load_config())
+        items = [("none", "不执行程序")]
+        for prog in lib:
+            items.append((prog["path"], prog["name"]))
+        items.append(("_custom", "自定义程序路径…"))
+        lib_paths = {p["path"] for p in lib}
+        cur = self.step.post_path.strip() if self.step.post_type != "none" else ""
+        if cur and cur not in lib_paths:
+            # 库外路径（历史自定义 / 程序已从库里删掉）：归到 _custom 并记住原值，
+            # 哨兵 "_custom" 本身绝不能当成自定义路径写回步骤
+            self._post_custom = cur
+            cur = "_custom"
+        else:
+            if not hasattr(self, "_post_custom"):
+                self._post_custom = ""
+        self.combo_post.set_items(items)
+        self.combo_post.set_value(cur or "none")
+
+    def _sync_post(self) -> None:
+        key = self.combo_post.value()
+        custom = key == "_custom"
+        if custom:
+            self.btn_post_pick.setText("浏览…")
+        self.btn_post_pick.setVisible(key != "none")
+        if key == "none":
+            self.ed_post_args.setVisible(False)
+            self.post_hint.setText("完成后立即启动，不等待也不判定；失败只写日志，不影响链。")
+        elif custom:
+            self.ed_post_args.setVisible(True)
+            self.post_hint.setText("选「自定义程序路径…」后点「浏览…」选择程序文件。")
+        else:
+            self.ed_post_args.setVisible(True)
+            self.post_hint.setText("从自动化程序库选择；程序库在「自动化 → 程序库」维护。")
+
+    def _pick_post(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择完成后执行的程序", "",
+            "程序/脚本 (*.exe *.lnk *.py *.bat *.cmd);;所有文件 (*.*)")
+        if path:
+            self._post_custom = path
+            self.combo_post.set_value("_custom")
+
+    def _post_path_value(self) -> str:
+        key = self.combo_post.value()
+        if key == "none":
+            return ""
+        if key == "_custom":
+            return self._post_custom or ""
+        return key
 
     def _pick(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -322,7 +399,28 @@ class StepDialog(ThemedDialog):
         self.step.process_name = self.ed_proc.text().strip()
         self.step.stop_on_fail = self.chk_stop.isChecked()
         self.step.close_windows = self.chk_close.isChecked()
+        # 步骤完成后执行程序
+        ppath = self._post_path_value()
+        self.step.post_path = ppath
+        self.step.post_type = "none" if not ppath else self._post_type_of(ppath)
+        self.step.post_args = self.ed_post_args.text().strip() if ppath else ""
+        if ppath and self.combo_post.value() == "_custom":
+            self.step.post_name = os.path.basename(ppath)
+        elif ppath:
+            self.step.post_name = (self.combo_post._map.get(self.combo_post.value())
+                                   or os.path.basename(ppath))
+        else:
+            self.step.post_name = ""
         super().accept()
+
+    @staticmethod
+    def _post_type_of(path: str) -> str:
+        low = path.lower()
+        if low.endswith((".py", ".pyw")):
+            return "python"
+        if low.endswith((".bat", ".cmd")):
+            return "bat"
+        return "exe"
 
 
 # ============================================================ 列表条目
@@ -442,6 +540,10 @@ class StepCard(Card):
 
         self.desc_lbl = _label("", 11, "text_muted", wrap=True)
         body.addWidget(self.desc_lbl)
+        self.post_lbl = _label("", 10, "text_dim", wrap=True)
+        self.post_lbl.setProperty("_fg_key", "text_dim")
+        self.post_lbl.setVisible(False)
+        body.addWidget(self.post_lbl)
         self.state_lbl = _label("", 10, "text_muted")
         self.state_lbl.setProperty("_fg_key", "text_muted")
         body.addWidget(self.state_lbl)
@@ -484,6 +586,12 @@ class StepCard(Card):
         if not s.enabled:
             parts.append("已停用")
         self.desc_lbl.setText(" · ".join(parts))
+        if s.post_type != "none" and s.post_path:
+            pname = s.post_name or os.path.basename(s.post_path)
+            self.post_lbl.setText("完成后运行：" + pname)
+            self.post_lbl.setVisible(True)
+        else:
+            self.post_lbl.setVisible(False)
 
     _STATE_VIEW = {
         "running": ("运行中…", "accent"),
@@ -517,6 +625,238 @@ class StepCard(Card):
         self.state_lbl.setVisible(True)
 
 
+class ProgramRow(Card):
+    """程序库列表里的一行：名称 + 类型 + 路径 + 参数 + 编辑/删除。"""
+
+    edited = Signal(str)      # 程序名
+    deleted = Signal(str)     # 程序名
+
+    def __init__(self, prog: dict, parent=None):
+        super().__init__(parent, padding=0, hover=True)
+        self.prog_name = str(prog.get("name") or "")
+        body = QVBoxLayout()
+        body.setContentsMargins(15, 10, 12, 10)
+        body.setSpacing(4)
+        self.lay.addLayout(body)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.name_lbl = ElideLabel(self.prog_name or "（未命名）")
+        fn = QFont("Microsoft YaHei UI")
+        fn.setPixelSize(13)
+        fn.setWeight(QFont.DemiBold)
+        self.name_lbl.setFont(fn)
+        self.name_lbl.setProperty("_fg_key", "text")
+        tint(self.name_lbl, THEME.p.text)
+        top.addWidget(self.name_lbl, 1)
+
+        t = str(prog.get("type") or "exe")
+        tag = {"exe": "程序", "python": "脚本", "bat": "批处理"}.get(t, t)
+        self.type_lbl = _label(tag, 10, "accent")
+        self.type_lbl.setProperty("_fg_key", "accent")
+        top.addWidget(self.type_lbl)
+
+        self.btn_edit = self._mini_btn(GLYPH["save"], "编辑")
+        self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
+        top.addWidget(self.btn_edit)
+        top.addWidget(self.btn_del)
+        body.addLayout(top)
+
+        path = str(prog.get("path") or "")
+        args = str(prog.get("args") or "")
+        info = path
+        if args:
+            info += "  ·  " + args
+        self.path_lbl = ElideLabel(info)
+        fp = QFont("Microsoft YaHei UI")
+        fp.setPixelSize(11)
+        self.path_lbl.setFont(fp)
+        self.path_lbl.setProperty("_fg_key", "text_muted")
+        self.path_lbl.setToolTip(path + ("\n参数：" + args if args else ""))
+        tint(self.path_lbl, THEME.p.text_muted)
+        body.addWidget(self.path_lbl)
+
+        self.btn_edit.clicked.connect(lambda: self.edited.emit(self.prog_name))
+        self.btn_del.clicked.connect(lambda: self.deleted.emit(self.prog_name))
+
+    def _mini_btn(self, glyph: str, tip: str, danger: bool = False) -> QPushButton:
+        b = QPushButton(glyph)
+        b.setFont(glyph_font(10))
+        b.setFixedSize(26, 26)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolTip(tip)
+        p = THEME.p
+        fam = icon_font_family()
+        col = p.danger if danger else p.text_muted
+        hbg = rgba(p.danger, 0.14) if danger else rgba(p.text, 0.10)
+        hcol = p.danger if danger else p.text
+        # 与 StepCard._mini_btn 相同的硬约束：图标字体 + padding:0 必须写在
+        # 控件自身样式表里，否则全局 QSS 覆盖后图标空白/被裁
+        b.setStyleSheet(f'QPushButton{{background:transparent;border:none;border-radius:6px;'
+                        f'padding:0px;min-height:0px;font-family:"{fam}";'
+                        f'font-size:11px;color:{col};}}'
+                        f'QPushButton:hover{{background:{hbg};color:{hcol};}}'
+                        f'QPushButton:disabled{{color:{rgba(p.text_muted, 0.52)};}}')
+        return b
+
+    def paintEvent(self, e):
+        p = THEME.p
+        from PySide6.QtGui import QPainter, QPainterPath, QPen
+        from PySide6.QtCore import QRectF
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        if self._hover:
+            painter.fillPath(path, qc(p.text, 0.085))
+            painter.setPen(QPen(qc(p.border, 0.20), 1))
+        else:
+            painter.fillPath(path, qc(p.text, 0.045))
+            painter.setPen(QPen(qc(p.border, 0.10), 1))
+        painter.drawPath(path)
+        painter.end()
+
+
+class _ProgramDialog(ThemedDialog):
+    """手动添加 / 编辑程序库条目。"""
+
+    def __init__(self, parent, taken=(), editing: dict | None = None):
+        super().__init__(parent, "编辑程序" if editing else "添加程序", 520)
+        self.taken = {str(t) for t in (taken or ()) if t}
+        editing = editing or {}
+
+        self.body.addWidget(_label("名称", 11, "text_muted"))
+        self.ed_name = _line_edit("如：MAA", str(editing.get("name") or ""))
+        self.body.addWidget(self.ed_name)
+
+        self.body.addWidget(_label("程序 / 脚本路径", 11, "text_muted"))
+        prow = QHBoxLayout()
+        prow.setSpacing(6)
+        self.ed_path = _line_edit("exe / .lnk 快捷方式 / .py / .bat",
+                                  str(editing.get("path") or ""))
+        prow.addWidget(self.ed_path, 1)
+        pick = _btn("浏览…", ghost=True)
+        pick.setFixedWidth(70)
+        pick.clicked.connect(self._pick)
+        prow.addWidget(pick)
+        self.body.addLayout(prow)
+
+        self.body.addWidget(_label("启动参数（可选）", 11, "text_muted"))
+        self.ed_args = _line_edit("如：--minimized", str(editing.get("args") or ""))
+        self.body.addWidget(self.ed_args)
+
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        trow.addWidget(_label("类型", 11, "text_muted"))
+        self.combo_type = ThemedCombo(
+            [(t, automation.TYPE_DESC[t]) for t in automation.TYPE_CHOICES],
+            str(editing.get("type") or "exe"), 130)
+        trow.addWidget(self.combo_type)
+        trow.addStretch(1)
+        self.body.addLayout(trow)
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.body.addWidget(self.lbl_err)
+        self.add_footer()
+
+    def _pick(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择程序或脚本", "",
+            "程序/脚本 (*.exe *.lnk *.py *.bat *.cmd);;所有文件 (*.*)")
+        if not path:
+            return
+        self.ed_path.setText(path)
+        t = automation.type_of_path(path)
+        if t:
+            self.combo_type.set_value(t)
+
+    def accept(self) -> None:
+        name = self.ed_name.text().strip()
+        path = self.ed_path.text().strip()
+        if not name:
+            self.lbl_err.setText("请填写程序名称")
+            return
+        if not path:
+            self.lbl_err.setText("请填写程序路径，或点「浏览…」选择")
+            return
+        if name in self.taken:
+            self.lbl_err.setText("已存在同名程序「%s」，请换一个名称" % name)
+            return
+        super().accept()
+
+    def value(self) -> dict:
+        return {"name": self.ed_name.text().strip(),
+                "path": self.ed_path.text().strip(),
+                "args": self.ed_args.text().strip(),
+                "type": self.combo_type.value()}
+
+
+class _ProgImportDialog(ThemedDialog):
+    """从游戏列表导入程序：列出 importable_games，勾选后批量 upsert。"""
+
+    def __init__(self, parent, cands):
+        super().__init__(parent, "从游戏列表导入程序", 540)
+        self._cands = list(cands)
+        self.body.addWidget(_label(
+            "只列出目录存在且能探测到主程序 exe 的游戏；已移除 / 已排除的不在此列。"
+            "同名程序会覆盖程序库里的旧条目。",
+            11, "text_muted", wrap=True))
+
+        self._checks: list[ToggleSwitch] = []
+        if not self._cands:
+            self.body.addWidget(_label(
+                "游戏列表里暂时没有可导入的程序。\n\n"
+                "请先在「游戏列表」页确认游戏目录已填写且存在（目录里有 exe 才能自动探测主程序）。",
+                12, "text_muted", wrap=True))
+        else:
+            for g in self._cands:
+                row = QHBoxLayout()
+                row.setSpacing(10)
+                sw = ToggleSwitch(True)
+                sw.toggled.connect(self._sync)
+                self._checks.append(sw)
+                row.addWidget(sw)
+                colw = QVBoxLayout()
+                colw.setSpacing(1)
+                colw.addWidget(_label(g.name, 12, "text", bold=True))
+                sub = g.exe or "未探测到主 exe（不会被导入）"
+                subl = ElideLabel(sub)
+                fs = QFont("Microsoft YaHei UI")
+                fs.setPixelSize(10)
+                subl.setFont(fs)
+                subl.setProperty("_fg_key", "text_muted")
+                subl.setToolTip(g.exe or "")
+                tint(subl, THEME.p.text_muted)
+                colw.addWidget(subl)
+                row.addLayout(colw, 1)
+                self.body.addLayout(row)
+            self.lbl_hint = _label("", 11, "text_muted")
+            self.body.addWidget(self.lbl_hint)
+            self._sync()
+        self.add_footer(ok_text="导入所选")
+
+    def _sync(self) -> None:
+        n = self._checked_count()
+        if hasattr(self, "lbl_hint"):
+            self.lbl_hint.setText("已选 %d 个程序" % n)
+        for b in self.findChildren(QPushButton):
+            if b.objectName() == "primary":
+                b.setEnabled(n > 0)
+
+    def _checked_count(self) -> int:
+        return sum(1 for sw in self._checks if sw.isChecked())
+
+    def selected(self) -> list[dict]:
+        out = []
+        for i, sw in enumerate(self._checks):
+            if not sw.isChecked():
+                continue
+            g = self._cands[i]
+            out.append({"name": g.name, "path": g.exe})
+        return out
+
+
 # ============================================================ 自动化页
 
 
@@ -527,6 +867,7 @@ class AutomationPage(QWidget):
     run_requested = Signal()
     resume_requested = Signal()
     stop_requested = Signal()
+    toast_msg = Signal(str)
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -540,9 +881,54 @@ class AutomationPage(QWidget):
 
     # ---------- 结构 ----------
     def _build_ui(self) -> None:
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 8, 0, 0)
-        outer.setSpacing(12)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 8, 0, 0)
+        root.setSpacing(10)
+
+        # 顶部分页切换：脚本链 / 程序库（程序库与游戏列表共用一份自动化程序目录）
+        self.tab_seg = SegmentedControl([("chains", "脚本链"), ("programs", "程序库")],
+                                        "chains")
+        self.tab_seg.changed.connect(self._switch_tab)
+        head_row = QHBoxLayout()
+        head_row.setSpacing(8)
+        head_row.addWidget(self.tab_seg)
+        head_row.addStretch(1)
+        self.lbl_prog_hint = _label(
+            "程序库与「游戏列表」共用：添加游戏时可一并加入这里，也可手动添加任意程序。",
+            11, "text_muted")
+        head_row.addWidget(self.lbl_prog_hint, 1)
+        self.btn_prog_add = _btn("＋ 手动添加程序", ghost=True)
+        self.btn_prog_add.clicked.connect(self._prog_add)
+        head_row.addWidget(self.btn_prog_add)
+        self.btn_prog_import = _btn("从游戏列表导入…", primary=True)
+        self.btn_prog_import.clicked.connect(self._prog_import)
+        head_row.addWidget(self.btn_prog_import)
+        root.addLayout(head_row)
+
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+
+        chains_page = QWidget()
+        chains_lay = QHBoxLayout(chains_page)
+        chains_lay.setContentsMargins(0, 0, 0, 0)
+        chains_lay.setSpacing(12)
+        self._build_chains_ui(chains_lay)
+        self.stack.addWidget(chains_page)
+
+        progs_page = QWidget()
+        pl = QVBoxLayout(progs_page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
+        self._build_programs_ui(pl)
+        self.stack.addWidget(progs_page)
+
+    def _switch_tab(self, key: str) -> None:
+        self.stack.setCurrentIndex(0 if key == "chains" else 1)
+        if key == "programs":
+            self._reload_programs()
+
+    # ---------- 结构：脚本链分页 ----------
+    def _build_chains_ui(self, outer: QHBoxLayout) -> None:
 
         # 左：链列表
         left_w = QWidget()
@@ -634,6 +1020,125 @@ class AutomationPage(QWidget):
 
         outer.addWidget(left_w)
         outer.addWidget(right_w, 1)
+
+    # ---------- 结构：程序库分页 ----------
+    def _build_programs_ui(self, root: QVBoxLayout) -> None:
+        self.prog_list_holder = QWidget()
+        self.prog_lay = QVBoxLayout(self.prog_list_holder)
+        self.prog_lay.setContentsMargins(0, 0, 2, 0)
+        self.prog_lay.setSpacing(6)
+        self.prog_lay.addStretch(1)
+        self.prog_scroll = self._wrap_scroll(self.prog_list_holder)
+        root.addWidget(self.prog_scroll, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.prog_count_lbl = _label("", 11, "text_muted")
+        foot.addWidget(self.prog_count_lbl, 1)
+        self.btn_prog_log = _btn("打开运行日志目录", ghost=True)
+        self.btn_prog_log.clicked.connect(self._open_log)
+        foot.addWidget(self.btn_prog_log)
+        root.addLayout(foot)
+
+    def _reload_programs(self) -> None:
+        while self.prog_lay.count():
+            item = self.prog_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        progs = automation.get_programs(self.cfg)
+        if not progs:
+            tip = _label(
+                "程序库还是空的。\n\n"
+                "点右上角「从游戏列表导入…」把游戏列表里的自动化程序一键加进来"
+                "（自动探测主程序 exe）；或点「＋ 手动添加程序」添加任意程序。\n"
+                "加进来之后，脚本链的每个步骤都能选「步骤完成后执行程序」。",
+                12, "text_muted", wrap=True)
+            self.prog_lay.addWidget(tip)
+        for p in progs:
+            row = ProgramRow(p)
+            row.edited.connect(self._prog_edit)
+            row.deleted.connect(self._prog_delete)
+            self.prog_lay.addWidget(row)
+        self.prog_lay.addStretch(1)
+        if progs:
+            self.prog_count_lbl.setText(
+                "共 %d 个程序 · 步骤完成后可从中选择执行" % len(progs))
+        else:
+            self.prog_count_lbl.setText("")
+
+    def _prog_add(self) -> None:
+        taken = [p["name"] for p in automation.get_programs(self.cfg)]
+        dlg = _ProgramDialog(self.window(), taken=taken)
+        if dlg.exec():
+            prog = dlg.value()
+            automation.upsert_program(self.cfg, prog["name"], prog["path"],
+                                      prog["args"], prog["type"])
+            self.save()
+            self._reload_programs()
+
+    def _prog_edit(self, name: str) -> None:
+        progs = {p["name"]: p for p in automation.get_programs(self.cfg)}
+        cur = progs.get(name)
+        if not cur:
+            return
+        taken = [p["name"] for p in automation.get_programs(self.cfg) if p["name"] != name]
+        dlg = _ProgramDialog(self.window(), taken=taken, editing=cur)
+        if dlg.exec():
+            prog = dlg.value()
+            if prog["name"] != name:
+                automation.delete_program(self.cfg, name)
+            automation.upsert_program(self.cfg, prog["name"], prog["path"],
+                                      prog["args"], prog["type"])
+            self.save()
+            self._reload_programs()
+
+    def _prog_delete(self, name: str) -> None:
+        used = [c.get("name") for c in self.chains()
+                for s in (c.get("steps") or [])
+                if isinstance(s, dict)
+                and str(s.get("post_path") or "").strip()
+                and (s.get("post_name") or "") == name
+                and str(s.get("post_type") or "none") != "none"]
+        msg = "确定删除程序「%s」？" % name
+        if used:
+            msg += "\n%d 个步骤的「步骤完成后执行程序」正在引用它（引用将变成空，保存步骤时需重新选择）。" % len(used)
+        dlg = _ConfirmDialog(self.window(), "删除程序", msg)
+        if not dlg.exec():
+            return
+        automation.delete_program(self.cfg, name)
+        # 引用该程序的步骤：post_path 清空（post_name 保留名称作展示会误导，一并清）
+        for c in self.chains():
+            for s in (c.get("steps") or []):
+                if isinstance(s, dict) and str(s.get("post_name") or "") == name:
+                    s["post_type"] = "none"
+                    s["post_path"] = ""
+                    s["post_args"] = ""
+                    s["post_name"] = ""
+        self.save()
+        self._reload_programs()
+        self.reload()
+
+    def _prog_import(self) -> None:
+        cands = automation.importable_games(self.cfg)
+        dlg = _ProgImportDialog(self.window(), cands)
+        if not dlg.exec():
+            return
+        n = 0
+        for it in dlg.selected():
+            if automation.upsert_program(self.cfg, it["name"], it["path"],
+                                         "", automation.type_of_path(it["path"])):
+                n += 1
+        self.save()
+        self._reload_programs()
+        if n:
+            self.toast_msg.emit("已从游戏列表导入 %d 个程序" % n)
+
+    def refresh_programs(self) -> None:
+        """游戏列表变化后由主窗口调用，程序库分页保持最新。"""
+        if self.stack.currentIndex() == 1:
+            self._reload_programs()
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         sc = QScrollArea()

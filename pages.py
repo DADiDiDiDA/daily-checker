@@ -1965,6 +1965,22 @@ class AddGameDialog(ThemedDialog):
                               editing.get("success_message", ""))
         self._field("完成提示", self.msg_edit)
 
+        # 同时加入自动化程序库（v1.10.0）：添加时默认勾选，编辑时看程序库里是否已有同名条目
+        import automation as _automation
+        existing = {p["name"] for p in _automation.get_programs(core.load_config())}
+        add_to_prog = (not editing) or (bool(editing.get("name")) and
+                                        editing.get("name") in existing)
+        row = QWidget()
+        pr = QHBoxLayout(row)
+        pr.setContentsMargins(0, 0, 0, 0)
+        pr.setSpacing(10)
+        self.sw_prog = ToggleSwitch(add_to_prog)
+        pr.addWidget(self.sw_prog)
+        pr.addWidget(_label("同时加入自动化程序库（可在脚本链「步骤完成后执行程序」中选用）",
+                            11, "text_muted", wrap=True))
+        pr.addStretch(1)
+        self._field("程序库", row)
+
         self._rules = {r["id"]: r for r in rules}
         items = [(r["id"], r["name"]) for r in rules]
         items.append(("", "暂不绑定（未设定，先用默认规则）"))
@@ -2011,7 +2027,8 @@ class AddGameDialog(ThemedDialog):
                 "folder": self.folder_edit.text().strip(),
                 "ext": "",
                 "success_message": self.msg_edit.text().strip(),
-                "rule_id": self.rule_combo.value()}
+                "rule_id": self.rule_combo.value(),
+                "add_to_programs": bool(self.sw_prog.isChecked())}
 
     def accept(self) -> None:
         v = self.value()

@@ -643,6 +643,8 @@ class MainWindow(QWidget):
         self.page_auto.run_requested.connect(lambda: self.start_automation(False))
         self.page_auto.resume_requested.connect(lambda: self.start_automation(True))
         self.page_auto.stop_requested.connect(self.stop_automation)
+        self.page_auto.toast_msg.connect(
+            lambda t: self.toast.show_text(t))
 
         self.page_queue = QueuePage(self.cfg)
         self.page_queue.config_changed.connect(self._save_cfg)
@@ -2009,6 +2011,8 @@ class MainWindow(QWidget):
                              v["success_message"], v["rule_id"]):
             self.toast.show_text("添加失败：游戏名或自动化程序目录为空", ok=False)
             return
+        if v.get("add_to_programs"):
+            self._upsert_prog_from_game(v["name"], v["folder"])
         self._save_cfg()
         self._reload_games()
         self.toast.show_text(f"已添加「{v['name']}」并按所选规则检查了一次")
@@ -2061,9 +2065,25 @@ class MainWindow(QWidget):
         if not v["rule_id"]:
             # 编辑时选「暂不绑定」= 清掉旧绑定，回到未设定（跟随默认规则）
             core.set_game_rule(self.cfg, v["name"], "")
+        # 程序库联动：勾选=保证在库（改名时同步迁移），取消勾选=从库中移除同名条目
+        prog_names = {p["name"] for p in automation.get_programs(self.cfg)}
+        if v.get("add_to_programs"):
+            self._upsert_prog_from_game(v["name"], v["folder"])
+            if name != v["name"] and name in prog_names:
+                automation.delete_program(self.cfg, name)
+        elif v["name"] in prog_names:
+            automation.delete_program(self.cfg, v["name"])
         self._save_cfg()
         self._reload_games()
         self.toast.show_text(f"已更新「{v['name']}」并按所选规则检查了一次")
+
+    def _upsert_prog_from_game(self, name: str, folder: str) -> None:
+        """把游戏写进自动化程序库：主 exe 自动探测，探测不到就先存目录。"""
+        exe = automation.probe_main_exe(folder) if folder else ""
+        automation.upsert_program(self.cfg, name, exe or (folder or ""),
+                                  "", automation.type_of_path(exe or folder or ""))
+        if hasattr(self, "page_auto"):
+            self.page_auto.refresh_programs()
 
     def _sync_item_rule(self, it) -> None:
         """规则变了：把条目上的关键字 / 扩展名 / 规则说明同步过来。"""
@@ -2140,6 +2160,8 @@ class MainWindow(QWidget):
             self.page_settings.refresh_check()
         if hasattr(self, "page_methods"):
             self.page_methods.refresh(self.cfg)
+        if hasattr(self, "page_auto"):
+            self.page_auto.refresh_programs()
 
     def _rescan_one(self, it) -> None:
         if not it.excluded:
