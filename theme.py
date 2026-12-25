@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 
 from PySide6.QtGui import QColor, QFont, QFontDatabase
@@ -213,11 +214,19 @@ def field_radius(p) -> int:
 # 染成控件自己的颜色 —— 表现就是「黑底灰字，几乎看不清」。
 # 所以内联样式统一套一层 #objectName，只作用于控件自己。
 
+_SCOPED_IDS = itertools.count(1)
+
+
 def scoped(w, decls: str) -> None:
-    """把一段样式限定在这个控件自己身上（自动补 #objectName 外层）。"""
+    """把一段样式限定在这个控件自己身上（自动补 #objectName 外层）。
+
+    没有 objectName 的控件分配唯一名字（scoped_<n>），不再统一叫 #scoped：
+    容器上的样式表（如执行窗口设背景色）里的 #scoped 会顺着样式表级联命中
+    所有经 tint()/flat() 处理过的子标签、徽章，出现整块底色条带。
+    """
     name = w.objectName()
     if not name:
-        name = "scoped"
+        name = "scoped_%d" % next(_SCOPED_IDS)
         w.setObjectName(name)
     w.setStyleSheet(f"#{name} {{ {decls} }}")
 

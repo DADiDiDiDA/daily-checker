@@ -4,12 +4,19 @@
 
 - 项目介绍、功能与使用方法：[README.md](README.md)
 - 代码结构、数据模型与开发注意事项：[PROJECT.md](PROJECT.md)
-- 当前版本：**v1.7.34**
+- 当前版本：**v1.9.1**
 
 > **给 AI 的阅读提示**：本文件按时间累积，历史条目中的行为可能已被后续版本取代
 > （例如 v1.7.18 自动移除取代 v1.7.16 判失败，v1.7.32 收紧大面积缺失护栏与后缀回退，
-> v1.7.33 统一跨午夜检查基准）。判断当前实现请以 `PROJECT.md` §1–§9 与代码为准。
+> v1.7.33 统一跨午夜检查基准；v1.8.0/v1.9.0 的自动化「运行即自动续跑」已被 v1.9.1
+> 显式 `resume` 语义取代）。判断当前实现请以 `PROJECT.md` §1–§9 与代码为准。
 
+> **自动化/队列缺陷修复与 UI 优化（2026-12-25）说明见下方 v1.9.1 条目。**
+>
+> **新增队列执行（2026-12-25）说明见下方 v1.9.0 条目。**
+>
+> **新增自动化脚本链（2026-12-25）说明见下方 v1.8.0 条目。**
+>
 > **打包改为 onedir 目录分发（2026-12-25）说明见下方 v1.7.34 条目。**
 >
 > **跨午夜基准修复（2026-12-24）：检查开始时刻作为「今天」基准，见下方 v1.7.33 条目。**
@@ -38,7 +45,61 @@
 > 日志 UTF-8/GBK 兼容与打开路径的子进程调用，均确认稳健。同轮在更新器与音频
 > 均衡器发现并修复了畸形 JSON 字段的类型崩溃（详见各自 v1.6.34 / v1.10.11）。
 
-目录：[v1.7.34](#v1734) · [v1.7.33](#v1733) · [v1.7.32](#v1732) · [v1.7.31](#v1731) · [v1.7.30](#v1730) · [v1.7.29](#v1729) · [v1.7.28](#v1728) · [v1.7.27](#v1727) · [v1.7.26](#v1726) · [v1.7.25](#v1725) · [v1.7.24](#v1724) · [v1.7.23](#v1723) · [v1.7.22](#v1722) · [v1.7.21](#v1721) · [v1.7.20](#v1720) · [v1.7.19](#v1719) · [v1.7.18](#v1718) · [v1.7.17](#v1717) · [v1.7.16](#v1716) · [v1.7.15](#v1715) · [v1.7.14](#v1714) · [v1.7.13](#v1713) · [v1.7.12](#v1712) · [v1.7.11](#v1711) · [v1.7.10](#v1710) · [v1.7.9](#v179) · [v1.7.8](#v178) · [v1.7.7](#v177) · [v1.7.6](#v176) · [v1.7.5](#v175) · [v1.7.4](#v174) · [v1.7.3](#v173) · [v1.7.2](#v172) · [v1.7.1](#v171) · [v1.7.0](#v170) · [v1.6.1](#v161) · [v1.5.1](#v151) · [v1.5.0](#v150) · [v1.4.0](#v140) · [v1.3.1](#v131) · [v1.3.0](#v130) · [v1.2.9](#v129) · [v1.2.8](#v128) · [v1.2.7](#v127) · [v1.2.6](#v126) · [v1.2.5](#v125) · [v1.2.4](#v124) · [v1.2.3](#v123) · [v1.2.2](#v122) · [v1.2.1](#v121) · [v1.2.0](#v120) · [v1.1.0](#v110)
+目录：[v1.9.1](#v191) · [v1.9.0](#v190) · [v1.8.0](#v180) · [v1.7.34](#v1734) · [v1.7.33](#v1733) · [v1.7.32](#v1732) · [v1.7.31](#v1731) · [v1.7.30](#v1730) · [v1.7.29](#v1729) · [v1.7.28](#v1728) · [v1.7.27](#v1727) · [v1.7.26](#v1726) · [v1.7.25](#v1725) · [v1.7.24](#v1724) · [v1.7.23](#v1723) · [v1.7.22](#v1722) · [v1.7.21](#v1721) · [v1.7.20](#v1720) · [v1.7.19](#v1719) · [v1.7.18](#v1718) · [v1.7.17](#v1717) · [v1.7.16](#v1716) · [v1.7.15](#v1715) · [v1.7.14](#v1714) · [v1.7.13](#v1713) · [v1.7.12](#v1712) · [v1.7.11](#v1711) · [v1.7.10](#v1710) · [v1.7.9](#v179) · [v1.7.8](#v178) · [v1.7.7](#v177) · [v1.7.6](#v176) · [v1.7.5](#v175) · [v1.7.4](#v174) · [v1.7.3](#v173) · [v1.7.2](#v172) · [v1.7.1](#v171) · [v1.7.0](#v170) · [v1.6.1](#v161) · [v1.5.1](#v151) · [v1.5.0](#v150) · [v1.4.0](#v140) · [v1.3.1](#v131) · [v1.3.0](#v130) · [v1.2.9](#v129) · [v1.2.8](#v128) · [v1.2.7](#v127) · [v1.2.6](#v126) · [v1.2.5](#v125) · [v1.2.4](#v124) · [v1.2.3](#v123) · [v1.2.2](#v122) · [v1.2.1](#v121) · [v1.2.0](#v120) · [v1.1.0](#v110)
+
+---
+
+## v1.9.1
+
+对 v1.8.0 自动化脚本链与 v1.9.0 队列执行做代码核查与 UI 优化：修复 5 处行为缺陷 + 4 处界面缺陷，补齐定时/完成后动作设置入口，版本号 `core.APP_VERSION = "1.9.1"`。
+
+- **显式续跑语义（自动化）**：`ChainRunner` 新增 `resume: bool = False`。默认「▶ 运行」从头执行（重置 `step_states` 为全部 pending），只有「从断点继续」/ CLI `--resume` 才跳过已完成步；断点记录仍保留在 `automation_state.json`，步骤卡上直接显示上次运行状态（已完成 / 失败（原因） / 上次在此步停止）。`AutomationWorker(chain, resume)`、`MainWindow.start_automation(resume, auto)` 透传。
+- **定时触发只跑一次 + 固定第一条链**：`ChainRunner.run()` 重建 state 时保留 `last_schedule_fire`（此前首次定时触发后丢弃标记，下一分钟 tick 会再次触发整条链）；`_on_auto_schedule_tick()` 触发的 `auto=True` 固定取第一条链、不跟随当前选中链、不切页。新增 `AutomationSettingsDialog`（「自动化」页右上「定时与完成后动作」按钮）设置启用/时间 `HH:MM`/完成后动作/延迟，写回 `automation` 段。
+- **参数引号解析**：`automation.py` 与 `queue_engine.py` 新增 `split_args()`，`shlex.split(posix=False)` 后去掉成对首尾引号（`--dir "C:\a b"` 不再把引号带进 argv）；保留 Windows 路径反斜杠。
+- **未勾「清理残留窗口/进程」不再强杀**：`_run_step()` 判定完成后只在 `close_windows=True` 时清理目标/进程树，否则立即返回完成（此前会 `wait(10)` 超时后 kill，误杀日志标记/固定时长判定后仍在后台工作的程序）。
+- **宽限 WARN 只写一次**：exit + 进程名跟踪在 `PROC_APPEAR_GRACE` 后每秒重复写 WARN 刷日志，改为只提示一次。
+- **链改名 / 删除同步断点**：新增 `automation.update_state_chain(old, new)` 与 `clear_state_for(name)`（清断点时保留 `last_schedule_fire`）；`_ChainNameDialog` 拒绝重名；删除链加确认框；步骤编辑 `StepDialog` 新增「超时上限（0 = 不限时）」NumberStepper，解释器输入框仅 Python 类型显示。
+- **UI 修复**：
+  - `theme.scoped()` 为无 objectName 的控件分配唯一名 `scoped_<n>`（此前统一为 `scoped`，执行窗口的 `#scoped{background}` 会级联到所有 `tint()` 过的子标签，出现灰底色带）。
+  - 修复 `ChainRow` 选中/未选中行纯黑：改用 `qc(p.accent, 0.16)` / `qc(p.text, 0.045)` 绘制（`QColor(rgba(...))` 是非法颜色）；选中行加淡强调底 + 左侧 3px 竖条，悬停提亮；名称改 `ElideLabel`。
+  - 修复步骤卡/队列卡图标按钮（上移/下移/编辑/删除）空白：全局 QSS 的 `QWidget{font-family}` 覆盖 `setFont`、`QPushButton{padding:4px 14px}` 把 26px 按钮内容区压成负；`_mini_btn` 样式表补 `font-family:"<icon_font_family()>";padding:0px;min-height:0px;font-size:11px`，删除按钮 hover/常态改用危险色。
+  - 重建清空添 `hide()` 再 `deleteLater()`（自动化/队列/执行窗口），修复占位提示残留半个字；执行窗口槽位卡改紧凑高度（`Fixed`，min 140）把剩余空间给日志框；`pending_lbl` 固定高度避免被拉出大空白；`QueueExecWindow` 回看上次结果时把残留 `running/pending` 归一为中断 `failed`，不再显示运行槽位与计时；`refresh_theme()` 全量重刷并由 `MainWindow._apply_theme()` 调用（`slot.path` 改 `tint`）。
+  - 队列卡信息拆两行（排期 / 运行记录），「不可执行」徽标改 `text_dim` 提升对比度；`QueueRunner._save()` 每次落盘同步最新 `last_run.entries`。
+- **验证**：`python -m py_compile` 全部模块；原有 v1.9.0 五个脚本全部通过；新增 `_test/verify_dc_v191.py` 45 项全过（续跑/定时/引号/不强杀/UI 等）；真实平台截图复查 3 皮肤 × 明暗；v1.9.1 重新 onedir 打包部署并通过 `--run-queue` 真实子进程与 `--check --hidden --quit-after` 冒烟。
+
+---
+
+## v1.9.0
+
+新增「队列执行」功能：手动添加任务列表，按刷新时间筛选可执行项，前台/后台标签配对调度并发执行，失败自动重跑，**每轮执行都写调度日志与状态**。
+
+- **新增文件**：`queue_engine.py`（纯逻辑层，只依赖标准库 + core）：队列配置清洗 `sanitize_queue()/queue_cfg()`、标签模型（`add_tag/rename_tag/change_tag_kind/delete_tag/validate_item_tags/item_sched_kind`）、队列项 CRUD（`add_item/update_item/delete_item/move_item/set_item_enabled`）、可执行判定（`latest_refresh_point/item_refresh_time/item_timeout_min/judge_executable/build_execution_plan`）、运行状态 `queue_state.json` 原子读写（损坏备份 `.corrupt`）、调度日志 `queue_logs/queue-日期.log`（按天分文件，保留 30 天）、调度器 `QueueRunner`（注入 spawn/kill 便于测试）与 `kill_tree()`；`queue_page.py`（「队列执行」页：任务卡片、`QueueItemDialog`、`TagManagerDialog`、`GlobalSettingsDialog`、标签筛选、可执行状态与原因）；`queue_window.py`（独立执行窗口：单任务单槽、双任务左右分屏、状态/计时/尝试次数、调度日志、「显示已完成」开关记忆、运行中关窗确认）。
+- **标签模型**：内置「前台标签」（特殊类型）/「后台标签」（普通类型），名称、类型、builtin 锁死不可改不可删；自定义标签可增删、改名、改类型（改类型时校验引用任务不冲突）；系统按 `kind` 类型属性识别特殊标签（不靠名字）；同一任务不能同时含普通 + 特殊标签（清洗时保留第一个标签所属类型组）；新任务默认打「前台标签」；无标签任务按前台处理（保守，逐个跑）。
+- **可执行判定**：全局默认刷新时间 4:00 兜底 + 单程序覆盖；最近刷新点 = 今天/昨天的 HH:MM（按当前时刻回退）；可执行 = 首次运行（无上次成功）或上次成功 < 最近刷新点；本周期已完成（上次成功 ≥ 刷新点）→ 跳过并显示原因（优先于失败记录）；失败只写「上次失败」不动「上次成功」，`fail_count` 跨会话累计只作记录不阻止下次尝试；界面逐项显示可执行状态与原因。
+- **调度**：并发上限 2（`settings.concurrency` 预留可配，钳 1..2）；同一时刻最多 1 个前台；优先「1 后台 + 1 前台」配对——先起后台，延迟 `bg_delay_sec`（默认 3 秒）后再起前台（纯时间门控，后台提前退出不影响前台按时启动）；无前台时两后台可并发；纯前台逐个跑；只剩 1 个单独跑；同任务同一时刻只跑一次。任务进程不隐藏窗口（弹自己的独立窗口）；退出码 0 = 成功，非 0 / 超时强杀（`taskkill /F /T /PID`）/ 启动失败 = 失败；超时默认 30 分钟（单任务可覆盖）；失败在本次会话内自动重跑 `max_retries` 次（默认 1），追加队尾仍受并发限制；重跑成功 `fail_count` 归零；超上限标失败待处理，下次执行仍会尝试。
+- **停止语义**：运行中被强杀 → 记失败（写 last_failure、fail_count+1、本次不自动重跑）；未执行 → 本次执行列表标 failed「未执行：用户停止」，不写持久失败字段；用户主动停止不触发自动重跑。
+- **持久化**：定义/标签/设置存 `config/config.json` 的 `queue` 段（随主配置原子保存，不进 `_sanitize_check_cfg`）；运行状态存 `config/queue_state.json`（原子写 + 损坏 `.corrupt` 回默认；每个任务的上次成功/上次失败/失败次数 + 上次执行列表 `last_run`，供执行窗口重开回看）。
+- **GUI 接线**（`app.py`）：侧边栏新增「队列执行」（`Ctrl+6`，页面索引 queue=6 / settings=7，共 8 页）；`QueueWorker(QThread)` 同步跑 QueueRunner，事件/日志经信号回主线程；执行窗口生命周期由主窗口持有；`_shutdown()` 取消 queue_worker 并关闭执行窗口；手动执行跑完窗口保留由用户关。
+- **命令行**：新增保序解析 `parse_cli()`（`--check` / `--run-queue` 的先后顺序保留在 `sequence`，兼容旧集合解析行为）；`--run-queue` 跑当前可执行队列（不显示主 GUI，只弹执行窗口；无常驻实例时跑完整个进程退出，退出码 0=全部成功/1=有失败或停止/2=参数错误）；`--tag <名称>` 可多次传入 = AND 筛选（未知标签报错退出码 2，运行期二次校验）；`--run-queue` 与 `--check` 同传按参数顺序先后执行（`--notify` 仍绑定 `--check`）；单实例转发：常驻实例负责执行，触发进程等回执拿退出码；转发 `--run-queue --quit-after` 只关执行窗口、不退出常驻实例（含 `--check` 时仍按原规则退出常驻实例）；`--help` 补充新参数说明。
+- **本轮不做**（按需求 v1.1）：跑完自动触发检查、检查结果作为过滤条件、UAC 提权、任务 stdout/stderr 落盘。
+- **验证**：`py_compile` 全部模块通过；`_test/verify_dc_v190_queue.py`（配置清洗/标签模型/CRUD/可执行判定/状态/日志）、`verify_dc_v190_scheduler.py`（14 个调度场景：配对门控、双后台并发、前台串行、混合并发上限、队尾重跑、停止语义、超时强杀等）、`verify_dc_v190_queue_page.py`（页面与导航冒烟）、`verify_dc_v190_queue_window.py`（执行窗口槽位/开关/关窗确认、端到端假进程与真实子进程）、`verify_dc_v190_queue_cli.py`（parse_cli/--help/顺序执行/--tag/退出码/转发语义）全部通过；未改动现有检查、通知、规则库与自动化脚本链行为。
+- **界面修复（部署验收反馈）**：`automation_page` / `queue_page` / `queue_window` 误用 `scoped()` 包装类型选择器（生成 `#x { QPushButton{…} }` 嵌套写法，Qt 样式表不支持嵌套，整段被丢弃）——表现为执行日志框纯白、按钮无主题配色、输入框未主题化；已改为控件级 `setStyleSheet`（类型选择器 + `:hover`，这些控件无同类型子元素，不会波及 tooltip），`refresh_theme()` 同步重刷日志框样式；`automation_page.ChainRow` 选中态高亮改由 `paintEvent` 直接绘制（`Card` 关闭 `WA_StyledBackground`，stylesheet 背景不生效）。侧边栏「判定规则」三个子项因「自动化 / 队列执行」插入位置被挤到「队列执行」下方，已移回「判定规则」正下方（`sub_holder` 紧随 `nav_methods`，`nav_auto` / `nav_queue` 在其后）。`queue_engine._default_spawn`：打包后 Python 类型任务的解释器回退不再指向 `sys.executable`（打包后那是主程序自身，会递归启动），仅源码模式回退；已部署版验证真实子进程正常。
+- **打包与部署（2026-12-25）**：已用 Python 3.13 + PyInstaller 6.22.3（PySide6 6.12.1，本地 workspace 运行时）完成 onedir 打包并整体部署（`DailyChecker.exe` 5.6MB + `_internal\` 225 文件），`queue_engine / queue_page / queue_window` 确认进入 PYZ 归档、无缺失告警。打包后复验全部通过：`--check --hidden --quit-after` 退出码 0、队列页 `Ctrl+6` 真实 GUI 导航（UIA 确认 QueuePage 渲染）、`--run-queue --quit-after` 后台+前台真实子进程端到端（`queue_state.json` / `queue_logs` 落在 `config\` 即 config_dir）、`--tag 后台标签` 过滤生效、未知标签退出码 2、执行窗口随 `--quit-after` 关闭；5 个队列测试脚本与 `py_compile` 复跑通过。
+
+---
+
+## v1.8.0
+
+新增「自动化脚本链」功能（移植自 OneDragon ScriptChainer 的脚本链能力）：把多个自动化程序按顺序跑完，**每一步都写日志**，中断后可从断点继续。
+
+- **新增文件**：`automation.py`（纯标准库引擎：步骤模型 `ScriptStep`、链运行器 `ChainRunner`、逐步骤日志 `_ChainLogger`、断点状态 `load_state/save_state/resume_index/pending_resume`、窗口/进程工具 `windows_by_title/_running_names/kill_tree`、定时辅助 `due_for_schedule/parse_schedule_time`、命令行入口 `python automation.py --chain 名称 [--resume]`）；`automation_page.py`（「自动化」页：脚本链列表、步骤卡片、步骤编辑对话框 `StepDialog`、链名对话框、实时日志框）。
+- **步骤能力**：类型 `exe`（支持 `.lnk` 快捷方式 + 进程名跟踪）/ `python` / `bat`；可设启动参数、工作目录、解释器；完成判定 `exit`（进程退出，非 0 返回码视为失败）/ `window`（窗口标题关键词）/ `log`（外部日志文件或本步 stdout 出现标记）/ `fixed`（固定时长）；另可设超时兜底、「失败时中断后续步骤」、「完成后清理残留窗口/进程」。
+- **每步日志**：`config/automation_logs/auto-日期.log`，逐行追加、即写即刷；每步开始、启动 PID、完成/失败/取消、输出摘要均写入；按天分文件，运行开始时清理 30 天前旧日志。页面底部日志框实时同步，启动时自动载入当天日志末尾。
+- **断点续跑**：`config/automation_state.json` 原子写入（临时文件 + `os.replace`）；每步状态翻转（pending → running → done/failed/skipped）都落盘；再次运行点「从断点继续」自动跳过已 done 的步骤；手动停止时当前步保留为待续跑位置（不记失败）。
+- **GUI 接线**（`app.py`）：侧边栏新增「自动化」（`Ctrl+5`）；`AutomationWorker(QThread)` 运行链并把日志/步骤事件经信号回主线程；支持每天定时触发（`automation.schedule_enabled` / `schedule_time`，60 秒粒度墙钟比对，一天只触发一次）与完成后动作（`action_done`: none / shutdown / sleep，带 `shutdown_delay` 秒延迟且可点「停止」取消）；退出时安全取消运行。
+- **配置**：全部存在 `config/config.json` 的 `automation` 段（`chains` / `action_done` / `shutdown_delay` / `schedule_enabled` / `schedule_time`），随主配置一起原子保存。
+- **验证**：`python -m py_compile automation.py automation_page.py app.py` 通过；纯 Python 引擎断言（多步运行、失败中断、从断点续跑跳过已完成步、中途取消保留断点、定时判定）通过；离屏 `AutomationPage` 与完整 `MainWindow` 冒烟（导航 `Ctrl+5`、运行两步链并结束、日志框有输出）通过。
+- **未完成**：本机环境无 PyInstaller，`DailyChecker.exe` 未重新打包，新功能目前在源码层可用；重新打包命令见 README「从源码运行 / 重新打包」。
 
 ---
 

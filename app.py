@@ -7,6 +7,7 @@ import ctypes
 import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +22,11 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QPushButton,
 
 import core
 import autostart
+import automation
+import queue_engine as qe
+from queue_window import QueueExecWindow
+from automation_page import AutomationPage
+from queue_page import QueuePage
 from backdrop import BACKDROP
 from pages import (AddGameDialog, DashboardView, ExcludeDialog, FolderMapDialog, GamesPage,
                    GameRuleDialog, MethodsPages, NotifyPreviewDialog, NotifyTemplateDialog,
@@ -180,6 +186,83 @@ class NotifyWorker(QThread):
             self.done.emit(ok, total)
 
 
+class AutomationWorker(QThread):
+    """自动化脚本链工作线程：同步跑 ChainRunner，事件经 signal 回 GUI 线程。"""
+
+    event = Signal(object)
+    done = Signal(object)
+
+    def __init__(self, chain: dict, resume: bool = False):
+        super().__init__()
+        self.chain = chain
+        self.resume = bool(resume)
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            prev_sink = automation.log._sink
+            automation.log.set_sink(
+                lambda line: self.event.emit({"kind": "log", "line": line}))
+        except Exception:
+            prev_sink = None
+        try:
+            runner = automation.ChainRunner(
+                self.chain, self.cancel,
+                emit=lambda ev: self.event.emit(ev),
+                resume=self.resume)
+            summary = runner.run()
+        except Exception as e:
+            automation.log.write("运行器异常：%s" % e, "ERROR")
+            summary = {"chain": self.chain.get("name", ""), "status": "failed",
+                       "fatal": str(e), "results": [], "elapsed": 0,
+                       "log_file": automation.log.today_file(),
+                       "resumed_from": 1}
+        finally:
+            try:
+                automation.log.set_sink(prev_sink)
+            except Exception:
+                pass
+        self.done.emit(summary)
+
+
+class QueueWorker(QThread):
+    """队列执行工作线程：同步跑 QueueRunner，事件/日志经 signal 回 GUI 线程。"""
+
+    event = Signal(object)
+    done = Signal(object)
+
+    def __init__(self, entries: list, settings: dict, trigger: str = "manual"):
+        super().__init__()
+        self.entries = entries
+        self.settings = settings
+        self.trigger = trigger
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            prev_sink = qe.log._sink
+            qe.log.set_sink(
+                lambda line: self.event.emit({"kind": "log", "line": line}))
+        except Exception:
+            prev_sink = None
+        try:
+            runner = qe.QueueRunner(self.entries, self.settings, self.cancel,
+                                    emit=lambda ev: self.event.emit(ev),
+                                    trigger=self.trigger)
+            summary = runner.run()
+        except Exception as e:
+            qe.log.write("队列运行器异常：%s" % e, "ERROR")
+            summary = {"run_id": "", "trigger": self.trigger, "status": "failed",
+                       "started_at": "", "ended_at": "", "fatal": str(e),
+                       "entries": []}
+        finally:
+            try:
+                qe.log.set_sink(prev_sink)
+            except Exception:
+                pass
+        self.done.emit(summary)
+
+
 # ---------------------------------------------------------------- 窗口按钮
 
 class WinBtn(QPushButton):
@@ -271,6 +354,9 @@ class MainWindow(QWidget):
         self.last_result: dict | None = None
         self.check_worker = None
         self.notify_worker = None
+        self.auto_worker = None
+        self.queue_worker = None
+        self.queue_win = None
         # 当前这轮推送的来源与「系统通知是否已弹」：发送完成时据此记录
         # 「今天已推送」以及来源文案
         self._notify_source = "manual"
@@ -290,6 +376,16 @@ class MainWindow(QWidget):
         # 结束（含通知收发完）再补跑、再回执；带 --quit-after 的照常最后退出。
         self._cli_queue: list = []       # 排队待补跑的 CLI 检查参数（dict 栈为先进先出）
         self._cli_notify_queue = False   # 通知 worker 忙时转发的 --notify 是否在等补发
+        # 队列执行 CLI 顺序编排（--run-queue / --check 按参数顺序）
+        self._cli_seq: list = []
+        self._cli_seq_tags: list = []
+        self._cli_seq_ctx: dict = {}
+        self._cli_seq_active = False
+        self._cli_close_exec_on_done = False
+        # 本进程由 --run-queue 启动（无常驻实例可转发）→ 顺序跑完后整个进程退出
+        self._cli_owner_exit = bool(self._cli.get("run_queue"))
+        self._cli_exit_code = 0
+        self._queue_running = False
         self._dragging = False
         self._drag_pos = QPoint()
         self._bg = None
@@ -349,7 +445,11 @@ class MainWindow(QWidget):
         shot = os.environ.get("AM_SHOT", "").strip()
         if shot:
             QTimer.singleShot(2600, lambda: self._dev_shot(shot))
-        if self._cli.get("check"):
+        if self._cli.get("run_queue"):
+            seq = list(self._cli.get("sequence") or ["run_queue"])
+            tags = list(self._cli.get("tags") or [])
+            QTimer.singleShot(500, lambda: self._begin_cli_sequence(seq, tags, self._cli))
+        elif self._cli.get("check"):
             QTimer.singleShot(500, lambda: self.start_check(silent=True))
         elif not start_hidden:
             QTimer.singleShot(600, lambda: self.start_check(silent=False))
@@ -399,6 +499,8 @@ class MainWindow(QWidget):
         self.nav_home = NavButton("home", "home", "总览")
         self.nav_games = NavButton("games", "apps", "游戏列表")
         self.nav_methods = NavButton("methods", "check", "判定规则", chevron=True)
+        self.nav_auto = NavButton("automation", "rocket", "自动化")
+        self.nav_queue = NavButton("queue", "clock", "队列执行")
         self.nav_settings = NavButton("settings", "settings", "设置")
 
         self.nav_fm = NavButton("fm", "", "文件夹关键词映射", sub=True)
@@ -421,6 +523,10 @@ class MainWindow(QWidget):
         self.nav_group.extend(self.sub_navs)
         for btn in self.sub_navs:
             btn.clicked.connect(self._on_nav)
+        for btn in (self.nav_auto, self.nav_queue):
+            btn.clicked.connect(self._on_nav)
+            self.nav_group.append(btn)
+            sl.addWidget(btn)
         self.nav_settings.clicked.connect(self._on_nav)
         self.nav_group.append(self.nav_settings)
         sl.addWidget(self.nav_settings)
@@ -532,8 +638,19 @@ class MainWindow(QWidget):
         self.page_settings = SettingsPage(self.cfg)
         self._wire_settings(self.page_settings)
 
+        self.page_auto = AutomationPage(self.cfg)
+        self.page_auto.config_changed.connect(self._save_cfg)
+        self.page_auto.run_requested.connect(lambda: self.start_automation(False))
+        self.page_auto.resume_requested.connect(lambda: self.start_automation(True))
+        self.page_auto.stop_requested.connect(self.stop_automation)
+
+        self.page_queue = QueuePage(self.cfg)
+        self.page_queue.config_changed.connect(self._save_cfg)
+        self.page_queue.run_requested.connect(lambda: self.start_queue(False))
+        self.page_queue.stop_requested.connect(self.stop_queue)
+
         for page in (self.page_home, self.page_games, mp.folder, mp.rules,
-                     mp.games, self.page_settings):
+                     mp.games, self.page_auto, self.page_queue, self.page_settings):
             wrap = QWidget()
             wl = QVBoxLayout(wrap)
             # 顶边距 14：原来只有 4px，页面首行控件（标题/按钮/筛选 chip）
@@ -549,7 +666,8 @@ class MainWindow(QWidget):
         # 键盘快捷键
         from PySide6.QtGui import QKeySequence, QShortcut
         for key, seq in (("home", "Ctrl+1"), ("games", "Ctrl+2"),
-                         ("rules", "Ctrl+3"), ("settings", "Ctrl+4")):
+                         ("rules", "Ctrl+3"), ("settings", "Ctrl+4"),
+                         ("automation", "Ctrl+5"), ("queue", "Ctrl+6")):
             sc = QShortcut(QKeySequence(seq), self)
             sc.activated.connect(lambda k=key: self._on_nav(k))
         QShortcut(QKeySequence("F5"), self).activated.connect(self.start_check)
@@ -605,6 +723,12 @@ class MainWindow(QWidget):
         self.page_games.refresh_theme()
         if hasattr(self, "page_methods"):
             self.page_methods.refresh_theme()
+        if hasattr(self, "page_auto"):
+            self.page_auto.refresh_theme()
+        if hasattr(self, "page_queue"):
+            self.page_queue.refresh_theme()
+        if getattr(self, "queue_win", None) is not None:
+            self.queue_win.refresh_theme()
         # 只刷配色，不重建整页（重建会丢掉用户正在输入、还没失焦的 Webhook 等内容）
         if hasattr(self, "page_settings"):
             self.page_settings.refresh_theme()
@@ -726,9 +850,9 @@ class MainWindow(QWidget):
     SUB_KEYS = ("fm", "rules", "game_rules")
     TITLES = {"home": "总览", "games": "游戏列表", "fm": "文件夹关键词映射",
               "rules": "规则库", "game_rules": "程序检查规则",
-              "settings": "设置"}
+              "automation": "自动化", "queue": "队列执行", "settings": "设置"}
     PAGE_INDEX = {"home": 0, "games": 1, "fm": 2, "rules": 3,
-                  "game_rules": 4, "settings": 5}
+                  "game_rules": 4, "automation": 5, "queue": 6, "settings": 7}
 
     def _set_methods_expanded(self, on: bool) -> None:
         self.sub_holder.setVisible(on)
@@ -788,6 +912,10 @@ class MainWindow(QWidget):
         # 按「一次性设满整段间隔」计时的话，合盖睡一晚醒来还要再等好几个小时。
         self._sched_last_run = 0.0
         self._apply_schedule()
+        # 自动化脚本链定时：固定 60 秒粒度按墙钟比对 HH:MM，一天只触发一次
+        self.auto_sched_timer = QTimer(self)
+        self.auto_sched_timer.timeout.connect(self._on_auto_schedule_tick)
+        self.auto_sched_timer.start(60_000)
 
     def _apply_schedule(self) -> None:
         bg = self.cfg.setdefault("background", {})
@@ -815,6 +943,340 @@ class MainWindow(QWidget):
             return
         self._sched_last_run = now
         self.start_check(silent=True)
+
+    def _on_auto_schedule_tick(self) -> None:
+        """自动化定时：到点且今天未触发过 → 从头跑第一条脚本链。"""
+        try:
+            if not automation.due_for_schedule(self.cfg):
+                return
+            if self.auto_worker is not None and self.auto_worker.isRunning():
+                return
+            automation.mark_schedule_fired()
+            self.start_automation(False, auto=True)
+        except Exception as e:
+            automation.log.write("定时触发异常：%s" % e, "ERROR")
+
+    # ---------- 自动化脚本链 ----------
+    def start_automation(self, resume: bool = False, auto: bool = False) -> None:
+        if self.auto_worker is not None and self.auto_worker.isRunning():
+            self.toast.show_text("自动化正在运行中", ok=False)
+            return
+        if auto:
+            # 定时触发固定跑第一条链（不跟随用户在页面上选中的链，重启后行为一致）
+            self.page_auto._current_index = 0
+        chain = self.page_auto.current_chain()
+        if chain is None:
+            self._on_nav("automation")
+            self.toast.show_text("还没有脚本链，先在「自动化」页新建一条", ok=False)
+            return
+        steps = chain.get("steps") or []
+        if not steps:
+            if not auto:
+                self._on_nav("automation")
+                self.toast.show_text("这条链还没有步骤", ok=False)
+            else:
+                automation.log.write("定时触发跳过：第一条链「%s」还没有步骤" % (chain.get("name") or ""), "WARN")
+            return
+        if resume:
+            st = automation.load_state()
+            if st.get("chain") != chain.get("name"):
+                self.toast.show_text("没有这条链的断点记录，将从头运行", ok=False)
+                resume = False
+            elif automation.resume_index(st, len(steps)) >= len(steps):
+                self.toast.show_text("这条链上次已全部完成，将从头运行", ok=False)
+                resume = False
+        if not auto:
+            self._on_nav("automation")
+        self.page_auto.set_running(True)
+        self.page_auto.set_status(
+            "正在运行：%s%s" % (chain.get("name"), "（从断点继续）" if resume else ""))
+        self.auto_worker = AutomationWorker(chain, resume=resume)
+        self.auto_worker.event.connect(self._on_auto_event)
+        self.auto_worker.done.connect(self._on_auto_done)
+        self.auto_worker.start()
+
+    def stop_automation(self) -> None:
+        w = self.auto_worker
+        t = getattr(self, "_auto_post_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
+            self.toast.show_text("已取消自动关机/睡眠")
+            return
+        if w is not None and w.isRunning():
+            w.cancel.set()
+            self.page_auto.set_status("正在停止，等待当前步骤收尾…（断点已保存）")
+            self.toast.show_text("已请求停止自动化，断点已保存")
+        else:
+            self.page_auto.set_running(False)
+
+    def _on_auto_event(self, ev: dict) -> None:
+        try:
+            kind = ev.get("kind")
+            if kind == "log":
+                self.page_auto.append_log(ev.get("line", ""))
+            elif kind == "step":
+                self.page_auto.set_step_state(ev.get("index", 0),
+                                              ev.get("status", ""),
+                                              ev.get("detail", ""))
+                if ev.get("status") == "running":
+                    self.page_auto.set_status(
+                        "正在运行第 %d 步…" % (ev.get("index", 0) + 1))
+            elif kind == "chain" and ev.get("status") == "running":
+                self.page_auto.set_status("正在运行：%s" % ev.get("name", ""))
+        except Exception:
+            pass
+
+    def _on_auto_done(self, summary: dict) -> None:
+        status = summary.get("status") or "failed"
+        name = summary.get("chain") or ""
+        elapsed = int(summary.get("elapsed") or 0)
+        self.page_auto.set_running(False)
+        if status == "done":
+            msg = "链「%s」完成，用时 %02d:%02d" % (name, elapsed // 60, elapsed % 60)
+            self.page_auto.set_status(msg + "。日志：automation_logs/")
+            self.toast.show_text(msg)
+            self._auto_post_action()
+        elif status == "cancelled":
+            msg = "链「%s」已停止，断点已保存，可点「从断点继续」" % name
+            self.page_auto.set_status(msg)
+            self.toast.show_text(msg, ok=False)
+        else:
+            failed = [r for r in (summary.get("results") or []) if not r.get("ok")]
+            tail = ("：" + str(failed[0].get("detail"))) if failed else ""
+            msg = "链「%s」有步骤失败%s（断点已保存，可修正后从断点继续）" % (name, tail)
+            self.page_auto.set_status(msg)
+            self.toast.show_text(msg, ok=False)
+
+    def _auto_post_action(self) -> None:
+        act = self.page_auto.automation().get("action_done", "none")
+        if act not in ("shutdown", "sleep"):
+            return
+        try:
+            delay = max(10, int(self.page_auto.automation().get("shutdown_delay", 60) or 60))
+        except (TypeError, ValueError):
+            delay = 60
+        verb = "关机" if act == "shutdown" else "睡眠"
+        self.toast.show_text("%d 秒后自动%s（点「停止」可取消）" % (delay, verb))
+        self._auto_post_timer = QTimer(self)
+        self._auto_post_timer.setSingleShot(True)
+        self._auto_post_timer.timeout.connect(lambda: self._do_power_action(act))
+        self._auto_post_timer.start(delay * 1000)
+
+    def _do_power_action(self, act: str) -> None:
+        if self.auto_worker is not None and self.auto_worker.isRunning():
+            return
+        try:
+            if act == "shutdown":
+                subprocess.Popen(["shutdown", "/s", "/t", "0"])
+            else:
+                subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+        except Exception as e:
+            automation.log.write("自动电源操作失败：%s" % e, "ERROR")
+
+    # ---------- 队列执行 ----------
+    def _queue_settings(self) -> dict:
+        return dict(qe.queue_cfg(self.cfg)["settings"])
+
+    def start_queue(self, cli_mode: bool = False, tag_ids=None,
+                    trigger: str = "manual") -> bool:
+        """开始一轮队列执行（手动）：打开执行窗口并启动 QueueWorker。"""
+        if self._queue_running or (self.queue_worker is not None and self.queue_worker.isRunning()):
+            self.toast.show_text("队列正在运行中", ok=False)
+            return False
+        q = qe.queue_cfg(self.cfg)
+        if not q["items"]:
+            if not cli_mode:
+                self._on_nav("queue")
+            self.toast.show_text("还没有任务，先在「队列执行」页添加", ok=False)
+            return False
+        entries, skipped = qe.build_execution_plan(self.cfg, tag_ids=tag_ids)
+        self._queue_last_skipped = skipped
+        self._ensure_queue_window()
+        self.page_queue.set_running(True)
+        self.page_queue.set_status(
+            "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+        self.queue_win.begin_run(entries, "", trigger)
+        self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
+        self.queue_worker.event.connect(self._on_queue_event)
+        self.queue_worker.done.connect(self._on_queue_done)
+        self._queue_running = True
+        self.queue_worker.start()
+        return True
+
+    def _ensure_queue_window(self) -> None:
+        if self.queue_win is None:
+            self.queue_win = QueueExecWindow(self.cfg)
+            self.queue_win.stop_requested.connect(self.stop_queue)
+            self.queue_win.closed.connect(self._on_queue_window_closed)
+        self.queue_win.refresh_theme()
+        self.queue_win.show()
+        self.queue_win.raise_()
+        self.queue_win.activateWindow()
+
+    def _on_queue_window_closed(self) -> None:
+        w = self.queue_win
+        self.queue_win = None
+        if w is not None:
+            w.deleteLater()
+
+    def stop_queue(self) -> None:
+        w = self.queue_worker
+        if w is not None and w.isRunning():
+            w.cancel.set()
+            self.page_queue.set_status("正在停止：强杀运行中的任务…（未执行任务记为失败，不自动重跑）")
+            if self.queue_win is not None:
+                self.queue_win.set_status("正在停止…")
+            self.toast.show_text("已请求停止队列")
+        else:
+            self.page_queue.set_running(False)
+
+    def _on_queue_event(self, ev: dict) -> None:
+        try:
+            kind = ev.get("kind")
+            if kind == "run_start":
+                if self.queue_win is not None:
+                    self.queue_win.begin_run(ev.get("entries") or [],
+                                             ev.get("run_id") or "",
+                                             ev.get("trigger") or "")
+            elif kind == "log":
+                if self.queue_win is not None:
+                    self.queue_win.append_log(ev.get("line") or "")
+            elif kind == "entry":
+                if self.queue_win is not None:
+                    self.queue_win.apply_event(ev)
+                e = ev.get("entry") or {}
+                st = e.get("status")
+                if st in ("done", "failed", "timeout"):
+                    self.page_queue.set_status(
+                        "队列执行中：%s · %s（%s）"
+                        % (e.get("name") or "",
+                           {"done": "已完成", "failed": "失败", "timeout": "超时"}.get(st, st),
+                           e.get("detail") or ""))
+        except Exception:
+            pass
+
+    def _on_queue_done(self, summary: dict) -> None:
+        self._queue_running = False
+        status = summary.get("status") or "failed"
+        entries = summary.get("entries") or []
+        n_done = sum(1 for e in entries if e.get("status") == "done")
+        n_bad = sum(1 for e in entries if e.get("status") in ("failed", "timeout"))
+        self.page_queue.set_running(False)
+        if status == "done":
+            msg = ("队列执行完成：%d 项全部成功" % n_done) if entries else "没有可执行任务"
+        elif status == "stopped":
+            msg = "队列已停止：完成 %d，失败/未执行 %d" % (n_done, n_bad)
+        else:
+            msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad)
+        self.page_queue.set_status(msg + "（日志：queue_logs/）")
+        self.toast.show_text(msg, ok=(status == "done"))
+        if self.queue_win is not None:
+            self.queue_win.apply_event({"kind": "run_done", "status": status,
+                                        "last_run": summary})
+        if self._cli_seq_active:
+            if status != "done":
+                self._cli_exit_code = 1
+            QTimer.singleShot(0, self._complete_cli_round)
+        # 手动启动：执行窗口保留，由用户手动关；CLI 由顺序编排处理
+
+    # ---------- CLI 顺序编排（--run-queue / --check 按参数顺序） ----------
+    def _begin_cli_sequence(self, seq: list, tags: list, c: dict) -> None:
+        self._cli_seq = [s for s in (seq or []) if s in ("run_queue", "check")]
+        if not self._cli_seq:
+            self._cli_seq = ["run_queue"]
+        self._cli_seq_tags = list(tags or [])
+        self._cli_seq_ctx = dict(c or {})
+        self._cli_seq_active = True
+        self._cli_exit_code = 0
+        self._advance_cli_sequence()
+
+    def _advance_cli_sequence(self) -> None:
+        if not self._cli_seq_active:
+            return
+        while self._cli_seq:
+            step = self._cli_seq.pop(0)
+            if step == "run_queue":
+                if self._queue_running or (self.queue_worker is not None
+                                           and self.queue_worker.isRunning()):
+                    self._cli_seq.insert(0, "run_queue")
+                    return
+                ok_tags, tag_ids, _unknown, msg = qe.resolve_tag_names(
+                    self.cfg, self._cli_seq_tags)
+                if not ok_tags:
+                    qe.log.write("CLI 队列执行：%s，已取消" % msg, "ERROR")
+                    self._cli_exit_code = 2
+                    continue
+                q = qe.queue_cfg(self.cfg)
+                if not q["items"]:
+                    qe.log.write("CLI 队列执行：没有任务")
+                    continue
+                entries, skipped = qe.build_execution_plan(
+                    self.cfg, tag_ids=tag_ids or None)
+                self._queue_last_skipped = skipped
+                self._ensure_queue_window()
+                self.page_queue.set_running(True)
+                self.page_queue.set_status(
+                    "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+                self.queue_win.begin_run(entries, "", "cli")
+                self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger="cli")
+                self.queue_worker.event.connect(self._on_queue_event)
+                self.queue_worker.done.connect(self._on_queue_done)
+                self._queue_running = True
+                self.queue_worker.start()
+                return
+            if step == "check":
+                ctx = dict(self._cli_seq_ctx)
+                ctx["check"] = True
+                self._cli_override = ctx
+                self.start_check(silent=True)
+                return
+        self._cli_seq_active = False
+        self._complete_cli_round()
+
+    def _close_queue_window(self) -> None:
+        w = self.queue_win
+        self.queue_win = None
+        if w is not None:
+            try:
+                w._running = False
+                w.close()
+            except Exception:
+                pass
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+
+    def dispatch_payload(self, payload: dict, conn=None) -> None:
+        """处理第二实例转发来的 CLI / 显示请求（main() 的 _dispatch 调用）。"""
+        p = payload or {}
+        c = dict(p.get("cli") or {})
+        req_id = str(p.get("req_id") or "")
+        if c.get("run_queue"):
+            seq = list(c.get("sequence") or ["run_queue"])
+            if c.get("quit_after"):
+                if "check" in seq:
+                    self._cli_quit_after = True
+                else:
+                    self._cli_close_exec_on_done = True
+            if p.get("wait") and conn is not None:
+                self._cli_waiters.append((conn, req_id))
+            self._begin_cli_sequence(seq, c.get("tags") or [], c)
+            return
+        if c.get("check") or c.get("notify"):
+            # --quit-after 强制生效：转发来的也照退出，不再保护常驻托盘。
+            if c.get("quit_after"):
+                self._cli_quit_after = True
+            if p.get("wait") and conn is not None:
+                self._cli_waiters.append((conn, req_id))
+            self._cli_override = c
+            if c.get("check"):
+                QTimer.singleShot(0, lambda: self.start_check(silent=True))
+            else:
+                QTimer.singleShot(0, self._cli_send_notify)
+            return
+        if p.get("show") or not p.get("hidden"):
+            self.show_main()
 
     def show_main(self, page: str | None = None) -> None:
         self._silent_check = False
@@ -872,7 +1334,8 @@ class MainWindow(QWidget):
         self._quitting = True
         self.engine.cancel.set()
         try:
-            for name in ("check_worker", "notify_worker", "_ding_test_worker"):
+            for name in ("check_worker", "notify_worker", "_ding_test_worker",
+                         "auto_worker", "queue_worker"):
                 w = getattr(self, name, None)
                 if w is None:
                     continue
@@ -884,6 +1347,13 @@ class MainWindow(QWidget):
                         # 通知线程最长可达 42s（4 条消息 + 停顿），仍在跑就销毁会崩溃，
                         # 延长等待，绝不静默放行
                         w.wait(40000)
+            qw = getattr(self, "queue_win", None)
+            if qw is not None:
+                try:
+                    qw._running = False
+                    qw.close()
+                except Exception:
+                    pass
         finally:
             # 保存失败不能阻断退出，否则下次退出因 _shutting_down 直接 return
             try:
@@ -923,10 +1393,19 @@ class MainWindow(QWidget):
         # 排队的轮次还在跑：绝不提前回执
         if self.check_worker and self.check_worker.isRunning():
             return
+        # 队列执行 CLI 顺序编排：还有下一步（run_queue / check）→ 先执行，不回执
+        if self._cli_seq_active:
+            self._advance_cli_sequence()
+            return
+        # 转发来的 --run-queue --quit-after：只关执行窗口，不退出常驻实例
+        if getattr(self, "_cli_close_exec_on_done", False):
+            self._cli_close_exec_on_done = False
+            self._close_queue_window()
+        code = int(getattr(self, "_cli_exit_code", 0) or 0)
         for sock, req_id in getattr(self, "_cli_waiters", []):
             try:
                 sock.write(json.dumps(
-                    {"done": True, "req_id": req_id}, ensure_ascii=False
+                    {"done": True, "req_id": req_id, "code": code}, ensure_ascii=False
                 ).encode("utf-8"))
                 sock.flush()
                 sock.waitForBytesWritten(500)
@@ -935,6 +1414,10 @@ class MainWindow(QWidget):
         self._cli_waiters = []
         if getattr(self, "_cli_quit_after", False) and not self._quitting:
             self._cli_quit_after = False
+            QTimer.singleShot(300, self.quit_app)
+        elif getattr(self, "_cli_owner_exit", False) and not self._quitting:
+            # 无常驻实例时 --run-queue 触发进程：跑完即退出（退出码经 main() 返回）
+            self._cli_owner_exit = False
             QTimer.singleShot(300, self.quit_app)
 
     # ---------- 数据与检查 ----------
@@ -1158,7 +1641,8 @@ class MainWindow(QWidget):
         # --quit-after）的转发进程以前等不到任何回执，会卡到 3600 秒超时。
         # 发了通知就等 worker 结束再回执（worker 完成后自己会调 _complete_cli_round）。
         if not (self.notify_worker and self.notify_worker.isRunning()) and (
-                self._cli_waiters or getattr(self, "_cli_quit_after", False)):
+                self._cli_waiters or getattr(self, "_cli_quit_after", False)
+                or self._cli_seq_active):
             self._complete_cli_round()
 
     def cancel_tasks(self) -> None:
@@ -1910,31 +2394,94 @@ def resource_path(name: str) -> str:
     return os.path.join(base, name)
 
 
+def parse_cli(argv: list) -> dict:
+    """保序解析命令行：--check / --run-queue 的先后顺序保留在 sequence 中。
+
+    兼容旧版：未知参数忽略（与旧的集合解析一致）；--notify 仍绑定 --check。
+    """
+    out = {"check": False, "notify": False, "run_queue": False, "quit_after": False,
+           "hidden": False, "show": False, "help": False, "tags": [],
+           "sequence": [], "error": ""}
+    i = 0
+    n = len(argv)
+    while i < n:
+        low = str(argv[i]).lower()
+        if low == "--tag":
+            if i + 1 >= n:
+                out["error"] = "参数 --tag 缺少标签名"
+                return out
+            out["tags"].append(str(argv[i + 1]))
+            i += 2
+            continue
+        if low == "--check":
+            if not out["check"]:
+                out["check"] = True
+                out["sequence"].append("check")
+        elif low == "--run-queue":
+            if not out["run_queue"]:
+                out["run_queue"] = True
+                out["sequence"].append("run_queue")
+        elif low == "--notify":
+            out["notify"] = True
+        elif low == "--quit-after":
+            out["quit_after"] = True
+        elif low in ("--hidden", "--tray", "--silent", "--background", "-t"):
+            out["hidden"] = True
+        elif low == "--show":
+            out["show"] = True
+        elif low in ("--help", "-h"):
+            out["help"] = True
+        i += 1
+    if out["tags"] and not out["run_queue"]:
+        out["error"] = "参数 --tag 只能与 --run-queue 一起使用"
+    return out
+
+
 def main() -> int:
     # 一次性迁移旧版误用的开机自启注册表值名（升级用户无需手动处理）
     autostart.migrate_legacy_value()
-    flags = {a.lower() for a in sys.argv[1:]}
-    if "--help" in flags or "-h" in flags:
+    parsed = parse_cli(sys.argv[1:])
+    if parsed["help"]:
         print("用法: DailyChecker.exe [选项]\n"
               "  --check       启动后立即执行一轮检查\n"
               "  --notify      检查完成后发送钉钉通知（配合 --check）\n"
-              "  --quit-after  检查/通知完成后自动退出（配合计划任务）\n"
+              "  --run-queue   运行当前可执行队列（不显示主窗口，只弹执行窗口）\n"
+              "  --tag <标签>  只执行同时带该标签的任务（可多次传入 = AND，配合 --run-queue）\n"
+              "  --quit-after  检查/通知完成后自动退出；--run-queue 时跑完关闭执行窗口\n"
               "  --hidden      后台静默启动，不显示主窗口（别名 --tray / --silent / -t）\n"
               "  --show        把已运行实例的主窗口叫到前台（优先于 --hidden）\n"
               "示例: DailyChecker.exe --check --notify --quit-after --hidden\n"
+              "      DailyChecker.exe --run-queue --tag 后台标签 --quit-after\n"
               "      DailyChecker.exe --show")
         return 0
+    if parsed["error"]:
+        print("参数错误：%s" % parsed["error"])
+        return 2
     # 便携自愈：程序被移动后，新路径启动时把 Run 键里的旧路径改回来
     try:
         autostart.repair()
     except Exception:
         pass
-    show = "--show" in flags
-    start_hidden = (any(a in ("--tray", "--silent", "--background", "--hidden", "-t")
-                        for a in flags) and not show)
-    cli = {"check": "--check" in flags,
-           "notify": "--notify" in flags,
-           "quit_after": "--quit-after" in flags}
+    show = parsed["show"]
+    start_hidden = (parsed["hidden"] and not show)
+    cli = {"check": parsed["check"], "notify": parsed["notify"],
+           "quit_after": parsed["quit_after"], "run_queue": parsed["run_queue"],
+           "tags": list(parsed["tags"]), "sequence": list(parsed["sequence"])}
+    if cli["run_queue"]:
+        # --run-queue 不启动主 GUI，只弹执行窗口（带 --check 时主窗口按 --check 规则）
+        if not cli["check"] and not show:
+            start_hidden = True
+        # 校验 --tag（未知标签 → 报错退出码 2）
+        try:
+            cfg_cli = core.load_config()
+            ok_tags, _tag_ids, _unknown, msg = qe.resolve_tag_names(cfg_cli, cli["tags"])
+        except Exception as e:
+            print("参数错误：读取配置失败：%s" % e)
+            return 2
+        if not ok_tags:
+            avail = "、".join(t["name"] for t in qe.queue_cfg(cfg_cli)["tags"])
+            print("参数错误：%s（可用标签：%s）" % (msg, avail or "无"))
+            return 2
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
@@ -1975,7 +2522,7 @@ def main() -> int:
         # 带 --check/--notify 时留下的触发进程要等到那轮检查+通知全部结束才退出，
         # 调用方靠「进程退出」判断这步完成，不能提前返回（后面就是强制重启）。
         req_id = f"{os.getpid()}-{int(time.time() * 1000)}"
-        want_wait = bool(cli.get("check") or cli.get("notify"))
+        want_wait = bool(cli.get("check") or cli.get("notify") or cli.get("run_queue"))
         payload = {"show": not start_hidden, "hidden": start_hidden,
                    "cli": cli, "req_id": req_id, "wait": want_wait}
         try:
@@ -1987,6 +2534,7 @@ def main() -> int:
         if want_wait:
             deadline = time.monotonic() + 3600
             buf = b""
+            code = 0
             while time.monotonic() < deadline:
                 if not probe.waitForReadyRead(1000):
                     if probe.state() == QLocalSocket.UnconnectedState:
@@ -2004,9 +2552,15 @@ def main() -> int:
                         continue
                     if reply.get("done") and reply.get("req_id") == req_id:
                         done = True
+                        try:
+                            code = int(reply.get("code") or 0)
+                        except (TypeError, ValueError):
+                            code = 0
                         break
                 if done:
                     break
+            probe.disconnectFromServer()
+            return code
         probe.disconnectFromServer()
         return 0
 
@@ -2017,25 +2571,7 @@ def main() -> int:
     win = MainWindow(start_hidden=start_hidden, cli=cli)
 
     def _dispatch(payload: dict, conn=None) -> None:
-        p = payload or {}
-        c = dict(p.get("cli") or {})
-        req_id = str(p.get("req_id") or "")
-        if c.get("check") or c.get("notify"):
-            # --quit-after 强制生效：转发来的也照退出，不再保护常驻托盘。
-            # 触发进程在等回执，把它的连接登记下来，一轮完成后由
-            # _complete_cli_round 回执并退出。
-            if c.get("quit_after"):
-                win._cli_quit_after = True
-            if p.get("wait") and conn is not None:
-                win._cli_waiters.append((conn, req_id))
-            win._cli_override = c
-            if c.get("check"):
-                QTimer.singleShot(0, lambda: win.start_check(silent=True))
-            else:
-                QTimer.singleShot(0, win._cli_send_notify)
-            return
-        if p.get("show") or not p.get("hidden"):
-            win.show_main()
+        win.dispatch_payload(payload, conn)
 
     def _on_second_instance() -> None:
         while server.hasPendingConnections():
@@ -2066,7 +2602,10 @@ def main() -> int:
 
     if not start_hidden:
         win.show()
-    return app.exec()
+    rc = app.exec()
+    if cli.get("run_queue"):
+        return int(getattr(win, "_cli_exit_code", 0) or 0)
+    return rc
 
 
 _CRASH_SEEN = {"key": None, "t": 0.0, "skipped": 0}

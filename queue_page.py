@@ -1,0 +1,892 @@
+# -*- coding: utf-8 -*-
+"""页面：队列执行（手动添加列表 / 标签管理 / 全局设置 / 可执行状态）。
+
+业务判定全部在 queue_engine（纯逻辑层），本页只做渲染与冒泡 signal。
+执行窗口与运行控制（第 4 步）由 app.py 接线。
+"""
+
+from __future__ import annotations
+
+import time
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+                               QWidget)
+
+from theme import GLYPH, THEME, glyph_font, icon_font_family, rgba, scoped, tint
+from widgets import (Card, Chip, ElideLabel, NumberStepper, ThemedCombo, ToggleSwitch,
+                     WrapLabel)
+from pages import ThemedDialog, retint_subtree
+
+import core
+import queue_engine as qe
+
+
+# ============================================================ 小工具
+
+def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = False,
+           wrap: bool = False) -> QLabel:
+    p = THEME.p
+    lbl = WrapLabel(text) if wrap else QLabel(text)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(size)
+    if bold:
+        f.setWeight(QFont.DemiBold)
+    lbl.setFont(f)
+    lbl.setProperty("_fg_key", color_key)
+    tint(lbl, getattr(p, color_key))
+    return lbl
+
+
+def _btn(text: str, primary: bool = False, ghost: bool = False,
+         danger: bool = False) -> QPushButton:
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFixedHeight(32)
+    p = THEME.p
+    if primary:
+        b.setStyleSheet(f"QPushButton{{background:{p.accent};color:#FFFFFF;border:none;"
+                        f"border-radius:8px;padding:0 16px;font-weight:600;}}"
+                        f"QPushButton:hover{{background:{rgba(p.accent,0.85)};}}")
+    elif danger:
+        b.setStyleSheet(f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
+                        f"border-radius:8px;padding:0 14px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
+    elif ghost:
+        b.setStyleSheet(f"QPushButton{{background:transparent;color:{p.text};"
+                        f"border:1px solid {rgba(p.border,0.22)};border-radius:8px;padding:0 14px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}")
+    else:
+        b.setStyleSheet(f"QPushButton{{background:{rgba(p.text,0.08)};color:{p.text};border:none;"
+                        f"border-radius:8px;padding:0 14px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.text,0.13)};}}")
+    return b
+
+
+def _small_btn(text: str, danger: bool = False) -> QPushButton:
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFixedHeight(26)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(11)
+    b.setFont(f)
+    p = THEME.p
+    if danger:
+        b.setStyleSheet(f"QPushButton{{background:transparent;border:1px solid {rgba(p.danger,0.30)};"
+                        f"border-radius:7px;color:{p.danger};padding:0 9px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.danger,0.14)};}}")
+    else:
+        b.setStyleSheet(f"QPushButton{{background:transparent;border:1px solid {rgba(p.border,0.22)};"
+                        f"border-radius:7px;color:{p.text};padding:0 9px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}")
+    return b
+
+
+def _mini_btn(glyph: str, tip: str, danger: bool = False) -> QPushButton:
+    b = QPushButton(glyph)
+    b.setFont(glyph_font(10))
+    b.setFixedSize(26, 26)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setToolTip(tip)
+    p = THEME.p
+    # 全局 QSS 的 QWidget{font-family:…} 优先于 setFont()，图标字体必须写在控件
+    # 自己的样式表里，否则图标字回退成空白、按钮完全看不见
+    fam = icon_font_family()
+    col = p.danger if danger else p.text_muted
+    hbg = rgba(p.danger, 0.14) if danger else rgba(p.text, 0.10)
+    hcol = p.danger if danger else p.text
+    # padding/min-height 必须归零：全局 QSS 的 QPushButton 带 4px 14px 内边距，
+    # 26x26 的按钮内容区会被压成负数，图标字形整块被裁掉（空白不可见）
+    b.setStyleSheet(f'QPushButton{{background:transparent;border:none;border-radius:6px;'
+                    f'padding:0px;min-height:0px;font-family:"{fam}";'
+                    f'font-size:11px;color:{col};}}'
+                    f'QPushButton:hover{{background:{hbg};color:{hcol};}}'
+                    f'QPushButton:disabled{{color:{rgba(p.text_muted, 0.52)};}}')
+    return b
+
+
+def _line_edit(placeholder: str = "", text: str = "") -> QLineEdit:
+    e = QLineEdit(text)
+    e.setPlaceholderText(placeholder)
+    p = THEME.p
+    e.setStyleSheet(f"QLineEdit{{background:{rgba(p.text,0.06)};"
+                    f"border:1px solid {rgba(p.border,0.16)};"
+                    f"border-radius:8px;color:{p.text};padding:0 10px;min-height:30px;}}"
+                    f"QLineEdit:focus{{border-color:{rgba(p.accent,0.55)};}}")
+    return e
+
+
+class _TagBadge(QLabel):
+    """标签小徽标：特殊（前台类）用强调色，普通（后台类）用中性色。"""
+
+    def __init__(self, text: str, kind: str, parent=None):
+        super().__init__(text, parent)
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        self.setFont(f)
+        self.setFixedHeight(22)
+        self.setAlignment(Qt.AlignCenter)
+        p = THEME.p
+        if kind == qe.KIND_SPECIAL:
+            scoped(self, f"background:{rgba(p.accent,0.16)};color:{p.accent};"
+                         f"border-radius:8px;padding:0 8px;")
+        else:
+            scoped(self, f"background:{rgba(p.text,0.08)};color:{p.text_dim};"
+                         f"border-radius:8px;padding:0 8px;")
+
+
+class _StatusBadge(QLabel):
+    def __init__(self, text: str, ok: bool, parent=None):
+        super().__init__(text, parent)
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(11)
+        f.setWeight(QFont.DemiBold)
+        self.setFont(f)
+        self.setFixedHeight(22)
+        self.setAlignment(Qt.AlignCenter)
+        p = THEME.p
+        if ok:
+            scoped(self, f"background:{rgba(p.success,0.16)};color:{p.success};"
+                         f"border-radius:8px;padding:0 8px;")
+        else:
+            # 不可执行：字色用 text_dim 而不是更淡的 text_muted，避免灰底灰字看不清
+            scoped(self, f"background:{rgba(p.text,0.07)};color:{p.text_dim};"
+                         f"border-radius:8px;padding:0 8px;")
+
+
+# ============================================================ 小对话框
+
+class _NoticeDialog(ThemedDialog):
+    def __init__(self, parent, title: str, text: str):
+        super().__init__(parent, title, 420)
+        self.body.addWidget(_label(text, 12, "text", wrap=True))
+        self.add_footer(ok_text="知道了")
+
+
+class _ConfirmDialog(ThemedDialog):
+    def __init__(self, parent, title: str, text: str):
+        super().__init__(parent, title, 420)
+        self.body.addWidget(_label(text, 12, "text", wrap=True))
+        self.add_footer(ok_text="确定")
+
+
+class _TextDialog(ThemedDialog):
+    def __init__(self, parent, title: str, initial: str = ""):
+        super().__init__(parent, title, 420)
+        self.edit = _line_edit("", initial)
+        self.body.addWidget(self.edit)
+        self.add_footer()
+
+    @property
+    def value(self) -> str:
+        return self.edit.text().strip()
+
+    def accept(self) -> None:
+        if not self.value:
+            return
+        super().accept()
+
+
+# ============================================================ 任务编辑对话框
+
+class QueueItemDialog(ThemedDialog):
+    """新增 / 编辑队列项。"""
+
+    def __init__(self, parent, cfg: dict, item: dict | None = None):
+        editing = item is not None
+        super().__init__(parent, "编辑任务" if editing else "添加任务", 600)
+        self.cfg = cfg
+        self.item = dict(item) if editing else None
+        q = qe.queue_cfg(cfg)
+        self.tags = q["tags"]
+        it = self.item or {}
+        selected = list(it.get("tags") or []) if editing else qe.default_item_tags(self.tags)
+        self.data: dict = {}
+
+        self.body.addWidget(_label("名称（留空默认取程序文件名）", 11, "text_muted"))
+        self.ed_name = _line_edit("如：原神日常", it.get("name", ""))
+        self.body.addWidget(self.ed_name)
+
+        self.body.addWidget(_label("程序路径", 11, "text_muted"))
+        prow = QHBoxLayout()
+        prow.setSpacing(6)
+        self.ed_path = _line_edit("exe / bat / py（暂不支持 .lnk）", it.get("path", ""))
+        prow.addWidget(self.ed_path, 1)
+        pick = _btn("浏览…", ghost=True)
+        pick.setFixedWidth(70)
+        pick.clicked.connect(self._pick)
+        prow.addWidget(pick)
+        self.body.addLayout(prow)
+
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        trow.addWidget(_label("类型", 11, "text_muted"))
+        self.combo_type = ThemedCombo(
+            [("exe", "程序 (.exe)"), ("bat", "批处理 (.bat)"), ("py", "Python (.py)")],
+            it.get("type", "exe"), 150)
+        trow.addWidget(self.combo_type)
+        trow.addStretch(1)
+        self.body.addLayout(trow)
+
+        self.body.addWidget(_label("启动参数（可选）", 11, "text_muted"))
+        self.ed_args = _line_edit("如：--silent", it.get("args", ""))
+        self.body.addWidget(self.ed_args)
+
+        self.body.addWidget(_label("工作目录（留空 = 程序所在目录）", 11, "text_muted"))
+        self.ed_workdir = _line_edit("", it.get("workdir", ""))
+        self.body.addWidget(self.ed_workdir)
+
+        mrow = QHBoxLayout()
+        mrow.setSpacing(8)
+        mrow.addWidget(_label("超时", 11, "text_muted"))
+        self.spin_timeout = NumberStepper(int(it.get("timeout_min") or 0), 0, 1440, 1,
+                                          " 分钟", 110)
+        mrow.addWidget(self.spin_timeout)
+        mrow.addWidget(_label("0 = 用全局默认", 10, "text_muted"))
+        mrow.addSpacing(10)
+        mrow.addWidget(_label("刷新时间", 11, "text_muted"))
+        self.ed_refresh = _line_edit("HH:MM（留空=全局默认）", it.get("refresh_time", ""))
+        self.ed_refresh.setMaximumWidth(170)
+        mrow.addWidget(self.ed_refresh)
+        mrow.addStretch(1)
+        self.body.addLayout(mrow)
+
+        self.body.addWidget(_label("标签（普通与特殊不能混选；不选按前台处理）", 11, "text_muted"))
+        tag_wrap = QWidget()
+        tl = QVBoxLayout(tag_wrap)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(6)
+        self._tag_btns: dict = {}
+        for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(_label("前台类" if kind == qe.KIND_SPECIAL else "后台类",
+                                 11, "text_muted"))
+            for t in self.tags:
+                if t.get("kind") != kind:
+                    continue
+                b = Chip(t["name"])
+                b.set_active(t["id"] in selected)
+                b.clicked.connect(lambda _=False, tid=t["id"]: self._toggle_tag(tid))
+                self._tag_btns[t["id"]] = b
+                row.addWidget(b)
+            row.addStretch(1)
+            tl.addLayout(row)
+        self.body.addWidget(tag_wrap)
+        self.lbl_tag_state = _label("", 10, "text_muted")
+        self.body.addWidget(self.lbl_tag_state)
+
+        erow = QHBoxLayout()
+        erow.setSpacing(10)
+        self.sw_enabled = ToggleSwitch(bool(it.get("enabled", True)))
+        erow.addWidget(self.sw_enabled)
+        erow.addWidget(_label("启用（停用的任务不参与执行）", 12))
+        erow.addStretch(1)
+        self.body.addLayout(erow)
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.body.addWidget(self.lbl_err)
+        self._sync_tag_state()
+        self.add_footer()
+
+    # ---- 标签选择 ----
+    def _toggle_tag(self, tid: str) -> None:
+        b = self._tag_btns.get(tid)
+        if b is None:
+            return
+        if b.is_active():
+            b.set_active(False)
+        else:
+            t = qe.find_tag(self.tags, tid)
+            kind = t.get("kind") if t else None
+            for other_id, ob in self._tag_btns.items():
+                if not ob.is_active():
+                    continue
+                ot = qe.find_tag(self.tags, other_id)
+                if ot is not None and ot.get("kind") != kind:
+                    ob.set_active(False)      # 普通/特殊互斥：选了一类清另一类
+            b.set_active(True)
+        self._sync_tag_state()
+
+    def selected_tags(self) -> list:
+        return [tid for tid, b in self._tag_btns.items() if b.is_active()]
+
+    def _sync_tag_state(self) -> None:
+        sel = self.selected_tags()
+        if not sel:
+            self.lbl_tag_state.setText("当前未选标签（按前台处理，逐个运行）")
+            return
+        kind = qe.tag_kind_of_ids(sel, self.tags)
+        self.lbl_tag_state.setText(
+            "当前已选：%s" % ("前台类（特殊标签）" if kind == qe.KIND_SPECIAL else "后台类（普通标签）"))
+
+    def _pick(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择程序或脚本", "",
+            "程序/脚本 (*.exe *.bat *.cmd *.py *.pyw);;所有文件 (*.*)")
+        if not path:
+            return
+        self.ed_path.setText(path)
+        low = path.lower()
+        if low.endswith((".py", ".pyw")):
+            self.combo_type.set_value("py")
+        elif low.endswith((".bat", ".cmd")):
+            self.combo_type.set_value("bat")
+        else:
+            self.combo_type.set_value("exe")
+
+    def _err(self, msg: str) -> None:
+        self.lbl_err.setText(msg)
+
+    def accept(self) -> None:
+        path = self.ed_path.text().strip()
+        if not path:
+            self._err("请填写程序路径")
+            return
+        rt = qe.norm_hhmm(self.ed_refresh.text())
+        if rt is None:
+            self._err("刷新时间格式应为 HH:MM（如 04:00），留空表示用全局默认")
+            return
+        ok, cleaned, err = qe.validate_item_tags(self.selected_tags(), self.tags)
+        if not ok:
+            self._err(err)
+            return
+        self.data = {
+            "name": self.ed_name.text().strip(),
+            "path": path,
+            "type": self.combo_type.value(),
+            "args": self.ed_args.text().strip(),
+            "workdir": self.ed_workdir.text().strip(),
+            "timeout_min": float(self.spin_timeout.value()),
+            "refresh_time": rt,
+            "tags": cleaned,
+            "enabled": self.sw_enabled.isChecked(),
+        }
+        super().accept()
+
+
+# ============================================================ 标签管理对话框
+
+class TagManagerDialog(ThemedDialog):
+    """标签管理：内置锁死，自定义可改名/改类型/删除；变更立即写盘并 emit changed。"""
+
+    changed = Signal()
+
+    def __init__(self, parent, cfg: dict):
+        super().__init__(parent, "标签管理", 580)
+        self.cfg = cfg
+        self.body.addWidget(_label(
+            "内置标签名称/类型锁定、不可删除；系统按类型识别（普通 = 后台类，特殊 = 前台类），"
+            "不靠名字。同一任务不能同时含普通标签和特殊标签；删除自定义标签会自动从任务上移除。",
+            11, "text_muted", wrap=True))
+
+        self.list_holder = QWidget()
+        self.list_lay = QVBoxLayout(self.list_holder)
+        self.list_lay.setContentsMargins(0, 0, 2, 0)
+        self.list_lay.setSpacing(6)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(self.list_holder)
+        sc.setMinimumHeight(190)
+        sc.setMaximumHeight(270)
+        self.body.addWidget(sc)
+
+        arow = QHBoxLayout()
+        arow.setSpacing(6)
+        self.ed_new = _line_edit("新标签名称")
+        arow.addWidget(self.ed_new, 1)
+        self.combo_kind = ThemedCombo(
+            [(qe.KIND_NORMAL, "普通（后台类）"), (qe.KIND_SPECIAL, "特殊（前台类）")],
+            qe.KIND_NORMAL, 150)
+        arow.addWidget(self.combo_kind)
+        btn_add = _btn("添加", primary=True)
+        btn_add.clicked.connect(self._add)
+        arow.addWidget(btn_add)
+        self.body.addLayout(arow)
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.body.addWidget(self.lbl_err)
+
+        self._rebuild()
+        self.add_footer(ok_text="完成")
+
+    def _err(self, msg: str) -> None:
+        self.lbl_err.setText(msg or "")
+
+    def _commit(self) -> None:
+        core.save_config(self.cfg)
+        self._err("")
+        self.changed.emit()
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        while self.list_lay.count():
+            item = self.list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        q = qe.queue_cfg(self.cfg)
+        for t in q["tags"]:
+            row = QFrame()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(10, 5, 8, 5)
+            rl.setSpacing(6)
+            rl.addWidget(_label(t["name"], 12, "text", bold=not t.get("builtin")))
+            rl.addWidget(_TagBadge("前台类" if t.get("kind") == qe.KIND_SPECIAL else "后台类",
+                                   t.get("kind")))
+            if t.get("builtin"):
+                rl.addWidget(_label("内置 · 锁定", 10, "text_muted"))
+            rl.addStretch(1)
+            if not t.get("builtin"):
+                b_ren = _small_btn("改名")
+                b_kind = _small_btn("改为%s类" % ("后台" if t.get("kind") == qe.KIND_SPECIAL else "前台"))
+                b_del = _small_btn("删除", danger=True)
+                b_ren.clicked.connect(lambda _=False, tid=t["id"]: self._rename(tid))
+                b_kind.clicked.connect(lambda _=False, tid=t["id"]: self._change_kind(tid))
+                b_del.clicked.connect(lambda _=False, tid=t["id"]: self._delete(tid))
+                rl.addWidget(b_ren)
+                rl.addWidget(b_kind)
+                rl.addWidget(b_del)
+            self.list_lay.addWidget(row)
+        self.list_lay.addStretch(1)
+
+    def _add(self) -> None:
+        ok, res = qe.add_tag(self.cfg, self.ed_new.text(), self.combo_kind.value())
+        if not ok:
+            self._err(str(res))
+            return
+        self.ed_new.setText("")
+        self._commit()
+
+    def _rename(self, tag_id: str) -> None:
+        t = qe.find_tag(qe.queue_cfg(self.cfg)["tags"], tag_id)
+        if t is None:
+            return
+        dlg = _TextDialog(self.window(), "标签改名", t.get("name", ""))
+        if not dlg.exec():
+            return
+        ok, msg = qe.rename_tag(self.cfg, tag_id, dlg.value)
+        if not ok:
+            self._err(msg)
+            return
+        self._commit()
+
+    def _change_kind(self, tag_id: str) -> None:
+        t = qe.find_tag(qe.queue_cfg(self.cfg)["tags"], tag_id)
+        if t is None:
+            return
+        target = qe.KIND_NORMAL if t.get("kind") == qe.KIND_SPECIAL else qe.KIND_SPECIAL
+        ok, msg = qe.change_tag_kind(self.cfg, tag_id, target)
+        if not ok:
+            self._err(msg)
+            return
+        self._commit()
+
+    def _delete(self, tag_id: str) -> None:
+        t = qe.find_tag(qe.queue_cfg(self.cfg)["tags"], tag_id)
+        if t is None:
+            return
+        dlg = _ConfirmDialog(
+            self.window(), "删除标签",
+            "确定删除标签「%s」？引用它的任务会自动移除该标签。" % t.get("name", ""))
+        if not dlg.exec():
+            return
+        ok, msg = qe.delete_tag(self.cfg, tag_id)
+        if not ok:
+            self._err(msg)
+            return
+        self._commit()
+
+
+# ============================================================ 全局设置对话框
+
+class GlobalSettingsDialog(ThemedDialog):
+    """队列全局设置（默认值）。"""
+
+    def __init__(self, parent, cfg: dict):
+        super().__init__(parent, "队列全局设置", 500)
+        self.cfg = cfg
+        s = qe.queue_cfg(cfg)["settings"]
+
+        self.body.addWidget(_label("全局刷新时间（仅对未单独设置刷新时间的任务生效；HH:MM）",
+                                   11, "text_muted"))
+        self.ed_refresh = _line_edit("04:00", s.get("default_refresh_time", "04:00"))
+        self.body.addWidget(self.ed_refresh)
+
+        def _row(title: str, widget: QWidget, hint: str = ""):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(_label(title, 12), 1)
+            if hint:
+                row.addWidget(_label(hint, 10, "text_muted"))
+            row.addWidget(widget)
+            self.body.addLayout(row)
+
+        self.spin_timeout = NumberStepper(int(s.get("default_timeout_min") or 30),
+                                          1, 1440, 1, " 分钟", 116)
+        _row("默认超时时间", self.spin_timeout, "单任务留空/0 时使用")
+        self.spin_delay = NumberStepper(int(s.get("bg_delay_sec") or 0),
+                                        0, 60, 1, " 秒", 116)
+        _row("后台启动后延迟", self.spin_delay, "后台进程启动后等多久再起前台")
+        self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
+                                          0, 10, 1, " 次", 116)
+        _row("失败自动重跑上限", self.spin_retries, "每次执行会话内")
+        self.spin_conc = NumberStepper(int(s.get("concurrency") or 2),
+                                       1, 2, 1, " 个", 116)
+        _row("并发上限", self.spin_conc, "默认 2（预留可配）")
+
+        srow = QHBoxLayout()
+        srow.setSpacing(10)
+        self.sw_show = ToggleSwitch(bool(s.get("show_completed", False)))
+        srow.addWidget(self.sw_show)
+        srow.addWidget(_label("执行窗口默认显示已完成任务", 12))
+        srow.addStretch(1)
+        self.body.addLayout(srow)
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.body.addWidget(self.lbl_err)
+        self.add_footer()
+
+    def accept(self) -> None:
+        rt = qe.norm_hhmm(self.ed_refresh.text())
+        if not rt:
+            self.lbl_err.setText("全局刷新时间格式应为 HH:MM（如 04:00）")
+            return
+        s = qe.queue_cfg(self.cfg)["settings"]
+        s["default_refresh_time"] = rt
+        s["default_timeout_min"] = int(self.spin_timeout.value())
+        s["bg_delay_sec"] = int(self.spin_delay.value())
+        s["max_retries"] = int(self.spin_retries.value())
+        s["concurrency"] = int(self.spin_conc.value())
+        s["show_completed"] = bool(self.sw_show.isChecked())
+        super().accept()
+
+
+# ============================================================ 队列项卡片
+
+class QueueItemCard(Card):
+    """手动列表里的一项。"""
+
+    edited = Signal(str)
+    removed = Signal(str)
+    moved = Signal(str, int)
+    toggled = Signal(str, bool)
+
+    def __init__(self, index: int, total: int, item: dict, tags: list, st: dict,
+                 settings: dict, executable: bool, reason: str, parent=None):
+        super().__init__(parent, padding=0)
+        self.item = item
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        body = QVBoxLayout()
+        body.setContentsMargins(15, 11, 15, 11)
+        body.setSpacing(6)
+        self.lay.addLayout(body)
+
+        iid = item.get("id") or ""
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        idx_lbl = _label("%02d" % (index + 1), 13, "accent", bold=True)
+        idx_lbl.setFixedWidth(24)
+        top.addWidget(idx_lbl)
+        top.addWidget(_label(item.get("name") or "未命名任务", 13, "text", bold=True))
+        tag_ids = item.get("tags") or []
+        for tid in tag_ids:
+            t = qe.find_tag(tags, tid)
+            if t is not None:
+                top.addWidget(_TagBadge(t["name"], t.get("kind")))
+        if not tag_ids:
+            top.addWidget(_TagBadge("无标签 · 按前台", qe.KIND_SPECIAL))
+        top.addStretch(1)
+
+        btn_up = _mini_btn(GLYPH["chevron_up"], "上移")
+        btn_down = _mini_btn(GLYPH["chevron_down"], "下移")
+        btn_edit = _mini_btn(GLYPH["save"], "编辑")
+        btn_del = _mini_btn(GLYPH["close"], "删除", danger=True)
+        btn_up.setEnabled(index > 0)
+        btn_down.setEnabled(index < total - 1)
+        top.addWidget(btn_up)
+        top.addWidget(btn_down)
+        top.addWidget(btn_edit)
+        top.addWidget(btn_del)
+        self.sw = ToggleSwitch(bool(item.get("enabled", True)))
+        top.addWidget(self.sw)
+        btn_up.clicked.connect(lambda: self.moved.emit(iid, -1))
+        btn_down.clicked.connect(lambda: self.moved.emit(iid, 1))
+        btn_edit.clicked.connect(lambda: self.edited.emit(iid))
+        btn_del.clicked.connect(lambda: self.removed.emit(iid))
+        self.sw.toggled.connect(lambda on: self.toggled.emit(iid, on))
+        body.addLayout(top)
+
+        path = item.get("path") or ""
+        cmd_txt = path + ((" " + item.get("args")) if item.get("args") else "")
+        path_lbl = ElideLabel(cmd_txt)
+        f = QFont("Consolas")
+        f.setPixelSize(11)
+        path_lbl.setFont(f)
+        path_lbl.setToolTip(cmd_txt)
+        path_lbl.setProperty("_fg_key", "text_dim")
+        tint(path_lbl, THEME.p.text_dim)
+        body.addWidget(path_lbl)
+
+        settings = settings or {}
+        rt = qe.item_refresh_time(item, settings)
+        rt_txt = "%s%s" % (rt, "（单独覆盖）" if item.get("refresh_time") else "（全局默认）")
+        tmo = qe.item_timeout_min(item, settings)
+        tmo_txt = "%g 分钟%s" % (tmo, "（单独覆盖）" if item.get("timeout_min") else "（全局默认）")
+        # 拆成两行：一行排期参数、一行运行记录，避免十个字段挤成一条难扫读的长句
+        body.addWidget(_label("刷新 %s · 超时 %s" % (rt_txt, tmo_txt),
+                              11, "text_muted", wrap=True))
+        body.addWidget(_label("上次成功 %s · 上次失败 %s · 失败 %d 次" % (
+            st.get("last_success") or "从未成功",
+            st.get("last_failure") or "—",
+            int(st.get("fail_count") or 0)), 11, "text_muted", wrap=True))
+
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        srow.addWidget(_StatusBadge("可执行" if executable else "不可执行", executable))
+        srow.addWidget(_label(reason, 11, "text_dim" if executable else "text_muted",
+                              wrap=True), 1)
+        body.addLayout(srow)
+
+
+# ============================================================ 队列页
+
+class QueuePage(QWidget):
+    """队列执行页：手动添加列表 + 标签管理 + 全局设置 + 可执行状态。"""
+
+    config_changed = Signal()
+    run_requested = Signal()
+    stop_requested = Signal()
+
+    def __init__(self, cfg: dict, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self._filter_tag_id = ""
+        self._filter_sig = None
+        self._running = False
+        self._cards: list = []
+        self._build_ui()
+        self.reload()
+
+    # ---------- 结构 ----------
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 8, 0, 0)
+        outer.setSpacing(8)
+
+        self._bar = QHBoxLayout()
+        self._bar.setSpacing(8)
+        self.summary_lbl = _label("", 12, "text_dim")
+        self._bar.addWidget(self.summary_lbl)
+        self._bar.addStretch(1)
+        self.combo_filter = ThemedCombo([("", "全部标签")], "", 140)
+        self.combo_filter.changed.connect(self._on_filter_changed)
+        self._bar.addWidget(self.combo_filter)
+        self.btn_add = _btn("＋ 添加任务", ghost=True)
+        self.btn_add.clicked.connect(self._add_item)
+        self._bar.addWidget(self.btn_add)
+        self.btn_tags = _btn("标签管理", ghost=True)
+        self.btn_tags.clicked.connect(self._open_tags)
+        self._bar.addWidget(self.btn_tags)
+        self.btn_settings = _btn("全局设置", ghost=True)
+        self.btn_settings.clicked.connect(self._open_settings)
+        self._bar.addWidget(self.btn_settings)
+        self.btn_run = _btn("▶ 执行队列", primary=True)
+        self.btn_run.clicked.connect(self.run_requested.emit)
+        self._bar.addWidget(self.btn_run)
+        self.btn_stop = _btn("■ 停止", danger=True)
+        self.btn_stop.clicked.connect(self.stop_requested.emit)
+        self.btn_stop.setVisible(False)
+        self._bar.addWidget(self.btn_stop)
+        outer.addLayout(self._bar)
+
+        self.status_lbl = _label("", 12, "text_muted", wrap=True)
+        outer.addWidget(self.status_lbl)
+
+        self.list_holder = QWidget()
+        self.list_lay = QVBoxLayout(self.list_holder)
+        self.list_lay.setContentsMargins(0, 0, 2, 0)
+        self.list_lay.setSpacing(8)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(self.list_holder)
+        outer.addWidget(sc, 1)
+
+    # ---------- 数据 / 刷新 ----------
+    def _rebuild_filter_combo(self) -> None:
+        q = qe.queue_cfg(self.cfg)
+        items = [("", "全部标签")] + [(t["id"], t["name"]) for t in q["tags"]]
+        ids = [i for i, _ in items]
+        if self._filter_tag_id not in ids:
+            self._filter_tag_id = ""
+        old = self.combo_filter
+        idx = self._bar.indexOf(old)
+        new = ThemedCombo(items, self._filter_tag_id, 140)
+        new.changed.connect(self._on_filter_changed)
+        self._bar.removeWidget(old)
+        old.deleteLater()
+        self._bar.insertWidget(idx, new)
+        self.combo_filter = new
+
+    def reload(self) -> None:
+        """重建列表卡片与摘要（保存 / 切换筛选 / 状态变化后调用）。"""
+        q = qe.queue_cfg(self.cfg)
+        tags = q["tags"]
+        settings = q["settings"]
+        sig = tuple((t["id"], t["name"]) for t in tags)
+        if sig != self._filter_sig:
+            self._filter_sig = sig
+            self._rebuild_filter_combo()
+
+        # 占位提示是 QLabel，先隐藏再 deleteLater，避免重建瞬间旧字残留
+        while self.list_lay.count():
+            item = self.list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self._cards = []
+
+        st = qe.load_queue_state()
+        now = time.time()
+        items = q["items"]
+        n_exec = 0
+        if not items:
+            self.list_lay.addWidget(_label(
+                "还没有任务。点「添加任务」把要自动执行的程序加进来：新任务默认打「前台标签」"
+                "（逐个运行）；打「后台标签」的任务优先与前台任务配对并发（并发上限 2）。",
+                12, "text_muted", wrap=True))
+        for i, it in enumerate(items):
+            iid = it.get("id") or ""
+            ist = qe.item_state(st, iid)
+            ok, reason = qe.judge_executable(it, ist, settings, now)
+            if ok and self._filter_tag_id and self._filter_tag_id not in (it.get("tags") or []):
+                ok, reason = False, "不满足当前标签筛选"
+            if ok:
+                n_exec += 1
+            card = QueueItemCard(i, len(items), it, tags, ist, settings, ok, reason)
+            card.edited.connect(self._edit_item)
+            card.removed.connect(self._remove_item)
+            card.moved.connect(self._move_item)
+            card.toggled.connect(self._toggle_item)
+            self.list_lay.addWidget(card)
+            self._cards.append(card)
+        self.list_lay.addStretch(1)
+        self.summary_lbl.setText("共 %d 项 · 可执行 %d 项" % (len(items), n_exec))
+        if not self._running:
+            self.status_lbl.setText(
+                "可执行判定：首次运行 / 上次成功早于最近刷新点 / 上次失败待重跑；"
+                "本周期已完成则跳过。执行顺序 = 下面的手动顺序。")
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        has_items = bool(qe.queue_cfg(self.cfg)["items"])
+        self.btn_run.setVisible(not self._running)
+        self.btn_run.setEnabled(has_items)
+        self.btn_stop.setVisible(self._running)
+        for b in (self.btn_add, self.btn_tags, self.btn_settings):
+            b.setEnabled(not self._running)
+        self.combo_filter.setEnabled(not self._running)
+        for c in self._cards:
+            c.setEnabled(not self._running)
+
+    def save(self) -> None:
+        core.save_config(self.cfg)
+        self.config_changed.emit()
+
+    # ---------- 运行状态（由 app.py 调用） ----------
+    def set_running(self, running: bool) -> None:
+        self._running = bool(running)
+        if not running:
+            self.reload()
+        else:
+            self._sync_buttons()
+
+    def set_status(self, text: str) -> None:
+        self.status_lbl.setText(text)
+
+    # ---------- 筛选 ----------
+    def _on_filter_changed(self, key: str) -> None:
+        self._filter_tag_id = key or ""
+        self.reload()
+
+    def current_filter_tag_id(self) -> str:
+        return self._filter_tag_id
+
+    # ---------- 任务 CRUD ----------
+    def _add_item(self) -> None:
+        dlg = QueueItemDialog(self.window(), self.cfg)
+        if not dlg.exec():
+            return
+        ok, res = qe.add_item(self.cfg, dlg.data)
+        if not ok:
+            _NoticeDialog(self.window(), "添加失败", str(res)).exec()
+            return
+        self.save()
+        self.reload()
+
+    def _edit_item(self, item_id: str) -> None:
+        it = qe.get_item(self.cfg, item_id)
+        if it is None:
+            return
+        dlg = QueueItemDialog(self.window(), self.cfg, it)
+        if not dlg.exec():
+            return
+        ok, msg = qe.update_item(self.cfg, item_id, dlg.data)
+        if not ok:
+            _NoticeDialog(self.window(), "保存失败", str(msg)).exec()
+            return
+        self.save()
+        self.reload()
+
+    def _remove_item(self, item_id: str) -> None:
+        it = qe.get_item(self.cfg, item_id)
+        if it is None:
+            return
+        dlg = _ConfirmDialog(
+            self.window(), "删除任务",
+            "确定删除任务「%s」？它的运行状态（上次成功/失败/失败次数）也会一并清除。"
+            % (it.get("name") or ""))
+        if not dlg.exec():
+            return
+        qe.delete_item(self.cfg, item_id)
+        self.save()
+        self.reload()
+
+    def _move_item(self, item_id: str, delta: int) -> None:
+        if qe.move_item(self.cfg, item_id, delta):
+            self.save()
+            self.reload()
+
+    def _toggle_item(self, item_id: str, on: bool) -> None:
+        if qe.set_item_enabled(self.cfg, item_id, on):
+            self.save()
+            self.reload()
+
+    # ---------- 标签 / 全局设置 ----------
+    def _open_tags(self) -> None:
+        dlg = TagManagerDialog(self.window(), self.cfg)
+        dlg.changed.connect(self._on_tags_changed)
+        dlg.exec()
+        self.reload()
+
+    def _on_tags_changed(self) -> None:
+        self.config_changed.emit()
+        self.reload()
+
+    def _open_settings(self) -> None:
+        dlg = GlobalSettingsDialog(self.window(), self.cfg)
+        if dlg.exec():
+            self.save()
+            self.reload()
+
+    def refresh_theme(self) -> None:
+        retint_subtree(self)
+        self.reload()

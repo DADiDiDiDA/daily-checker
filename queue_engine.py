@@ -1,0 +1,1235 @@
+# -*- coding: utf-8 -*-
+"""队列执行引擎（纯逻辑，不依赖 PySide6）。
+
+职责（与 automation.py 同模式：只依赖标准库 + core）：
+- 队列配置 config.json["queue"]：标签、手动添加列表、全局设置 + sanitize；
+- 标签模型：内置标签锁死、普通/特殊类型互斥校验、前后台归类；
+- 可执行判定：刷新点、上次成功/失败时间、标签筛选；
+- 运行状态 cache_dir()/queue_state.json：原子写、损坏备份 .corrupt；
+- 队列日志 cache_dir()/queue_logs/queue-YYYY-MM-DD.log（追加写，保留 30 天）；
+- 调度器 QueueRunner 见文件后半部分。
+
+业务判定只在本模块（纯逻辑层），UI 不复制。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from typing import Dict, List, Optional, Tuple
+
+import core
+
+# ==================== 常量 / 默认值 ====================
+
+KIND_NORMAL = "normal"      # 普通标签 → 后台类
+KIND_SPECIAL = "special"    # 特殊标签 → 前台类
+TAG_KINDS = (KIND_NORMAL, KIND_SPECIAL)
+
+SCHED_BG = "bg"
+SCHED_FG = "fg"
+
+ITEM_TYPES = ("exe", "bat", "py")
+
+BUILTIN_TAG_IDS = ("tag_foreground", "tag_background")
+DEFAULT_TAGS = [
+    {"id": "tag_foreground", "name": "前台标签", "kind": KIND_SPECIAL, "builtin": True},
+    {"id": "tag_background", "name": "后台标签", "kind": KIND_NORMAL, "builtin": True},
+]
+DEFAULT_FOREGROUND_TAG = "tag_foreground"
+
+DEFAULT_SETTINGS = {
+    "default_refresh_time": "04:00",
+    "default_timeout_min": 30,
+    "bg_delay_sec": 3,
+    "max_retries": 1,
+    "concurrency": 2,
+    "show_completed": False,
+}
+
+STATE_VERSION = 1
+TIME_FMT = "%Y-%m-%d %H:%M:%S"
+LOG_KEEP_DAYS = 30
+
+
+def _new_id(prefix: str) -> str:
+    return prefix + uuid.uuid4().hex[:8]
+
+
+def default_queue_cfg() -> dict:
+    return {
+        "tags": copy.deepcopy(DEFAULT_TAGS),
+        "items": [],
+        "settings": dict(DEFAULT_SETTINGS),
+    }
+
+
+# ==================== 时间工具 ====================
+
+def parse_hhmm(text) -> Optional[Tuple[int, int]]:
+    """解析 "HH:MM"（24 小时制），非法返回 None。"""
+    try:
+        parts = str(text or "").strip().split(":")
+        if len(parts) != 2:
+            return None
+        hh, mm = int(parts[0]), int(parts[1])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None
+        return hh, mm
+    except (TypeError, ValueError):
+        return None
+
+
+def norm_hhmm(text) -> Optional[str]:
+    """规范为 "HH:MM"；非法返回 None。空串返回 ""。"""
+    if text is None or str(text).strip() == "":
+        return ""
+    hm = parse_hhmm(text)
+    if hm is None:
+        return None
+    return "%02d:%02d" % hm
+
+
+def format_time(ts: Optional[float]) -> str:
+    if not ts:
+        return ""
+    return time.strftime(TIME_FMT, time.localtime(ts))
+
+
+def parse_time(text) -> Optional[float]:
+    """本地时间字符串 → epoch 秒；空/非法返回 None。"""
+    s = str(text or "").strip()
+    if not s:
+        return None
+    for fmt in (TIME_FMT, "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return time.mktime(time.strptime(s, fmt))
+        except ValueError:
+            continue
+    return None
+
+
+def latest_refresh_point(now: float, hhmm: str) -> float:
+    """最近一次已经过去的刷新点（今天 hh:mm；若还没到 → 昨天 hh:mm）。"""
+    hm = parse_hhmm(hhmm) or parse_hhmm(DEFAULT_SETTINGS["default_refresh_time"])
+    lt = time.localtime(now)
+    cand = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hm[0], hm[1], 0, 0, 0, -1))
+    if cand > now:
+        cand -= 86400
+    return cand
+
+
+# ==================== 配置清洗 ====================
+
+def _infer_item_type(path: str) -> str:
+    low = str(path or "").lower()
+    if low.endswith((".py", ".pyw")):
+        return "py"
+    if low.endswith((".bat", ".cmd")):
+        return "bat"
+    return "exe"
+
+
+def _to_number(v, default=0):
+    try:
+        if isinstance(v, bool):
+            return default
+        n = float(v)
+        if n != n:          # NaN
+            return default
+        return int(n) if n == int(n) else n
+    except (TypeError, ValueError):
+        return default
+
+
+def _norm_timeout(v) -> float:
+    n = _to_number(v, 0)
+    return n if n and n > 0 else 0
+
+
+def _norm_refresh(v) -> str:
+    n = norm_hhmm(v)
+    return n if n else ""
+
+
+def sanitize_queue(q: dict) -> bool:
+    """就地清洗 queue 段（幂等）；返回是否发生了修改。"""
+    changed = False
+
+    # ---- 标签 ----
+    raw_tags = q.get("tags")
+    if not isinstance(raw_tags, list):
+        raw_tags = []
+        changed = True
+    raw_by_id: Dict[str, dict] = {}
+    for t in raw_tags:
+        if isinstance(t, dict) and isinstance(t.get("id"), str) and t["id"].strip():
+            raw_by_id.setdefault(t["id"].strip(), t)
+
+    tags_out: List[dict] = []
+    used_ids = set()
+    used_names = set()
+
+    # 内置标签：必须存在，名称/类型/builtin 锁定
+    for bt in DEFAULT_TAGS:
+        src = raw_by_id.get(bt["id"])
+        if src is None:
+            changed = True
+        elif (src.get("name") != bt["name"] or src.get("kind") != bt["kind"]
+              or src.get("builtin") is not True):
+            changed = True
+        tags_out.append(dict(bt))
+        used_ids.add(bt["id"])
+        used_names.add(bt["name"])
+
+    # 自定义标签
+    for t in raw_tags:
+        if not isinstance(t, dict):
+            changed = True
+            continue
+        tid = t.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            changed = True
+            continue
+        tid = tid.strip()
+        if tid in used_ids or tid in BUILTIN_TAG_IDS:
+            changed = True
+            continue
+        name = str(t.get("name") or "").strip()
+        if not name:
+            changed = True
+            continue
+        kind = t.get("kind")
+        if kind not in TAG_KINDS:
+            changed = True
+            continue
+        base = name
+        n = 2
+        while name in used_names:
+            name = "%s (%d)" % (base, n)
+            n += 1
+            changed = True
+        tags_out.append({"id": tid, "name": name, "kind": kind, "builtin": False})
+        used_ids.add(tid)
+        used_names.add(name)
+    q["tags"] = tags_out
+    tag_ids = used_ids
+
+    # ---- 队列项 ----
+    raw_items = q.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = []
+        changed = True
+    items_out: List[dict] = []
+    used_item_ids = set()
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            changed = True
+            continue
+        it = dict(raw)
+        iid = it.get("id")
+        if not isinstance(iid, str) or not iid.strip() or iid.strip() in used_item_ids:
+            iid = _new_id("q_")
+            changed = True
+        iid = iid.strip()
+        used_item_ids.add(iid)
+
+        path = it.get("path")
+        path = path.strip() if isinstance(path, str) else ""
+        if path != (raw.get("path") if isinstance(raw.get("path"), str) else ""):
+            changed = True
+
+        name = it.get("name")
+        if not isinstance(name, str) or not name.strip():
+            name = os.path.basename(path) or "未命名任务"
+            changed = True
+        name = name.strip()
+
+        typ = it.get("type")
+        if typ not in ITEM_TYPES:
+            typ = _infer_item_type(path)
+            changed = True
+
+        args = it.get("args") if isinstance(it.get("args"), str) else ""
+        workdir = it.get("workdir") if isinstance(it.get("workdir"), str) else ""
+
+        timeout_min = _norm_timeout(it.get("timeout_min", 0))
+        refresh_time = _norm_refresh(it.get("refresh_time", ""))
+        if refresh_time != (it.get("refresh_time") if isinstance(it.get("refresh_time"), str) else ""):
+            changed = True
+
+        raw_item_tags = it.get("tags")
+        if not isinstance(raw_item_tags, list):
+            raw_item_tags = []
+        cleaned_tags: List[str] = []
+        kinds_seen = set()
+        first_kind = None
+        for tid in raw_item_tags:
+            if not isinstance(tid, str) or tid not in tag_ids:
+                changed = True
+                continue
+            t = next((x for x in tags_out if x["id"] == tid), None)
+            if t is None:
+                changed = True
+                continue
+            if first_kind is None:
+                first_kind = t["kind"]
+            if t["kind"] != first_kind:
+                changed = True          # 混类型：保留第一个标签所属类型组
+                continue
+            if tid not in cleaned_tags:
+                cleaned_tags.append(tid)
+            kinds_seen.add(t["kind"])
+
+        enabled = it.get("enabled", True)
+        if not isinstance(enabled, bool):
+            enabled = bool(enabled)
+            changed = True
+
+        items_out.append({
+            "id": iid, "name": name, "path": path, "type": typ,
+            "args": args, "workdir": workdir, "timeout_min": timeout_min,
+            "refresh_time": refresh_time, "tags": cleaned_tags,
+            "enabled": enabled,
+        })
+    q["items"] = items_out
+
+    # ---- 全局设置 ----
+    raw_s = q.get("settings")
+    if not isinstance(raw_s, dict):
+        raw_s = {}
+        changed = True
+    s_out = dict(DEFAULT_SETTINGS)
+    rt = norm_hhmm(raw_s.get("default_refresh_time"))
+    if rt:
+        s_out["default_refresh_time"] = rt
+    tmo = _to_number(raw_s.get("default_timeout_min"), 30)
+    if tmo and tmo > 0:
+        s_out["default_timeout_min"] = tmo
+    bgd = _to_number(raw_s.get("bg_delay_sec"), 3)
+    if bgd >= 0:
+        s_out["bg_delay_sec"] = bgd
+    mr = _to_number(raw_s.get("max_retries"), 1)
+    if mr >= 0:
+        s_out["max_retries"] = int(mr)
+    cc = _to_number(raw_s.get("concurrency"), 2)
+    s_out["concurrency"] = max(1, min(2, int(cc) if cc else 2))
+    s_out["show_completed"] = bool(raw_s.get("show_completed", False))
+    if s_out != raw_s:
+        changed = True
+    q["settings"] = s_out
+
+    return changed
+
+
+def queue_cfg(cfg: dict) -> dict:
+    """取/补齐主配置里的 queue 段（懒初始化 + 清洗，同 automation_cfg 模式）。"""
+    q = cfg.get("queue")
+    if not isinstance(q, dict):
+        q = default_queue_cfg()
+        cfg["queue"] = q
+        return q
+    sanitize_queue(q)
+    return q
+
+
+# ==================== 标签模型 ====================
+
+def find_tag(tags: List[dict], tag_id: str) -> Optional[dict]:
+    for t in tags or []:
+        if isinstance(t, dict) and t.get("id") == tag_id:
+            return t
+    return None
+
+
+def tag_kind_of_ids(tag_ids: List[str], tags: List[dict]) -> str:
+    """返回标签组的类型：""（无标签）/ "normal" / "special"。清洗后不会混。"""
+    for tid in tag_ids or []:
+        t = find_tag(tags, tid)
+        if t is not None and t.get("kind") in TAG_KINDS:
+            return t["kind"]
+    return ""
+
+
+def validate_item_tags(tag_ids, tags: List[dict]) -> Tuple[bool, List[str], str]:
+    """校验任务的标签组：丢弃未知 id、去重；普通+特殊混用 → 拒绝。"""
+    known: List[str] = []
+    kinds = set()
+    for tid in tag_ids or []:
+        if not isinstance(tid, str) or tid in known:
+            continue
+        t = find_tag(tags, tid)
+        if t is None:
+            continue
+        known.append(tid)
+        kinds.add(t.get("kind"))
+    if len(kinds) > 1:
+        return False, [], "同一任务不能同时包含普通标签和特殊标签"
+    return True, known, ""
+
+
+def item_sched_kind(tag_ids: List[str], tags: List[dict]) -> str:
+    """调度归类：普通类型 → 后台；特殊类型 / 无标签 → 前台（保守，逐个跑）。"""
+    k = tag_kind_of_ids(tag_ids, tags)
+    return SCHED_BG if k == KIND_NORMAL else SCHED_FG
+
+
+def default_item_tags(tags: List[dict]) -> List[str]:
+    """新程序默认打「前台标签」。"""
+    if find_tag(tags, DEFAULT_FOREGROUND_TAG) is not None:
+        return [DEFAULT_FOREGROUND_TAG]
+    return []
+
+
+def add_tag(cfg: dict, name: str, kind: str) -> Tuple[bool, object]:
+    q = queue_cfg(cfg)
+    name = str(name or "").strip()
+    if not name:
+        return False, "请填写标签名称"
+    if kind not in TAG_KINDS:
+        return False, "标签类型无效"
+    if any(t.get("name") == name for t in q["tags"]):
+        return False, "已存在同名标签"
+    tag = {"id": _new_id("tag_"), "name": name, "kind": kind, "builtin": False}
+    q["tags"].append(tag)
+    return True, tag
+
+
+def rename_tag(cfg: dict, tag_id: str, new_name: str) -> Tuple[bool, str]:
+    q = queue_cfg(cfg)
+    t = find_tag(q["tags"], tag_id)
+    if t is None:
+        return False, "标签不存在"
+    if t.get("builtin"):
+        return False, "内置标签名称不可修改"
+    new_name = str(new_name or "").strip()
+    if not new_name:
+        return False, "请填写标签名称"
+    if any(x.get("name") == new_name and x.get("id") != tag_id for x in q["tags"]):
+        return False, "已存在同名标签"
+    t["name"] = new_name
+    return True, ""
+
+
+def change_tag_kind(cfg: dict, tag_id: str, kind: str) -> Tuple[bool, str]:
+    q = queue_cfg(cfg)
+    t = find_tag(q["tags"], tag_id)
+    if t is None:
+        return False, "标签不存在"
+    if t.get("builtin"):
+        return False, "内置标签类型不可修改"
+    if kind not in TAG_KINDS:
+        return False, "标签类型无效"
+    if t.get("kind") == kind:
+        return True, ""
+    # 校验：引用该标签的任务里，若还有另一类型的标签 → 拒绝
+    conflicts = []
+    for it in q["items"]:
+        tids = it.get("tags") or []
+        if tag_id not in tids:
+            continue
+        for other in tids:
+            if other == tag_id:
+                continue
+            ot = find_tag(q["tags"], other)
+            if ot is not None and ot.get("kind") != kind:
+                conflicts.append(it.get("name") or it.get("id") or "?")
+                break
+    if conflicts:
+        return False, "任务「%s」同时含另一类型标签，不能改类型" % "、".join(conflicts)
+    t["kind"] = kind
+    return True, ""
+
+
+def delete_tag(cfg: dict, tag_id: str) -> Tuple[bool, str]:
+    q = queue_cfg(cfg)
+    t = find_tag(q["tags"], tag_id)
+    if t is None:
+        return False, "标签不存在"
+    if t.get("builtin"):
+        return False, "内置标签不可删除"
+    q["tags"] = [x for x in q["tags"] if x.get("id") != tag_id]
+    for it in q["items"]:
+        it["tags"] = [x for x in (it.get("tags") or []) if x != tag_id]
+    return True, ""
+
+
+def resolve_tag_names(cfg: dict, names) -> Tuple[bool, List[str], List[str], str]:
+    """CLI --tag：标签名 → id 列表。未知名字返回 ok=False。"""
+    q = queue_cfg(cfg)
+    ids: List[str] = []
+    unknown: List[str] = []
+    for raw in names or []:
+        n = str(raw or "").strip()
+        if not n:
+            continue
+        hit = next((t for t in q["tags"] if t.get("name") == n), None)
+        if hit is None:
+            unknown.append(n)
+        elif hit["id"] not in ids:
+            ids.append(hit["id"])
+    if unknown:
+        return False, ids, unknown, "未知标签：%s" % "、".join(unknown)
+    return True, ids, [], ""
+
+
+# ==================== 队列项 CRUD ====================
+
+def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, str]:
+    """校验并规范化 add/update 的字段（不含 id）。"""
+    data = data or {}
+    path = str(data.get("path") or "").strip()
+    if not path:
+        return False, {}, "请填写程序路径"
+    typ = data.get("type")
+    if typ not in ITEM_TYPES:
+        typ = _infer_item_type(path)
+    rt_raw = data.get("refresh_time", "")
+    rt = norm_hhmm(rt_raw)
+    if rt is None:
+        return False, {}, "刷新时间格式应为 HH:MM（如 04:00），留空表示用全局默认"
+    tag_ids = data.get("tags")
+    if tag_ids is None:
+        tag_ids = default_item_tags(tags)
+    ok, cleaned, err = validate_item_tags(tag_ids, tags)
+    if not ok:
+        return False, {}, err
+    name = str(data.get("name") or "").strip() or os.path.basename(path) or "未命名任务"
+    return True, {
+        "name": name, "path": path, "type": typ,
+        "args": str(data.get("args") or "").strip(),
+        "workdir": str(data.get("workdir") or "").strip(),
+        "timeout_min": _norm_timeout(data.get("timeout_min", 0)),
+        "refresh_time": rt, "tags": cleaned,
+        "enabled": bool(data.get("enabled", True)),
+    }, ""
+
+
+def add_item(cfg: dict, data: dict) -> Tuple[bool, object]:
+    q = queue_cfg(cfg)
+    ok, fields, err = _normalize_item_fields(data, q["tags"])
+    if not ok:
+        return False, err
+    item = {"id": _new_id("q_")}
+    item.update(fields)
+    q["items"].append(item)
+    return True, item
+
+
+def get_item(cfg: dict, item_id: str) -> Optional[dict]:
+    q = queue_cfg(cfg)
+    for it in q["items"]:
+        if it.get("id") == item_id:
+            return it
+    return None
+
+
+def update_item(cfg: dict, item_id: str, data: dict) -> Tuple[bool, str]:
+    q = queue_cfg(cfg)
+    it = get_item(cfg, item_id)
+    if it is None:
+        return False, "任务不存在"
+    merged = dict(it)
+    merged.update(data or {})
+    ok, fields, err = _normalize_item_fields(merged, q["tags"])
+    if not ok:
+        return False, err
+    it.update(fields)
+    return True, ""
+
+
+def delete_item(cfg: dict, item_id: str) -> Tuple[bool, str]:
+    q = queue_cfg(cfg)
+    before = len(q["items"])
+    q["items"] = [it for it in q["items"] if it.get("id") != item_id]
+    if len(q["items"]) == before:
+        return False, "任务不存在"
+    remove_item_state(item_id)
+    return True, ""
+
+
+def move_item(cfg: dict, item_id: str, delta: int) -> bool:
+    q = queue_cfg(cfg)
+    items = q["items"]
+    idx = next((i for i, it in enumerate(items) if it.get("id") == item_id), -1)
+    if idx < 0:
+        return False
+    j = idx + int(delta)
+    if not (0 <= j < len(items)):
+        return False
+    items[idx], items[j] = items[j], items[idx]
+    return True
+
+
+def set_item_enabled(cfg: dict, item_id: str, enabled: bool) -> bool:
+    it = get_item(cfg, item_id)
+    if it is None:
+        return False
+    it["enabled"] = bool(enabled)
+    return True
+
+
+# ==================== 运行状态 ====================
+
+_STATE_LOCK = threading.RLock()
+
+
+def state_path() -> str:
+    return os.path.join(core.cache_dir(), "queue_state.json")
+
+
+def default_state() -> dict:
+    return {"version": STATE_VERSION, "items": {}, "last_run": None, "updated_at": 0}
+
+
+def _sanitize_state(st) -> dict:
+    out = default_state()
+    if not isinstance(st, dict):
+        return out
+    raw_items = st.get("items")
+    if isinstance(raw_items, dict):
+        for k, v in raw_items.items():
+            if not isinstance(k, str) or not k:
+                continue
+            if not isinstance(v, dict):
+                v = {}
+            ls = v.get("last_success") if isinstance(v.get("last_success"), str) else ""
+            lf = v.get("last_failure") if isinstance(v.get("last_failure"), str) else ""
+            fc = _to_number(v.get("fail_count", 0), 0)
+            fc = max(0, int(fc))
+            status = v.get("last_status") if isinstance(v.get("last_status"), str) else ""
+            out["items"][k] = {"last_success": ls, "last_failure": lf,
+                               "fail_count": fc, "last_status": status}
+    lr = st.get("last_run")
+    if isinstance(lr, dict):
+        entries = []
+        for e in (lr.get("entries") if isinstance(lr.get("entries"), list) else []):
+            if not isinstance(e, dict):
+                continue
+            entries.append({
+                "item_id": str(e.get("item_id") or ""),
+                "name": str(e.get("name") or ""),
+                "path": str(e.get("path") or ""),
+                "kind": e.get("kind") if e.get("kind") in (SCHED_BG, SCHED_FG) else SCHED_FG,
+                "status": str(e.get("status") or "pending"),
+                "attempt": max(0, int(_to_number(e.get("attempt", 0), 0))),
+                "started_at": str(e.get("started_at") or ""),
+                "ended_at": str(e.get("ended_at") or ""),
+                "elapsed_sec": max(0, int(_to_number(e.get("elapsed_sec", 0), 0))),
+                "detail": str(e.get("detail") or ""),
+            })
+        out["last_run"] = {
+            "run_id": str(lr.get("run_id") or ""),
+            "trigger": str(lr.get("trigger") or ""),
+            "started_at": str(lr.get("started_at") or ""),
+            "ended_at": str(lr.get("ended_at") or ""),
+            "status": str(lr.get("status") or ""),
+            "entries": entries,
+        }
+    out["updated_at"] = _to_number(st.get("updated_at", 0), 0)
+    return out
+
+
+def load_queue_state() -> dict:
+    p = state_path()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return _sanitize_state(raw)
+    except FileNotFoundError:
+        return default_state()
+    except Exception:
+        # 损坏：留一份 .corrupt 再回默认（同 notify_state.json 约定）
+        try:
+            shutil.copy2(p, p + ".corrupt")
+        except Exception:
+            pass
+        return default_state()
+
+
+def save_queue_state(st: dict) -> bool:
+    """原子写：临时文件 + fsync + os.replace（按 pid 命名临时文件）。"""
+    try:
+        st["updated_at"] = time.time()
+        p = state_path()
+        tmp = "%s.%d.tmp" % (p, os.getpid())
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with _STATE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(st, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        return True
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def item_state(st: dict, item_id: str) -> dict:
+    """取某任务的运行状态（缺省值补齐）。"""
+    v = (st.get("items") or {}).get(item_id)
+    if not isinstance(v, dict):
+        return {"last_success": "", "last_failure": "", "fail_count": 0, "last_status": ""}
+    return {
+        "last_success": v.get("last_success") if isinstance(v.get("last_success"), str) else "",
+        "last_failure": v.get("last_failure") if isinstance(v.get("last_failure"), str) else "",
+        "fail_count": max(0, int(_to_number(v.get("fail_count", 0), 0))),
+        "last_status": v.get("last_status") if isinstance(v.get("last_status"), str) else "",
+    }
+
+
+def set_item_state(st: dict, item_id: str, **fields) -> dict:
+    cur = item_state(st, item_id)
+    cur.update(fields)
+    st.setdefault("items", {})[item_id] = cur
+    return cur
+
+
+def remove_item_state(item_id: str) -> None:
+    """删除队列项时级联清掉它的运行状态。"""
+    st = load_queue_state()
+    if item_id in (st.get("items") or {}):
+        st["items"].pop(item_id, None)
+        save_queue_state(st)
+
+
+# ==================== 可执行判定 ====================
+
+def item_refresh_time(item: dict, settings: dict) -> str:
+    """单程序覆盖优先，全局默认兜底。"""
+    rt = norm_hhmm(item.get("refresh_time", ""))
+    if rt:
+        return rt
+    return (settings or {}).get("default_refresh_time") or DEFAULT_SETTINGS["default_refresh_time"]
+
+
+def item_timeout_min(item: dict, settings: dict) -> float:
+    t = _to_number(item.get("timeout_min", 0), 0)
+    if t and t > 0:
+        return float(t)
+    d = _to_number((settings or {}).get("default_timeout_min"), DEFAULT_SETTINGS["default_timeout_min"])
+    return float(d) if d and d > 0 else float(DEFAULT_SETTINGS["default_timeout_min"])
+
+
+def judge_executable(item: dict, st: dict, settings: dict,
+                     now: Optional[float] = None) -> Tuple[bool, str]:
+    """返回 (是否可执行, 原因文案)。
+
+    规则：
+      - 停用 / 无路径 → 不可执行；
+      - 无上次成功 → 首次运行，可执行；
+      - 上次成功 >= 最近刷新点 → 本周期已完成，跳过（优先于失败记录）；
+      - 上次成功 < 刷新点 → 可执行（上次失败待重跑 / 已过刷新点待运行）。
+    fail_count 只作记录，不阻止下次尝试。
+    """
+    now = time.time() if now is None else now
+    if not item.get("enabled", True):
+        return False, "已停用"
+    if not str(item.get("path") or "").strip():
+        return False, "未填写程序路径"
+    settings = settings or {}
+    rp = latest_refresh_point(now, item_refresh_time(item, settings))
+    rp_txt = time.strftime("%m-%d %H:%M", time.localtime(rp))
+    last_success = parse_time((st or {}).get("last_success", ""))
+    if last_success is None:
+        return True, "首次运行"
+    if last_success >= rp:
+        return False, "本周期已完成（上次成功 %s，刷新点 %s）" % (
+            (st or {}).get("last_success", ""), rp_txt)
+    last_failure = parse_time((st or {}).get("last_failure", ""))
+    if last_failure is not None and last_failure >= rp:
+        return True, "上次失败待重跑"
+    return True, "已过刷新点，待运行"
+
+
+def build_execution_plan(cfg: dict, st: Optional[dict] = None,
+                         now: Optional[float] = None,
+                         tag_ids: Optional[List[str]] = None
+                         ) -> Tuple[List[dict], List[dict]]:
+    """生成执行列表。
+
+    返回 (entries, skipped)：
+      entries：可执行且满足标签筛选的任务（按手动添加顺序），字段含调度所需信息；
+      skipped：被排除的任务及原因（不可执行 / 不满足标签筛选），供界面展示。
+    tag_ids 为 AND：任务必须同时包含全部给定标签 id（None/空 = 不筛选）。
+    """
+    q = queue_cfg(cfg)
+    st = load_queue_state() if st is None else st
+    now = time.time() if now is None else now
+    tags = q["tags"]
+    settings = q["settings"]
+    want = [t for t in (tag_ids or []) if isinstance(t, str) and t]
+    entries: List[dict] = []
+    skipped: List[dict] = []
+    for it in q["items"]:
+        iid = it.get("id") or ""
+        ist = item_state(st, iid)
+        ok, reason = judge_executable(it, ist, settings, now)
+        if not ok:
+            skipped.append({"item_id": iid, "name": it.get("name", ""),
+                            "reason": reason, "executable": False})
+            continue
+        if want and not all(t in (it.get("tags") or []) for t in want):
+            skipped.append({"item_id": iid, "name": it.get("name", ""),
+                            "reason": "不满足标签筛选", "executable": True})
+            continue
+        entries.append({
+            "item_id": iid,
+            "name": it.get("name") or os.path.basename(it.get("path") or "") or "未命名任务",
+            "path": it.get("path") or "",
+            "type": it.get("type") or "exe",
+            "args": it.get("args") or "",
+            "workdir": it.get("workdir") or "",
+            "timeout_min": item_timeout_min(it, settings),
+            "tags": list(it.get("tags") or []),
+            "kind": item_sched_kind(it.get("tags") or [], tags),
+            "status": "pending",
+            "attempt": 0,
+            "started_at": "",
+            "ended_at": "",
+            "elapsed_sec": 0,
+            "detail": reason,
+        })
+    return entries, skipped
+
+
+# ==================== 队列日志 ====================
+
+class _QueueLogger:
+    """调度日志：queue_logs/queue-YYYY-MM-DD.log，逐行追加、即写即刷。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sink = None
+
+    def set_sink(self, fn) -> None:
+        self._sink = fn
+
+    def log_dir(self) -> str:
+        return os.path.join(core.cache_dir(), "queue_logs")
+
+    def today_file(self) -> str:
+        return os.path.join(self.log_dir(), "queue-%s.log" % time.strftime("%Y-%m-%d"))
+
+    def write(self, msg: str, level: str = "INFO") -> str:
+        line = "[%s] [%s] %s" % (time.strftime(TIME_FMT), level, msg)
+        try:
+            os.makedirs(self.log_dir(), exist_ok=True)
+            with self._lock:
+                with open(self.today_file(), "a", encoding="utf-8", errors="replace") as f:
+                    f.write(line + "\n")
+        except OSError:
+            pass
+        if self._sink:
+            try:
+                self._sink(line)
+            except Exception:
+                pass
+        return line
+
+    def cleanup(self, keep_days: int = LOG_KEEP_DAYS) -> int:
+        removed = 0
+        try:
+            names = os.listdir(self.log_dir())
+        except OSError:
+            return 0
+        for n in names:
+            if not n.startswith("queue-") or not n.endswith(".log"):
+                continue
+            p = os.path.join(self.log_dir(), n)
+            try:
+                if (time.time() - os.path.getmtime(p)) > keep_days * 86400:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+
+log = _QueueLogger()
+
+
+# ==================== 调度器 ====================
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+def split_args(text) -> List[str]:
+    """拆分 Windows 命令行参数：保留路径反斜杠，剥掉成对包裹的引号。
+
+    shlex.split(posix=False) 会保留引号本身，subprocess 拼命令行时会转义成内嵌
+    引号，导致子进程收到的 argv 里多出一对引号；这里逐项去掉引号首尾。
+    """
+    if not text or not str(text).strip():
+        return []
+    try:
+        parts = shlex.split(str(text), posix=False)
+    except ValueError:
+        parts = str(text).split()
+    out: List[str] = []
+    for p in parts:
+        if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+            p = p[1:-1]
+        out.append(p)
+    return out
+
+
+def kill_tree(pid: int) -> None:
+    """强杀进程树（taskkill /T /F）。"""
+    if not pid or pid <= 0:
+        return
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       creationflags=CREATE_NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15)
+    except Exception:
+        pass
+
+
+def _default_spawn(entry: dict):
+    """启动任务进程（返回 Popen 风格对象：有 pid / poll() / wait()）。
+
+    不隐藏窗口：任务程序弹自己的独立窗口。
+    """
+    path = os.path.expandvars(os.path.expanduser(str(entry.get("path") or "")))
+    if not path:
+        raise ValueError("未填写程序路径")
+    args = split_args(entry.get("args") or "")
+    typ = entry.get("type") or "exe"
+    if typ == "py":
+        interp = shutil.which("python") or shutil.which("py")
+        if interp is None and not getattr(sys, "frozen", False):
+            interp = sys.executable      # 仅源码模式可用当前解释器；打包后 sys.executable 是主程序自身
+        if not interp:
+            raise ValueError("找不到 python.exe：Python 脚本任务需要 PATH 里有 python，或改用 exe 类型并指定完整解释器路径")
+        cmd = [interp, path] + args
+    elif typ == "bat":
+        cmd = ["cmd.exe", "/c", path] + args
+    else:
+        cmd = [path] + args
+    wd = os.path.expandvars(os.path.expanduser(str(entry.get("workdir") or "").strip()))
+    if not (wd and os.path.isdir(wd)):
+        d = os.path.dirname(path)
+        wd = d if d and os.path.isdir(d) else ""
+    return subprocess.Popen(cmd, cwd=wd or None)
+
+
+class QueueRunner:
+    """跑一次执行列表（entries 来自 build_execution_plan）。同步执行，GUI 侧放 QThread。
+
+    调度规则（需求 v1.1）：
+      - 并发上限 settings.concurrency（默认 2，钳 1..2）；同一时刻最多 1 个前台；
+      - 有前台待跑时优先 1 后台 + 1 前台：先起后台，延迟 bg_delay_sec 后再起前台；
+      - 无前台时两后台可并发；纯前台逐个跑；只剩 1 个单独跑；
+      - 退出码 0 = 成功；非 0 / 超时强杀 / 启动失败 = 失败；
+      - 失败在本次会话内最多自动重跑 max_retries 次（默认 1），追加队尾；
+        成功归零 fail_count；超上限标失败待处理；
+      - 停止：运行中被强杀记失败（写 last_failure、fail_count+1、不重跑）；
+        未执行的在本次列表记 failed，不写持久失败字段。
+    """
+
+    def __init__(self, entries, settings, cancel, emit=None, spawn=None, kill=None,
+                 trigger="manual", run_id=None, tick_sec=0.2):
+        self.entries: List[dict] = []
+        for e in entries or []:
+            it = dict(e)
+            it["tags"] = list(it.get("tags") or [])
+            it["status"] = "pending"
+            it["attempt"] = 0
+            it["started_at"] = ""
+            it["ended_at"] = ""
+            it["elapsed_sec"] = 0
+            it["detail"] = str(it.get("detail") or "")
+            self.entries.append(it)
+        self.settings = dict(settings or {})
+        self.cancel = cancel
+        self._emit = emit
+        self._spawn = spawn or _default_spawn
+        self._kill = kill or kill_tree
+        self.trigger = trigger
+        self.run_id = run_id or (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4])
+        self.tick_sec = max(0.01, float(tick_sec))
+        self.concurrency = max(1, min(2, int(_to_number(self.settings.get("concurrency"), 2))))
+        self.bg_delay = max(0.0, float(_to_number(self.settings.get("bg_delay_sec"), 3)))
+        self.max_retries = max(0, int(_to_number(self.settings.get("max_retries"), 1)))
+        self.pending: List[dict] = []
+        self.running: Dict[str, dict] = {}
+        self.gate_until = 0.0
+        self._gate_armed = False
+        self.state = default_state()
+        self.last_run = None
+        self.status = "running"
+
+    # ---------- 事件 / 持久化 ----------
+    def _event(self, **ev) -> None:
+        try:
+            self._emit(ev)
+        except Exception:
+            pass
+
+    def _save(self) -> None:
+        # 每次落盘都带上最新条目状态：运行中崩溃 / 强退后，执行窗口回看能拿到中途进度
+        if self.last_run is not None:
+            self.last_run["entries"] = [dict(e) for e in self.entries]
+        self.state["last_run"] = self.last_run
+        save_queue_state(self.state)
+
+    def _entry_ev(self, entry: dict) -> None:
+        self._event(kind="entry", run_id=self.run_id, entry=dict(entry))
+
+    def _has_pending(self, kind: str) -> bool:
+        return any(e.get("kind") == kind for e in self.pending)
+
+    def _pop_pending(self, kind: str) -> Optional[dict]:
+        for i, e in enumerate(self.pending):
+            if e.get("kind") == kind:
+                return self.pending.pop(i)
+        return None
+
+    # ---------- 主流程 ----------
+    def run(self) -> dict:
+        started = time.time()
+        log.cleanup()
+        self.state = load_queue_state()
+        self.pending = list(self.entries)
+        self.running = {}
+        self.gate_until = 0.0
+        self._gate_armed = False
+        self.status = "running"
+        self.last_run = {
+            "run_id": self.run_id, "trigger": self.trigger,
+            "started_at": format_time(started), "ended_at": "",
+            "status": "running",
+            "entries": [dict(e) for e in self.entries],
+        }
+        n_fg = sum(1 for e in self.entries if e.get("kind") == SCHED_FG)
+        n_bg = sum(1 for e in self.entries if e.get("kind") == SCHED_BG)
+        if self.entries:
+            log.write("===== 开始执行队列（%s）：共 %d 项（前台 %d，后台 %d），"
+                      "并发上限 %d，重跑上限 %d ====="
+                      % (self.run_id, len(self.entries), n_fg, n_bg,
+                         self.concurrency, self.max_retries))
+        else:
+            log.write("===== 执行队列（%s）：没有可执行任务 =====" % self.run_id)
+        self._save()
+        self._event(kind="run_start", run_id=self.run_id, trigger=self.trigger,
+                    total=len(self.entries),
+                    entries=[dict(e) for e in self.entries])
+
+        stopped = False
+        while True:
+            if self.cancel.is_set():
+                stopped = True
+                break
+            now = time.time()
+            self._reap(now)
+            self._fill(now)
+            if not self.pending and not self.running:
+                break
+            self.cancel.wait(self.tick_sec)
+
+        if stopped:
+            self._stop(time.time())
+        else:
+            self._finish(time.time())
+        return self.last_run
+
+    def _reap(self, now: float) -> None:
+        for iid, slot in list(self.running.items()):
+            proc = slot["proc"]
+            try:
+                rc = proc.poll()
+            except Exception:
+                rc = -1
+            if rc is not None:
+                self._complete(slot, now, rc=rc)
+                continue
+            if now - slot["started_at"] >= slot["timeout_sec"]:
+                try:
+                    self._kill(getattr(proc, "pid", 0))
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                self._complete(slot, now, rc=None, timeout=True)
+
+    def _fill(self, now: float) -> None:
+        while len(self.running) < self.concurrency and self.pending:
+            fg_running = any(s["entry"].get("kind") == SCHED_FG
+                             for s in self.running.values())
+            bg_running = any(s["entry"].get("kind") == SCHED_BG
+                             for s in self.running.values())
+            has_fg = self._has_pending(SCHED_FG)
+            has_bg = self._has_pending(SCHED_BG)
+            if not has_fg:
+                self._gate_armed = False
+            # 1) 前台门控未到：等待，不拿后台占槽（优先 1 后台 + 1 前台配对）
+            if has_fg and not fg_running and now < self.gate_until:
+                break
+            # 2) 有前台待跑且无前台在跑
+            if has_fg and not fg_running:
+                if has_bg and not bg_running:
+                    entry = self._pop_pending(SCHED_BG)
+                    self._start(entry, now)
+                    if not self._gate_armed:
+                        self.gate_until = now + self.bg_delay
+                        self._gate_armed = True
+                    continue
+                entry = self._pop_pending(SCHED_FG)
+                self._start(entry, now)
+                self._gate_armed = False
+                continue
+            # 3) 无前台可起（前台在跑 / 没有前台待跑）→ 起后台
+            if has_bg:
+                entry = self._pop_pending(SCHED_BG)
+                self._start(entry, now)
+                continue
+            break
+
+    def _start(self, entry: dict, now: float) -> None:
+        entry["attempt"] = int(entry.get("attempt", 0)) + 1
+        entry["status"] = "running"
+        entry["started_at"] = format_time(now)
+        entry["ended_at"] = ""
+        entry["elapsed_sec"] = 0
+        entry["detail"] = "运行中（第 %d 次尝试）" % entry["attempt"]
+        kind_txt = "后台" if entry.get("kind") == SCHED_BG else "前台"
+        try:
+            proc = self._spawn(entry)
+        except Exception as e:
+            log.write("任务「%s」启动失败：%s" % (entry["name"], e), "ERROR")
+            entry["ended_at"] = format_time(now)
+            self._on_failure(entry, format_time(now), "failed", "启动失败：%s" % e)
+            return
+        timeout_min = float(entry.get("timeout_min") or 0) or float(
+            self.settings.get("default_timeout_min")
+            or DEFAULT_SETTINGS["default_timeout_min"])
+        pid = getattr(proc, "pid", 0)
+        self.running[entry["item_id"]] = {
+            "entry": entry, "proc": proc, "started_at": now,
+            "timeout_sec": max(0.05, timeout_min * 60.0), "timeout_min": timeout_min,
+        }
+        log.write("启动任务「%s」（%s，第 %d 次尝试）PID=%s"
+                  % (entry["name"], kind_txt, entry["attempt"], pid))
+        self._entry_ev(entry)
+        self._save()
+
+    def _complete(self, slot: dict, now: float, rc=None, timeout: bool = False) -> None:
+        entry = slot["entry"]
+        self.running.pop(entry["item_id"], None)
+        elapsed = max(0, int(now - slot["started_at"]))
+        entry["ended_at"] = format_time(now)
+        entry["elapsed_sec"] = elapsed
+        now_txt = format_time(now)
+        if timeout:
+            detail = "超时（%g 分钟），已强杀进程树" % slot["timeout_min"]
+            log.write("任务「%s」超时（%g 分钟），已强杀进程树"
+                      % (entry["name"], slot["timeout_min"]), "ERROR")
+            self._on_failure(entry, now_txt, "timeout", detail)
+            return
+        if rc == 0:
+            entry["status"] = "done"
+            entry["detail"] = "退出码 0"
+            set_item_state(self.state, entry["item_id"], last_success=now_txt,
+                           fail_count=0, last_status="done")
+            log.write("任务「%s」完成：退出码 0，用时 %d 秒" % (entry["name"], elapsed))
+            self._entry_ev(entry)
+            self._save()
+            return
+        detail = "退出码 %s" % (rc if rc is not None else "?")
+        log.write("任务「%s」失败：%s" % (entry["name"], detail), "ERROR")
+        self._on_failure(entry, now_txt, "failed", detail)
+
+    def _on_failure(self, entry: dict, now_txt: str, status: str, detail: str) -> None:
+        iid = entry["item_id"]
+        cur = item_state(self.state, iid)
+        set_item_state(self.state, iid, last_failure=now_txt,
+                       fail_count=int(cur.get("fail_count", 0)) + 1,
+                       last_status=status)
+        retries_used = max(0, int(entry.get("attempt", 0)) - 1)
+        if retries_used < self.max_retries:
+            entry["status"] = "pending"
+            entry["detail"] = "%s · 已排队重跑（第 %d 次重跑）" % (detail, retries_used + 1)
+            self.pending.append(entry)          # 尾部重排
+            log.write("任务「%s」%s，追加到队尾重跑（第 %d/%d 次重跑）"
+                      % (entry["name"], detail, retries_used + 1, self.max_retries), "WARN")
+            self._entry_ev(entry)
+        else:
+            entry["status"] = status
+            if self.max_retries:
+                extra = "（已达重跑上限 %d 次，失败待处理）" % self.max_retries
+            else:
+                extra = "（未开启重跑，失败待处理）"
+            entry["detail"] = detail + extra
+            log.write("任务「%s」失败：%s，不再重跑" % (entry["name"], entry["detail"]), "ERROR")
+            self._entry_ev(entry)
+        self._save()
+
+    def _stop(self, now: float) -> None:
+        log.write("收到停止请求：强杀运行中的任务，未执行的任务记为失败（不自动重跑）", "WARN")
+        now_txt = format_time(now)
+        for iid, slot in list(self.running.items()):
+            entry = slot["entry"]
+            try:
+                self._kill(getattr(slot["proc"], "pid", 0))
+            except Exception:
+                pass
+            try:
+                slot["proc"].wait(timeout=2)
+            except Exception:
+                pass
+            entry["ended_at"] = now_txt
+            entry["elapsed_sec"] = max(0, int(now - slot["started_at"]))
+            entry["status"] = "failed"
+            entry["detail"] = "用户停止（强杀进程树）"
+            cur = item_state(self.state, iid)
+            set_item_state(self.state, iid, last_failure=now_txt,
+                           fail_count=int(cur.get("fail_count", 0)) + 1,
+                           last_status="failed")
+            log.write("任务「%s」被用户停止强杀（记失败，本次不重跑）" % entry["name"], "WARN")
+            self._entry_ev(entry)
+        self.running.clear()
+        for entry in self.pending:
+            entry["status"] = "failed"
+            entry["detail"] = "未执行：用户停止"
+            entry["ended_at"] = now_txt
+            log.write("任务「%s」未执行：用户停止（本次列表记失败，不写持久失败记录）"
+                      % entry["name"], "WARN")
+            self._entry_ev(entry)
+        self.pending.clear()
+        self._finish(now, stopped=True)
+
+    def _finish(self, now: float, stopped: bool = False) -> None:
+        if stopped:
+            self.status = "stopped"
+        else:
+            bad = any(e.get("status") in ("failed", "timeout") for e in self.entries)
+            self.status = "failed" if bad else "done"
+        self.last_run["ended_at"] = format_time(now)
+        self.last_run["status"] = self.status
+        self.last_run["entries"] = [dict(e) for e in self.entries]
+        self._save()
+        n_done = sum(1 for e in self.entries if e.get("status") == "done")
+        n_bad = sum(1 for e in self.entries if e.get("status") in ("failed", "timeout"))
+        log.write("===== 队列执行结束（%s）：%s，完成 %d，失败/超时 %d，共 %d 项 ====="
+                  % (self.run_id,
+                     {"done": "全部成功", "failed": "有失败",
+                      "stopped": "已停止"}.get(self.status, self.status),
+                     n_done, n_bad, len(self.entries)))
+        self._event(kind="run_done", run_id=self.run_id, status=self.status,
+                    last_run=self.last_run)

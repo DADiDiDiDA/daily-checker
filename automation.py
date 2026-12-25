@@ -1,0 +1,792 @@
+# -*- coding: utf-8 -*-
+"""自动化脚本链引擎（移植自 OneDragon ScriptChainer 的脚本链能力）。
+
+把「依次启动多个自动化程序、盯完一个再开下一个」的链式执行追加到日常检查器：
+- 链配置存在 config.json 的 "automation" 段（随主配置一起原子保存）；
+- **每一步**都写运行日志：cache_dir()/automation_logs/auto-YYYYMMDD.log，
+  逐行追加、即写即刷，中断后日志不会丢；
+- 断点状态持久化在 cache_dir()/automation_state.json，每次状态翻转都原子落盘；
+  程序重启 / 中途退出后可从「第一个未完成步」继续（done 的步自动跳过）；
+- 进程收尾参考 ScriptChainer 的 ProcessManager：taskkill /T /F 兜底清理
+  （完成后可选按窗口标题清理残留）。
+
+本模块不依赖 PySide6，可直接命令行运行：
+    python automation.py --chain 链名 [--resume]
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+
+import core
+
+CREATE_NO_WINDOW = 0x08000000
+LOG_KEEP_DAYS = 30           # 运行日志保留天数
+PROC_APPEAR_GRACE = 120      # exit 判定 + 进程名跟踪：等进程出现的宽限秒数
+
+FINISH_CHOICES = ("exit", "pid", "window", "log", "fixed")
+FINISH_DESC = {
+    "exit": "进程退出",
+    "pid": "进程退出",
+    "window": "窗口关闭",
+    "log": "日志出现标记",
+    "fixed": "固定时长",
+}
+TYPE_CHOICES = ("exe", "python", "bat")
+TYPE_DESC = {"exe": "程序/快捷方式", "python": "Python 脚本", "bat": "批处理"}
+
+# ---------------------------------------------------------------- 步骤 / 链模型
+
+
+@dataclass
+class ScriptStep:
+    """链中的一步。字段尽量与 ScriptChainer 的脚本配置对齐（子集）。"""
+
+    name: str = ""
+    type: str = "exe"            # exe | python | bat
+    path: str = ""
+    args: str = ""
+    workdir: str = ""            # 空 = 取程序所在目录
+    interpreter: str = ""        # python 类型用；空则 PATH 里的 python.exe
+    finish: str = "exit"         # exit | window | log | fixed
+    window_keyword: str = ""     # window 判定：窗口标题关键词
+    process_name: str = ""       # exit 判定的补充：按进程名跟踪（快捷方式启动时用）
+    log_file: str = ""           # log 判定：外部日志文件路径（空则盯本步 stdout）
+    log_marker: str = ""         # log 判定：完成标记字符串
+    fixed_minutes: float = 10.0  # fixed 判定：固定等待分钟数
+    timeout_minutes: float = 0.0  # 0 = 不限时
+    enabled: bool = True
+    stop_on_fail: bool = True    # 失败时中断整条链
+    close_windows: bool = False  # 完成后按窗口标题/进程树清理残留
+
+    @staticmethod
+    def from_dict(d: dict) -> "ScriptStep":
+        d = d or {}
+        st = ScriptStep()
+        for f in ("name", "type", "path", "args", "workdir", "interpreter",
+                  "finish", "window_keyword", "process_name", "log_file",
+                  "log_marker"):
+            v = d.get(f)
+            if isinstance(v, str):
+                setattr(st, f, v.strip())
+        for f in ("fixed_minutes", "timeout_minutes"):
+            try:
+                setattr(st, f, float(d.get(f) or 0))
+            except (TypeError, ValueError):
+                setattr(st, f, 10.0 if f == "fixed_minutes" else 0.0)
+        st.enabled = bool(d.get("enabled", True))
+        st.stop_on_fail = bool(d.get("stop_on_fail", True))
+        st.close_windows = bool(d.get("close_windows", False))
+        if st.type not in TYPE_CHOICES:
+            st.type = "exe"
+        if st.finish not in FINISH_CHOICES or st.finish == "pid":
+            st.finish = "exit"
+        return st
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name, "type": self.type, "path": self.path,
+            "args": self.args, "workdir": self.workdir,
+            "interpreter": self.interpreter, "finish": self.finish,
+            "window_keyword": self.window_keyword,
+            "process_name": self.process_name, "log_file": self.log_file,
+            "log_marker": self.log_marker, "fixed_minutes": self.fixed_minutes,
+            "timeout_minutes": self.timeout_minutes, "enabled": self.enabled,
+            "stop_on_fail": self.stop_on_fail, "close_windows": self.close_windows,
+        }
+
+    def finish_desc(self) -> str:
+        if self.finish == "window":
+            return f"窗口「{self.window_keyword or '?'}」关闭"
+        if self.finish == "log":
+            src = os.path.basename(self.log_file) if self.log_file else "输出"
+            return f"{src} 出现「{self.log_marker or '?'}」"
+        if self.finish == "fixed":
+            return f"等待 {self.fixed_minutes:g} 分钟"
+        return "进程退出"
+
+
+def automation_cfg(cfg: dict) -> dict:
+    """取/补齐主配置里的 automation 段（缺省键就地补齐，浅合并安全）。"""
+    a = cfg.get("automation")
+    if not isinstance(a, dict):
+        a = {}
+        cfg["automation"] = a
+    a.setdefault("chains", [])
+    a.setdefault("action_done", "none")       # none | shutdown | sleep
+    a.setdefault("shutdown_delay", 60)
+    a.setdefault("schedule_enabled", False)
+    a.setdefault("schedule_time", "02:00")
+    return a
+
+
+def get_chain(cfg: dict, name: str) -> dict | None:
+    for c in automation_cfg(cfg).get("chains", []):
+        if isinstance(c, dict) and c.get("name") == name:
+            return c
+    return None
+
+
+# ---------------------------------------------------------------- 日志
+
+class _ChainLogger:
+    """每一步都写文件：append + flush，中断后日志不会丢。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sink = None          # GUI 回调（工作线程里调用）
+
+    def set_sink(self, fn) -> None:
+        self._sink = fn
+
+    def log_dir(self) -> str:
+        return os.path.join(core.cache_dir(), "automation_logs")
+
+    def today_file(self) -> str:
+        return os.path.join(self.log_dir(), "auto-%s.log" % time.strftime("%Y-%m-%d"))
+
+    def write(self, msg: str, level: str = "INFO") -> str:
+        line = "[%s] [%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), level, msg)
+        try:
+            os.makedirs(self.log_dir(), exist_ok=True)
+            with self._lock:
+                with open(self.today_file(), "a", encoding="utf-8", errors="replace") as f:
+                    f.write(line + "\n")
+        except OSError:
+            pass
+        if self._sink:
+            try:
+                self._sink(line)
+            except Exception:
+                pass
+        return line
+
+    def cleanup(self, keep_days: int = LOG_KEEP_DAYS) -> int:
+        removed = 0
+        try:
+            names = os.listdir(self.log_dir())
+        except OSError:
+            return 0
+        for n in names:
+            if not n.startswith("auto-") or not n.endswith(".log"):
+                continue
+            p = os.path.join(self.log_dir(), n)
+            try:
+                if (time.time() - os.path.getmtime(p)) > keep_days * 86400:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+
+log = _ChainLogger()
+
+# ---------------------------------------------------------------- 断点状态
+
+
+def state_path() -> str:
+    return os.path.join(core.cache_dir(), "automation_state.json")
+
+
+def load_state() -> dict:
+    try:
+        with open(state_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(st: dict) -> None:
+    """原子写：临时文件 + os.replace，写一半崩溃也不会留下截断 JSON。"""
+    st["updated_at"] = time.time()
+    p = state_path()
+    tmp = p + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def clear_state() -> None:
+    try:
+        os.remove(state_path())
+    except OSError:
+        pass
+
+
+def clear_state_for(name: str) -> None:
+    """删除链时清掉它的断点记录（保留定时触发标记，避免当天重复触发）。"""
+    st = load_state()
+    if st.get("chain") != name:
+        return
+    keep = {}
+    if st.get("last_schedule_fire"):
+        keep["last_schedule_fire"] = st["last_schedule_fire"]
+    if keep:
+        save_state(keep)
+    else:
+        clear_state()
+
+
+def update_state_chain(old: str, new: str) -> None:
+    """重命名链时同步断点记录里的链名（否则旧断点失联，下次运行无法续跑）。"""
+    st = load_state()
+    if old and new and st.get("chain") == old:
+        st["chain"] = new
+        save_state(st)
+
+
+def split_args(text: str) -> list[str]:
+    """拆分 Windows 命令行参数：保留路径反斜杠，只剥掉成对包裹的引号。
+
+    shlex.split(posix=False) 会把 '"C:\\\\dir with space"' 的引号原样留在参数里，
+    subprocess.list2cmdline 再拼命令行时被转义成内嵌引号，子进程拿到的 argv
+    会多一对引号。这里逐项去掉首尾成对的 ' / "；引号不闭合时退化为空白切分。
+    """
+    if not text or not text.strip():
+        return []
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:
+        parts = text.split()
+    out = []
+    for p in parts:
+        if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+            p = p[1:-1]
+        out.append(p)
+    return out
+
+
+def resume_index(st: dict, total: int) -> int:
+    """第一个未完成步的索引；全部完成返回 total。"""
+    ss = st.get("step_states")
+    if not isinstance(ss, list):
+        return 0
+    for i, s in enumerate(ss[:max(0, total)]):
+        if not isinstance(s, dict) or s.get("status") != "done":
+            return i
+    return max(0, total)
+
+
+def pending_resume() -> tuple[str, int]:
+    """返回 (链名, 恢复索引)；无可恢复的断点返回 ("", -1)。"""
+    st = load_state()
+    if not st.get("chain"):
+        return ("", -1)
+    idx = resume_index(st, len(st.get("step_states") or []))
+    if idx < len(st.get("step_states") or []):
+        return (str(st.get("chain")), idx)
+    return ("", -1)
+
+
+# ---------------------------------------------------------------- 进程 / 窗口
+
+
+def windows_by_title(keyword: str) -> list[tuple[int, int, str]]:
+    """返回 (hwnd, pid, title) 列表：可见窗口标题包含关键词（不分大小写）。"""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return []
+    user32 = ctypes.windll.user32
+    out: list[tuple[int, int, str]] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return 1
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return 1
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            title = buf.value or ""
+            if kw in title.lower():
+                pid = ctypes.c_uint()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                out.append((hwnd, pid.value, title))
+        except Exception:
+            pass
+        return 1
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def _running_names(names: list[str]) -> set[str]:
+    """在系统进程里找目标名（小写匹配，含 .exe 后缀也按后缀比较）。"""
+    found: set[str] = set()
+    try:
+        TH32CS_SNAPPROCESS = 0x2
+
+        class PEB32(ctypes.Structure):
+            _fields_ = [("dwSize", ctypes.c_ulong),
+                        ("cntUsage", ctypes.c_ulong),
+                        ("th32ProcessID", ctypes.c_ulong),
+                        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                        ("th32ModuleID", ctypes.c_ulong),
+                        ("cntThreads", ctypes.c_ulong),
+                        ("th32ParentProcessID", ctypes.c_ulong),
+                        ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", ctypes.c_ulong),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap:
+            return found
+        try:
+            pe = PEB32()
+            pe.dwSize = ctypes.sizeof(PEB32)
+            ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+            while ok:
+                exe = (pe.szExeFile or "").lower()
+                for want in names:
+                    if exe == want or exe == want + ".exe":
+                        found.add(want)
+                ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
+    except Exception:
+        pass
+    return found
+
+
+def kill_tree(pid: int) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       creationflags=CREATE_NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15)
+    except Exception:
+        pass
+
+
+def close_windows_by_title(keyword: str) -> int:
+    n = 0
+    for hwnd, pid, _title in windows_by_title(keyword):
+        kill_tree(pid)
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------- 运行器
+
+
+class ChainRunner:
+    """跑一条链。在调用者的线程里同步执行（GUI 侧放到 QThread）。"""
+
+    def __init__(self, chain: dict, cancel: threading.Event, emit=None,
+                 resume: bool = False) -> None:
+        self.chain = chain or {}
+        self.cancel = cancel
+        self._emit = emit or (lambda ev: None)
+        self.resume = bool(resume)
+
+    def _event(self, **ev) -> None:
+        try:
+            self._emit(ev)
+        except Exception:
+            pass
+
+    # ---- 对外 ----
+    def run(self) -> dict:
+        name = self.chain.get("name") or "未命名链"
+        steps = [ScriptStep.from_dict(d) for d in self.chain.get("steps", [])]
+        t0 = time.time()
+        log.cleanup()
+        prev = load_state()
+        prev_states = prev.get("step_states") if isinstance(prev.get("step_states"), list) else []
+        start_idx = 0
+        # 只有显式「从断点继续」(resume=True) 才跳过已完成步；「运行」一律从头开始
+        if self.resume and prev.get("chain") == name and prev_states:
+            idx = resume_index(prev, len(steps))
+            if 0 < idx < len(steps):
+                start_idx = idx
+        st: dict = {}
+        # 定时触发标记不随链状态重置丢失，否则 60 秒后的下一次 tick 会再次触发
+        if prev.get("last_schedule_fire"):
+            st["last_schedule_fire"] = prev["last_schedule_fire"]
+        st["chain"] = name
+        st["run_id"] = time.strftime("%Y%m%d-%H%M%S")
+        # 续跑时只沿用断点之前的已完成/跳过状态；断点及之后的步骤一律 pending
+        st["step_states"] = []
+        for i in range(len(steps)):
+            if i < start_idx and i < len(prev_states) and isinstance(prev_states[i], dict):
+                old = prev_states[i]
+                st["step_states"].append({"status": old.get("status") or "done",
+                                           "detail": old.get("detail") or ""})
+            else:
+                st["step_states"].append({"status": "pending", "detail": ""})
+        if start_idx > 0:
+            log.write("===== 恢复运行：链「%s」共 %d 步，从第 %d 步继续 ====="
+                      % (name, len(steps), start_idx + 1))
+        else:
+            log.write("===== 开始运行：链「%s」共 %d 步 =====" % (name, len(steps)))
+        save_state(st)
+        self._event(kind="chain", status="running", name=name)
+
+        results = []
+        failed = False
+        cancelled = False
+        for i in range(start_idx, len(steps)):
+            step = steps[i]
+            if self.cancel.is_set():
+                cancelled = True
+                log.write("第 %d/%d 步前收到停止请求，链中断（可从断点继续）"
+                          % (i + 1, len(steps)), "WARN")
+                break
+            if not step.enabled:
+                st["step_states"][i] = {"status": "skipped", "detail": "已停用"}
+                save_state(st)
+                log.write("步骤 %d/%d「%s」已停用，跳过" % (i + 1, len(steps), step.name or step.path))
+                self._event(kind="step", index=i, status="skipped", detail="已停用")
+                continue
+            ss = st["step_states"][i]
+            ss["status"] = "running"
+            ss["detail"] = ""
+            save_state(st)
+            self._event(kind="step", index=i, status="running", detail="")
+            log.write("步骤 %d/%d「%s」开始：%s"
+                      % (i + 1, len(steps), step.name or os.path.basename(step.path),
+                         self._cmd_desc(step)))
+            ok, detail = self._run_step(step, i, len(steps))
+            if self.cancel.is_set() and not ok:
+                # 被主动停止：该步不记失败，保留为待续跑位置（下次从这里继续）
+                cancelled = True
+                ss["status"] = "pending"
+                ss["detail"] = "已取消"
+                save_state(st)
+                self._event(kind="step", index=i, status="pending", detail="已取消")
+                results.append({"index": i, "name": step.name, "ok": False,
+                                "detail": detail})
+                log.write("步骤 %d/%d「%s」已取消，链中断（可从断点继续）"
+                          % (i + 1, len(steps), step.name), "WARN")
+                break
+            ss["status"] = "done" if ok else "failed"
+            ss["detail"] = detail
+            save_state(st)
+            self._event(kind="step", index=i, status="done" if ok else "failed",
+                        detail=detail)
+            results.append({"index": i, "name": step.name, "ok": ok, "detail": detail})
+            if ok:
+                log.write("步骤 %d/%d「%s」完成：%s" % (i + 1, len(steps), step.name, detail))
+            else:
+                failed = True
+                log.write("步骤 %d/%d「%s」失败：%s" % (i + 1, len(steps), step.name, detail),
+                          "ERROR")
+                if step.stop_on_fail:
+                    log.write("按步骤设置，失败后中断整条链（可从断点继续）", "WARN")
+                    break
+
+        status = "cancelled" if cancelled else ("failed" if failed else "done")
+        elapsed = int(time.time() - t0)
+        if not cancelled:
+            log.write("===== 链「%s」%s，用时 %02d:%02d ====="
+                      % (name, "完成" if not failed else "有步骤失败",
+                         elapsed // 60, elapsed % 60))
+            self._post_action()
+        self._event(kind="chain", status=status, name=name)
+        return {"chain": name, "status": status, "elapsed": elapsed,
+                "results": results, "log_file": log.today_file(),
+                "resumed_from": start_idx + 1}
+
+    # ---- 内部 ----
+    def _cmd_desc(self, step: ScriptStep) -> str:
+        try:
+            cmd = self._build_cmd(step)
+            return subprocess.list2cmdline(cmd[:1]) + (" " + step.args if step.args else "")
+        except Exception as e:
+            return "%s（参数错误：%s）" % (step.path, e)
+
+    def _build_cmd(self, step: ScriptStep) -> list[str]:
+        path = os.path.expandvars(os.path.expanduser(step.path.strip()))
+        if not path:
+            raise ValueError("未填写程序路径")
+        args = split_args(step.args)
+        if step.type == "python":
+            interp = step.interpreter.strip() or shutil.which("python") or shutil.which("py")
+            if not interp:
+                raise ValueError("找不到 python.exe：请在步骤里填「解释器路径」")
+            return [interp, path] + args
+        if step.type == "bat":
+            return ["cmd.exe", "/c", path] + args
+        return [path] + args
+
+    def _workdir(self, step: ScriptStep) -> str:
+        wd = os.path.expandvars(os.path.expanduser(step.workdir.strip()))
+        if wd and os.path.isdir(wd):
+            return wd
+        p = os.path.expandvars(os.path.expanduser(step.path.strip()))
+        d = os.path.dirname(p)
+        return d if os.path.isdir(d) else ""
+
+    def _track_names(self, step: ScriptStep) -> list[str]:
+        return [n.strip().lower() for n in (step.process_name or "").split(",") if n.strip()]
+
+    def _run_step(self, step: ScriptStep, idx: int, total: int) -> tuple[bool, str]:
+        label = "步骤 %d/%d「%s」" % (idx + 1, total, step.name or os.path.basename(step.path))
+        t0 = time.time()
+        timeout = max(0.0, step.timeout_minutes) * 60
+        cancel_waited = False
+
+        proc = None
+        names = self._track_names(step)
+        try:
+            cmd = self._build_cmd(step)
+            wd = self._workdir(step)
+            if step.type == "exe" and step.path.strip().lower().endswith(".lnk"):
+                if not names:
+                    log.write("%s 快捷方式启动时必须在步骤里填写「进程名」才能判定结束"
+                              % label, "ERROR")
+                    return False, "快捷方式启动缺少进程名"
+                os.startfile(step.path.strip())     # 快捷方式：按进程名跟踪
+                log.write("%s 通过快捷方式启动（按进程名跟踪：%s）"
+                          % (label, ", ".join(names) or "未配置"))
+            else:
+                popen_kw = {}
+                if step.finish == "log" and not step.log_file:
+                    popen_kw["stdout"] = subprocess.PIPE
+                proc = subprocess.Popen(cmd, cwd=wd or None,
+                                        creationflags=CREATE_NO_WINDOW,
+                                        **popen_kw)
+                log.write("%s 启动 PID=%d" % (label, proc.pid))
+        except Exception as e:
+            log.write("%s 启动失败：%s" % (label, e), "ERROR")
+            return False, "启动失败：%s" % e
+
+        # stdout 采集（仅 log 判定且未指定外部日志文件时）
+        lines: list[str] = []
+        reader = None
+        if step.finish == "log" and not step.log_file and proc is not None:
+            try:
+                reader = threading.Thread(target=self._drain, args=(proc, lines),
+                                          daemon=True)
+                reader.start()
+            except Exception:
+                reader = None
+
+        seen_proc = False
+        seen_win = False
+        grace_warned = False
+        last_progress_log = 0.0
+
+        while True:
+            if self.cancel.is_set():
+                cancel_waited = True
+                break
+            alive = self._alive(step, proc, names) if step.finish != "fixed" else True
+            if step.finish == "fixed":
+                if time.time() - t0 >= max(1.0, step.fixed_minutes * 60):
+                    log.write("%s 固定时长 %.1f 分钟已到，判定完成"
+                              % (label, step.fixed_minutes))
+                    break
+            elif step.finish == "window":
+                hits = windows_by_title(step.window_keyword)
+                if hits:
+                    seen_win = True
+                elif seen_win:
+                    log.write("%s 窗口「%s」已关闭，判定完成"
+                              % (label, step.window_keyword))
+                    break
+                elif proc is not None and proc.poll() is not None and not alive:
+                    log.write("%s 进程已退出且窗口未出现，按完成处理" % label)
+                    break
+            elif step.finish == "log":
+                if step.log_file:
+                    if self._marker_in_file(step.log_file, step.log_marker):
+                        log.write("%s 日志出现标记「%s」，判定完成"
+                                  % (label, step.log_marker))
+                        break
+                elif step.log_marker in "\n".join(lines):
+                    log.write("%s 输出出现标记「%s」，判定完成" % (label, step.log_marker))
+                    break
+            else:  # exit
+                if names:
+                    running = _running_names(names)
+                    if running:
+                        seen_proc = True
+                    elif seen_proc:
+                        log.write("%s 目标进程已退出，判定完成" % label)
+                        break
+                    elif not grace_warned and time.time() - t0 > PROC_APPEAR_GRACE:
+                        grace_warned = True
+                        log.write("%s 等待 %d 秒仍未发现进程 %s，继续等待（超时设置可兜底）"
+                                  % (label, PROC_APPEAR_GRACE, ", ".join(names)), "WARN")
+                elif proc is not None and proc.poll() is not None:
+                    rc = proc.returncode
+                    log.write("%s 进程退出，返回码 %d" % (label, rc))
+                    if rc == 0:
+                        break
+                    self._cleanup(step, proc)
+                    return False, "返回码 %d（非 0 视为失败）" % rc
+
+            elapsed = time.time() - t0
+            if timeout > 0 and elapsed > timeout:
+                log.write("%s 超过时限 %.0f 分钟，强制结束本步" % (label, timeout / 60), "WARN")
+                self._cleanup(step, proc)
+                return False, "超时（%.0f 分钟）" % (timeout / 60)
+            if elapsed - last_progress_log >= 300:
+                last_progress_log = elapsed
+                log.write("%s 仍在运行，已等待 %.0f 分钟" % (label, elapsed / 60))
+            if self.cancel.wait(1.0):
+                cancel_waited = True
+                break
+
+        if cancel_waited:
+            log.write("%s 收到停止请求，结束进程并保留断点" % label, "WARN")
+            self._cleanup(step, proc)
+            return False, "已取消（断点已保存，可继续）"
+
+        # 只有勾选「完成后清理残留窗口/进程」才强杀仍在跑的目标；否则判定完成即结束
+        # （log 标记 / window 关闭 / 固定时长 之后进程可能还要继续在后台工作）
+        if step.close_windows:
+            self._cleanup(step, proc)
+            log.write("%s 已清理残留窗口/进程" % label)
+        return True, "用时 %02d:%02d" % (int(time.time() - t0) // 60,
+                                        int(time.time() - t0) % 60)
+
+    def _alive(self, step: ScriptStep, proc, names: list[str]) -> bool:
+        if proc is not None and proc.poll() is None:
+            return True
+        if names and _running_names(names):
+            return True
+        return False
+
+    def _drain(self, proc, lines: list[str]) -> None:
+        try:
+            raw = proc.stdout
+            if raw is None:
+                return
+            for chunk in iter(raw.readline, b""):
+                try:
+                    text = chunk.decode("utf-8")
+                except UnicodeDecodeError:
+                    try:
+                        text = chunk.decode("gbk")
+                    except UnicodeDecodeError:
+                        text = chunk.decode("utf-8", "replace")
+                for ln in text.splitlines():
+                    lines.append(ln)
+                    log.write("  [输出] %s" % ln)
+        except Exception:
+            pass
+
+    def _marker_in_file(self, path: str, marker: str) -> bool:
+        p = os.path.expandvars(os.path.expanduser(path.strip()))
+        if not marker or not os.path.isfile(p):
+            return False
+        try:
+            with open(p, "rb") as f:
+                f.seek(max(0, os.path.getsize(p) - 256 * 1024))
+                data = f.read()
+            for enc in ("utf-8", "gbk"):
+                try:
+                    return marker in data.decode(enc, "ignore")
+                except Exception:
+                    continue
+        except OSError:
+            pass
+        return False
+
+    def _cleanup(self, step: ScriptStep, proc) -> None:
+        if proc is not None and proc.poll() is None:
+            kill_tree(proc.pid)
+        if step.finish == "window" and step.window_keyword:
+            close_windows_by_title(step.window_keyword)
+        for n in self._track_names(step):
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", n if n.endswith(".exe") else n + ".exe"],
+                               creationflags=CREATE_NO_WINDOW,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15)
+            except Exception:
+                pass
+
+    def _post_action(self) -> None:
+        pass  # 完成后动作由 GUI 侧按配置执行（关机/睡眠需要用户可取消的宽限）
+
+
+# ---------------------------------------------------------------- 定时触发
+
+
+def parse_schedule_time(text: str) -> tuple[int, int]:
+    try:
+        hh, mm = str(text or "02:00").split(":")
+        return max(0, min(23, int(hh))), max(0, min(59, int(mm)))
+    except (TypeError, ValueError):
+        return 2, 0
+
+
+def due_for_schedule(cfg: dict) -> bool:
+    """今天到达定时点且尚未触发过 → True。"""
+    a = automation_cfg(cfg)
+    if not a.get("schedule_enabled"):
+        return False
+    hh, mm = parse_schedule_time(a.get("schedule_time"))
+    st = load_state()
+    today = time.strftime("%Y-%m-%d")
+    if st.get("last_schedule_fire") == today:
+        return False
+    now = time.localtime()
+    return (now.tm_hour, now.tm_min) >= (hh, mm)
+
+
+def mark_schedule_fired() -> None:
+    st = load_state()
+    st["last_schedule_fire"] = time.strftime("%Y-%m-%d")
+    save_state(st)
+
+
+# ---------------------------------------------------------------- 命令行直跑
+
+
+def _find_chain(cfg: dict, name: str) -> dict | None:
+    chains = automation_cfg(cfg).get("chains", [])
+    for c in chains:
+        if isinstance(c, dict) and (c.get("name") == name or not name):
+            return c
+    return None
+
+
+def main(argv: list[str]) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="日常检查器 · 自动化脚本链（命令行直跑）")
+    ap.add_argument("--chain", default="", help="链名（缺省取第一条链）")
+    ap.add_argument("--resume", action="store_true", help="从断点继续（默认从头运行）")
+    args = ap.parse_args(argv)
+    cfg = core.load_config()
+    chain = _find_chain(cfg, args.chain)
+    if not chain:
+        print("未找到脚本链：%s" % (args.chain or "(空)"))
+        return 2
+    cancel = threading.Event()
+    log.set_sink(print)
+    runner = ChainRunner(chain, cancel, resume=args.resume)
+    summary = runner.run()
+    print("结束：%s" % summary["status"])
+    return 0 if summary["status"] == "done" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
