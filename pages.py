@@ -23,6 +23,7 @@ from widgets import (Card, Chip, ElideLabel, GameRow, Glyph, NumberStepper,
 
 import autostart
 import core
+import history
 
 
 def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = False,
@@ -1297,6 +1298,31 @@ class DashboardView(QWidget):
         self.hero.lay.addLayout(h)
         lay.addWidget(self.hero)
 
+        # ---------- 最近检查历史（v1.10.5） ----------
+        # 实时扫描结果仍按原逻辑刷新；这里另存一份可回看的历史摘要，
+        # 让「刚打开 / 还没点开始检查」时也有上一轮结果可看。
+        self.history_card = Card(padding=14)
+        hl = QVBoxLayout()
+        hl.setSpacing(6)
+        hhead = QHBoxLayout()
+        hhead.setSpacing(8)
+        hhead.addWidget(_label("最近检查历史", 13, "text", bold=True))
+        self.history_count = _label("", 10, "text_muted")
+        hhead.addWidget(self.history_count)
+        hhead.addStretch(1)
+        self.history_more = QPushButton("展开更多")
+        self.history_more.setObjectName("ghost")
+        self.history_more.setCursor(Qt.PointingHandCursor)
+        self.history_more.setFixedHeight(26)
+        self.history_more.clicked.connect(self._toggle_history_more)
+        hhead.addWidget(self.history_more)
+        hl.addLayout(hhead)
+        self.history_lay = QVBoxLayout()
+        self.history_lay.setSpacing(4)
+        hl.addLayout(self.history_lay)
+        self.history_card.lay.addLayout(hl)
+        lay.addWidget(self.history_card)
+
         # ---------- 需要关注的游戏摘要 ----------
         self.summary_card = Card(padding=16)
         self.summary_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1332,6 +1358,81 @@ class DashboardView(QWidget):
         self._cfg: dict = {}
         self._summary_sort = core.DEFAULT_SUMMARY_SORT
         self._badge_seq = 0
+        self._history_expanded = False
+        self._history_runs: list = []
+        self.set_history()
+
+    # ---------- 最近检查历史 ----------
+    def _toggle_history_more(self) -> None:
+        self._history_expanded = not self._history_expanded
+        self.history_more.setText("收起" if self._history_expanded else "展开更多")
+        self._rebuild_history()
+
+    def set_history(self, runs=None) -> None:
+        """刷新历史摘要；runs=None 时从磁盘读，传列表时用于测试注入。"""
+        if runs is None:
+            data = history.load()
+            runs = history.recent(10, data)
+            total = len(data.get("runs") or [])
+        else:
+            total = len(runs)
+        self._history_runs = list(runs or [])
+        self.history_count.setText("共 %d 次" % total if total else "")
+        self.history_more.setVisible(total > 3)
+        self._rebuild_history()
+
+    def _rebuild_history(self) -> None:
+        while self.history_lay.count():
+            item = self.history_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        runs = self._history_runs
+        shown = runs if self._history_expanded else runs[:3]
+        if not shown:
+            self.history_lay.addWidget(_label(
+                "暂无检查记录 · 点「开始检查」后会自动保留最近 %d 次结果" % history.MAX_RUNS,
+                11, "text_muted"))
+            return
+        for r in shown:
+            if not isinstance(r, dict):
+                continue
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 2, 0, 2)
+            rl.setSpacing(8)
+            rl.addWidget(_label(str(r.get("time") or "")[5:16], 10, "text_muted"), 0)
+            errs = [str(x) for x in (r.get("folder_errors") or [])]
+            fails = [str(x) for x in (r.get("failed") or [])]
+            susps = [str(x) for x in (r.get("suspicious") or [])]
+            ok = len(r.get("success") or [])
+            if errs:
+                st, ck = "异常 %d" % len(errs), "danger"
+            elif fails:
+                st, ck = "未完成 %d" % len(fails), "warning"
+            elif susps:
+                st, ck = "存疑 %d" % len(susps), "warning"
+            else:
+                st, ck = "全部完成", "success"
+            rl.addWidget(_label(st, 10, ck, bold=True), 0)
+            rl.addWidget(_label("完成 %d" % ok, 10, "text_dim"), 0)
+            el = history.fmt_elapsed(r.get("elapsed"))
+            if el:
+                rl.addWidget(_label("用时 " + el, 10, "text_dim"), 0)
+            detail = "、".join(errs + fails + susps)
+            if detail:
+                lbl = ElideLabel(detail)
+                f = QFont("Microsoft YaHei UI")
+                f.setPixelSize(10)
+                lbl.setFont(f)
+                lbl.setProperty("_fg_key", "text_muted")
+                tint(lbl, getattr(THEME.p, "text_muted"))
+                lbl.setToolTip(detail)
+                rl.addWidget(lbl, 1)
+            else:
+                rl.addStretch(1)
+            self.history_lay.addWidget(row)
 
     # ---------- 配置 ----------
     def set_config(self, cfg: dict) -> None:
@@ -1601,7 +1702,9 @@ class DashboardView(QWidget):
         for t in (self.tile_error, self.tile_failed, self.tile_susp, self.tile_time):
             t.refresh()
         self.hero.update()
+        self.history_card.update()
         self.summary_card.update()
+        self.set_history()
         retint_subtree(self)
 
 

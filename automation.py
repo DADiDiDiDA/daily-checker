@@ -555,6 +555,85 @@ class _ChainLogger:
 
 log = _ChainLogger()
 
+
+def build_program_cmd(entry) -> list[str]:
+    """按程序库条目（dict）/ 脚本链步骤（ScriptStep）构造启动命令，两处共用。"""
+    def _g(key, default=""):
+        return entry.get(key, default) if isinstance(entry, dict) else getattr(entry, key, default)
+
+    path = os.path.expandvars(os.path.expanduser(str(_g("path", "") or "").strip()))
+    if not path:
+        raise ValueError("未填写程序路径")
+    args = split_args(_g("args", "") or "")
+    t = str(_g("type", "exe") or "exe").strip()
+    if t == "python":
+        interp = (str(_g("interpreter", "") or "").strip()
+                  or shutil.which("python") or shutil.which("py"))
+        if not interp:
+            raise ValueError("找不到 python.exe：请在条目里填「解释器路径」")
+        return [interp, path] + args
+    if t == "bat":
+        return ["cmd.exe", "/c", path] + args
+    return [path] + args
+
+
+def launch_program(prog: dict) -> tuple[bool, str, int]:
+    """从程序库单独启动一个程序（不经过脚本链），返回 (ok, 说明, pid)。"""
+    t = str(prog.get("type") or "exe")
+    if t == "wait":
+        return False, "等待步骤无需启动程序", 0
+    try:
+        cmd = build_program_cmd(prog)
+    except Exception as e:
+        return False, str(e), 0
+    wd = os.path.dirname(os.path.expandvars(os.path.expanduser(str(prog.get("path") or ""))))
+    if not os.path.isdir(wd):
+        wd = None
+    try:
+        proc = subprocess.Popen(cmd, cwd=wd, creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        return False, str(e), 0
+    log.write("程序库手动启动「%s」：%s（PID=%d）"
+              % (prog.get("name") or "?", subprocess.list2cmdline(cmd), proc.pid))
+    return True, "已启动「%s」" % (prog.get("name") or "?"), proc.pid
+
+
+_RUN_LINE_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+\[(\w+)\]\s+"
+    r"步骤\s+\d+/\d+「([^」]+)」(开始|完成|失败|已取消)")
+
+
+def last_run_by_program() -> dict:
+    """从最近运行日志解析每个程序/步骤的最后一次运行记录。
+
+    返回 {步骤名: {"time": "MM-DD HH:MM", "status", "detail"}}；
+    按日期升序读、逐行覆盖，因此留下的就是最近一次状态。
+    """
+    d = log.log_dir()
+    try:
+        names = sorted(n for n in os.listdir(d)
+                       if re.fullmatch(r"auto-\d{4}-\d{2}-\d{2}\.log", n or ""))
+    except OSError:
+        return {}
+    out: dict = {}
+    for n in names:
+        try:
+            with open(os.path.join(d, n), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = _RUN_LINE_RE.match(line)
+                    if not m:
+                        continue
+                    ts, _lvl, step, action = m.groups()
+                    status = {"开始": ("running", "运行中"),
+                              "完成": ("done", "完成"),
+                              "失败": ("failed", "失败"),
+                              "已取消": ("cancelled", "已取消")}[action]
+                    out[step] = {"time": ts[5:16], "status": status[0], "detail": status[1]}
+        except OSError:
+            continue
+    return out
+
+
 # ---------------------------------------------------------------- 断点状态
 
 
@@ -886,18 +965,7 @@ class ChainRunner:
             return "%s（参数错误：%s）" % (step.path, e)
 
     def _build_cmd(self, step: ScriptStep) -> list[str]:
-        path = os.path.expandvars(os.path.expanduser(step.path.strip()))
-        if not path:
-            raise ValueError("未填写程序路径")
-        args = split_args(step.args)
-        if step.type == "python":
-            interp = step.interpreter.strip() or shutil.which("python") or shutil.which("py")
-            if not interp:
-                raise ValueError("找不到 python.exe：请在步骤里填「解释器路径」")
-            return [interp, path] + args
-        if step.type == "bat":
-            return ["cmd.exe", "/c", path] + args
-        return [path] + args
+        return build_program_cmd(step)
 
     def _workdir(self, step: ScriptStep) -> str:
         wd = os.path.expandvars(os.path.expanduser(step.workdir.strip()))

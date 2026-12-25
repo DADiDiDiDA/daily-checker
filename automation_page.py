@@ -26,6 +26,7 @@ from pages import ThemedDialog, retint_subtree
 
 import automation
 import core
+import history
 
 
 def _is_minutes(raw: str) -> bool:
@@ -1106,25 +1107,31 @@ class StepCard(Card):
 
 
 class ProgramRow(Card):
-    """程序库列表里的一行：收起时显示名称 + 类型 + 展开箭头；点击卡片展开
-    操作区（完整路径/参数/编辑/删除）。卡片用 card_color 实色底，与背景区分。"""
+    """程序库列表里的一行（v1.10.5 充实版）。
+
+    收起态即展示：名称 / 类型 / 最近日常检查结果 / 完整路径与参数 / 最近运行记录 /
+    常驻「运行·编辑·删除」按钮；点击卡片再展开分行详情。卡片用 card_color
+    实色底，与背景区分。
+    """
 
     edited = Signal(str)      # 程序名
     deleted = Signal(str)     # 程序名
+    launched = Signal(str)    # 程序名（单独启动）
 
-    def __init__(self, prog: dict, parent=None):
+    def __init__(self, prog: dict, parent=None, daily=None, last_run=None):
         super().__init__(parent, padding=0, hover=True)
         self.prog_name = str(prog.get("name") or "")
+        self._path = str(prog.get("path") or "")
+        self._args = str(prog.get("args") or "")
+        self._interp = str(prog.get("interpreter") or "")
         self._expanded = False
         self.setCursor(Qt.PointingHandCursor)
         body = QVBoxLayout()
-        body.setContentsMargins(14, 11, 12, 11)
-        body.setSpacing(6)
+        body.setContentsMargins(14, 10, 12, 10)
+        body.setSpacing(5)
         self.lay.addLayout(body)
 
-        path = str(prog.get("path") or "")
-        args = str(prog.get("args") or "")
-        interp = str(prog.get("interpreter") or "")
+        path, args, interp = self._path, self._args, self._interp
         t = str(prog.get("type") or "exe")
 
         top = QHBoxLayout()
@@ -1154,35 +1161,30 @@ class ProgramRow(Card):
         self.name_lbl.setFont(fn)
         self.name_lbl.setProperty("_fg_key", "text")
         tint(self.name_lbl, THEME.p.text)
+        self.name_lbl.setToolTip(self.prog_name)
         top.addWidget(self.name_lbl, 1)
+
+        # 最近日常检查结果胶囊（按游戏名匹配 history）
+        self.daily_lbl = _Badge("未检查", "text_muted")
+        top.addWidget(self.daily_lbl)
 
         tag = {"exe": "程序", "python": "脚本", "bat": "批处理"}.get(t, t)
         self.type_lbl = _Badge(tag, "warning" if t == "wait" else "accent")
         top.addWidget(self.type_lbl)
+
+        # 常驻操作按钮：不用展开即可运行 / 编辑 / 删除
+        self.btn_run = _btn("▶ 运行", ghost=True, height=26)
+        self.btn_run.setToolTip("单独启动该程序（不经过脚本链）"
+                                if t != "wait" else "等待步骤无需启动程序")
+        self.btn_run.setEnabled(t != "wait")
+        top.addWidget(self.btn_run)
+        self.btn_edit = _IconBtn(GLYPH["edit"], "编辑")
+        self.btn_del = _IconBtn(GLYPH["close"], "删除", danger=True)
+        top.addWidget(self.btn_edit)
+        top.addWidget(self.btn_del)
         body.addLayout(top)
 
-        # 收起态参数摘要：不展开也能一眼看到启动参数
-        if args:
-            sub = QHBoxLayout()
-            sub.setContentsMargins(46, 0, 0, 0)
-            sub.setSpacing(6)
-            sub.addWidget(_label("参数", 10, "text_muted"))
-            arg_lbl = ElideLabel(args)
-            af = QFont("Microsoft YaHei UI")
-            af.setPixelSize(10)
-            arg_lbl.setFont(af)
-            arg_lbl.setProperty("_fg_key", "text_dim")
-            tint(arg_lbl, THEME.p.text_dim)
-            arg_lbl.setToolTip(args)
-            sub.addWidget(arg_lbl, 1)
-            body.addLayout(sub)
-
-        # 展开区：完整信息 + 操作按钮（收起时隐藏）
-        self.detail_wrap = QWidget()
-        dl = QVBoxLayout(self.detail_wrap)
-        dl.setContentsMargins(46, 2, 0, 0)
-        dl.setSpacing(8)
-
+        # 收起态第二行：完整路径 + 参数 + 解释器（原先要展开才看得到）
         info = path
         if args:
             info += "  ·  " + args
@@ -1190,28 +1192,83 @@ class ProgramRow(Card):
             info += "  ·  解释器 " + interp
         self.path_lbl = ElideLabel(info)
         fp = QFont("Microsoft YaHei UI")
-        fp.setPixelSize(11)
+        fp.setPixelSize(10)
         self.path_lbl.setFont(fp)
         self.path_lbl.setProperty("_fg_key", "text_muted")
         tip = path + ("\n参数：" + args if args else "") + \
               ("\n解释器：" + interp if interp else "")
         self.path_lbl.setToolTip(tip)
         tint(self.path_lbl, THEME.p.text_muted)
-        dl.addWidget(self.path_lbl)
+        sub = QHBoxLayout()
+        sub.setContentsMargins(46, 0, 0, 0)
+        sub.addWidget(self.path_lbl, 1)
+        body.addLayout(sub)
 
-        act = QHBoxLayout()
-        act.setSpacing(8)
-        act.addStretch(1)
-        self.btn_edit = _IconBtn(GLYPH["edit"], "编辑")
-        self.btn_del = _IconBtn(GLYPH["close"], "删除", danger=True)
-        act.addWidget(self.btn_edit)
-        act.addWidget(self.btn_del)
-        dl.addLayout(act)
+        # 收起态第三行：最近检查 / 最近运行，消除大块空白
+        self.meta_lbl = ElideLabel("")
+        mf = QFont("Microsoft YaHei UI")
+        mf.setPixelSize(10)
+        self.meta_lbl.setFont(mf)
+        self.meta_lbl.setProperty("_fg_key", "text_dim")
+        tint(self.meta_lbl, THEME.p.text_dim)
+        meta = QHBoxLayout()
+        meta.setContentsMargins(46, 0, 0, 0)
+        meta.addWidget(self.meta_lbl, 1)
+        body.addLayout(meta)
+
+        # 展开区：分行完整详情（收起时隐藏）
+        self.detail_wrap = QWidget()
+        dl = QVBoxLayout(self.detail_wrap)
+        dl.setContentsMargins(46, 2, 0, 0)
+        dl.setSpacing(4)
+        self.detail_lbl = WrapLabel("")
+        self.detail_lbl.setProperty("_fg_key", "text_dim")
+        tint(self.detail_lbl, THEME.p.text_dim)
+        dl.addWidget(self.detail_lbl)
         self.detail_wrap.setVisible(False)
         body.addWidget(self.detail_wrap)
 
         self.btn_edit.clicked.connect(lambda: self.edited.emit(self.prog_name))
         self.btn_del.clicked.connect(lambda: self.deleted.emit(self.prog_name))
+        self.btn_run.clicked.connect(lambda: self.launched.emit(self.prog_name))
+        self.set_records(daily, last_run)
+
+    def set_records(self, daily=None, last_run=None) -> None:
+        """刷新最近日常检查结果与最近脚本链运行记录（不重建整行）。"""
+        self._daily = daily or None
+        self._last_run = last_run or None
+        d = self._daily
+        badge = {"error": ("异常", "danger"),
+                 "failed": ("未完成", "warning"),
+                 "suspicious": ("存疑", "warning"),
+                 "done": ("已完成", "success")}.get(d.get("status") if d else "",
+                                                    ("未检查", "text_muted"))
+        self.daily_lbl.setText(badge[0])
+        self.daily_lbl.setColorKey(badge[1])
+        self.daily_lbl.setToolTip(
+            ("最近一次日常检查：%s %s" % (d.get("time", ""), d.get("detail", "")))
+            if d else "还没有该游戏的日常检查记录")
+
+        d_txt = ("最近检查 %s %s" % (str(d.get("time") or "")[5:16], d.get("detail") or "")
+                 if d else "最近检查 暂无记录")
+        r = self._last_run
+        st_desc = {"running": "运行中", "done": "完成",
+                   "failed": "失败", "cancelled": "已取消"}.get(
+                       r.get("status") if r else "", "")
+        r_txt = ("最近运行 %s %s" % (r.get("time", ""), st_desc)
+                 if r else "最近运行 暂无记录")
+        self.meta_lbl.setText("　·　".join((d_txt, r_txt)))
+        self.meta_lbl.setToolTip("　·　".join((d_txt, r_txt)))
+
+        lines = []
+        if self._path:
+            lines.append("路径：%s" % self._path)
+        if self._args:
+            lines.append("参数：%s" % self._args)
+        if self._interp:
+            lines.append("解释器：%s" % self._interp)
+        lines.append(d_txt + "　·　" + r_txt)
+        self.detail_lbl.setText("\n".join(lines))
 
     def mouseReleaseEvent(self, e):
         # 命中操作按钮时不翻转展开态（按钮自己处理点击）
@@ -1219,7 +1276,7 @@ class ProgramRow(Card):
             w = QApplication.widgetAt(e.globalPosition().toPoint())
             hit_btn = False
             while w is not None:
-                if w in (self.btn_edit, self.btn_del):
+                if w in (self.btn_run, self.btn_edit, self.btn_del):
                     hit_btn = True
                     break
                 if w is self:
@@ -1816,10 +1873,15 @@ class AutomationPage(QWidget):
                 "换个关键词，或清除类型筛选查看全部 %d 个程序。" % len(all_progs),
                 action_text="清除筛选", action_cb=self._clear_prog_filter))
         else:
+            daily = history.latest_by_game()
+            runs = automation.last_run_by_program()
             for p in progs:
-                row = ProgramRow(p)
+                stem = os.path.splitext(os.path.basename(str(p.get("path") or "")))[0]
+                row = ProgramRow(p, daily=daily.get(p["name"]),
+                                 last_run=runs.get(p["name"]) or runs.get(stem))
                 row.edited.connect(self._prog_edit)
                 row.deleted.connect(self._prog_delete)
+                row.launched.connect(self._prog_launch)
                 self.prog_lay.addWidget(row)
         self.prog_lay.addStretch(1)
         if all_progs:
@@ -1828,6 +1890,25 @@ class AutomationPage(QWidget):
                 % (len(progs), len(all_progs)))
         else:
             self.prog_count_lbl.setText("")
+
+    def refresh_program_records(self) -> None:
+        """检查完成后刷新卡片的最近日常结果 / 最近运行记录（不重建、不丢展开态）。"""
+        if not hasattr(self, "prog_list_holder"):
+            return
+        daily = history.latest_by_game()
+        runs = automation.last_run_by_program()
+        for row in self.prog_list_holder.findChildren(ProgramRow):
+            stem = os.path.splitext(os.path.basename(row._path))[0]
+            row.set_records(daily.get(row.prog_name),
+                            runs.get(row.prog_name) or runs.get(stem))
+
+    def _prog_launch(self, name: str) -> None:
+        p = next((x for x in automation.get_programs(self.cfg)
+                  if x["name"] == name), None)
+        if p is None:
+            return
+        ok, info, _pid = automation.launch_program(p)
+        self.toast_msg.emit(info)
 
     def _prog_add(self) -> None:
         taken = [p["name"] for p in automation.get_programs(self.cfg)]

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QPushButton,
 import core
 import autostart
 import automation
+import history
 import queue_engine as qe
 from queue_window import QueueExecWindow
 from automation_page import AutomationPage
@@ -126,12 +127,15 @@ class CheckWorker(QThread):
         self.items = items
 
     def run(self):
+        t0 = time.time()
         try:
             result = self.engine.run_check(
                 self.items,
                 on_item=lambda it: self.item_ready.emit(it),
                 on_progress=lambda d, t, it: self.progress.emit(d, t, it),
             )
+            if isinstance(result, dict):
+                result.setdefault("elapsed", int(time.time() - t0))
             self.finished_all.emit(result)
         except Exception as e:
             self.finished_all.emit({"cancelled": False, "fatal": str(e)})
@@ -1564,6 +1568,11 @@ class MainWindow(QWidget):
             return
 
         self.last_result = result
+        # 历史结果落盘（v1.10.5）：只追加展示用记录，不改本轮实时判定与刷新
+        history.record(result, result.get("elapsed", 0))
+        self.page_home.set_history()
+        if hasattr(self, "page_auto"):
+            self.page_auto.refresh_program_records()
         # 「程序不存在时自动移除」：引擎只判定该不该删，真正改配置放在主线程做，
         # 顺便把列表重建一次（被移除的行必须立刻消失，否则用户看到的还是旧清单）。
         pruned = [n for n in (result.get("pruned") or []) if n]
