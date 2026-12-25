@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -157,7 +158,8 @@ def _prog_norm(d: dict) -> dict:
     if t not in TYPE_CHOICES:
         t = "exe"
     return {"name": name, "path": path, "args": str(d.get("args") or "").strip(),
-            "type": t}
+            "type": t,
+            "interpreter": str(d.get("interpreter") or "").strip()}
 
 
 def get_programs(cfg: dict) -> list[dict]:
@@ -182,7 +184,7 @@ def get_programs(cfg: dict) -> list[dict]:
 
 
 def upsert_program(cfg: dict, name: str, path: str, args: str = "",
-                   type_: str = "exe") -> bool:
+                   type_: str = "exe", interpreter: str = "") -> bool:
     """添加/覆盖一个程序（按名称唯一）；name/path 为空返回 False。"""
     name = str(name or "").strip()
     path = str(path or "").strip()
@@ -192,7 +194,8 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
     progs = a.get("programs") if isinstance(a.get("programs"), list) else []
     progs = [d for d in progs if not (isinstance(d, dict)
                                       and str(d.get("name") or "").strip() == name)]
-    progs.append(_prog_norm({"name": name, "path": path, "args": args, "type": type_}))
+    progs.append(_prog_norm({"name": name, "path": path, "args": args,
+                             "type": type_, "interpreter": interpreter}))
     a["programs"] = progs
     return True
 
@@ -278,6 +281,84 @@ def type_of_path(path: str) -> str:
     if low.endswith((".bat", ".cmd")):
         return "bat"
     return "exe"
+
+
+# ---------------------------------------------------------------- 自动化通知（v1.10.1）
+
+NOTIFY_TIMINGS = ("always", "done", "failed")   # 都发 / 仅成功 / 仅失败
+
+DEFAULT_NOTIFY_TEMPLATE = (
+    "【自动化】{链名} · {状态}\n"
+    "总用时 {总用时}，{日期} {时间}\n"
+    "{结果详情}")
+
+# 模板变量占位符说明（自动化设置对话框里展示）
+NOTIFY_VARS = ("{链名}", "{总用时}", "{状态}", "{结果详情}", "{日期}", "{时间}")
+
+
+def notify_cfg(cfg: dict) -> dict:
+    """取/补齐 automation.notify 段；非法类型回默认（不炸 UI）。"""
+    a = automation_cfg(cfg)
+    n = a.get("notify")
+    if not isinstance(n, dict):
+        n = {}
+        a["notify"] = n
+    n.setdefault("enabled", False)
+    n.setdefault("timing", "always")
+    if n["timing"] not in NOTIFY_TIMINGS:
+        n["timing"] = "always"
+    n.setdefault("webhook", "")
+    n.setdefault("secret", "")
+    n.setdefault("windows_toast", False)
+    tpl = n.get("template")
+    if not isinstance(tpl, str) or not tpl.strip():
+        n["template"] = DEFAULT_NOTIFY_TEMPLATE
+    return n
+
+
+def render_notify_text(cfg: dict, chain_name: str, status: str,
+                       elapsed_sec: float, results: list) -> str:
+    """按模板渲染自动化通知正文。
+
+    results 为 ChainRunner.run() 的 results（[{index, name, ok, detail}...]，
+    detail 里可能带「用时 MM:SS」）。未知占位符原样保留；变量缺失填 "—"。"""
+    n = notify_cfg(cfg)
+    status_txt = {"done": "成功", "cancelled": "已停止"}.get(status, "失败")
+    lines = []
+    for r in (results or []):
+        mark = "✓" if r.get("ok") else "✗"
+        name = str(r.get("name") or "步骤 %d" % ((r.get("index") or 0) + 1))
+        detail = str(r.get("detail") or "")
+        # detail 形如「用时 02:03」或「返回码 2（非 0 视为失败）」：用时单独摘出来
+        m = re.search(r"用时\s*(\d+):(\d+)", detail)
+        row = "%s %s" % (mark, name)
+        if m:
+            row += "（%s:%s）" % (m.group(1), m.group(2))
+            detail = re.sub(r"用时\s*\d+:\d+", "", detail).strip(" ：:")
+        elif r.get("elapsed") is not None:
+            el = int(r.get("elapsed") or 0)
+            row += "（%02d:%02d）" % (el // 60, el % 60)
+        if not r.get("ok") and detail:
+            row += "：" + detail
+        lines.append(row)
+    detail = "\n".join(lines) if lines else "无步骤记录"
+    try:
+        m2, s2 = divmod(int(elapsed_sec or 0), 60)
+        elapsed_txt = "%02d:%02d" % (m2, s2)
+    except (TypeError, ValueError):
+        elapsed_txt = "—"
+    vals = {
+        "链名": chain_name or "未命名链",
+        "总用时": elapsed_txt,
+        "状态": status_txt,
+        "结果详情": detail,
+        "日期": time.strftime("%Y-%m-%d"),
+        "时间": time.strftime("%H:%M"),
+    }
+    text = n.get("template") or DEFAULT_NOTIFY_TEMPLATE
+    for k, v in vals.items():
+        text = text.replace("{" + k + "}", str(v))
+    return text
 
 
 # ---------------------------------------------------------------- 日志

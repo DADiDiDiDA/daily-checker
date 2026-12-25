@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
@@ -24,6 +24,25 @@ from pages import ThemedDialog, retint_subtree
 
 import automation
 import core
+
+
+class TestDingWorkerShim(QThread):
+    """自动化通知「发送测试」的后台线程（urlopen 最多 10 秒，不能卡 GUI）。
+
+    与 app.TestDingWorker 同构；这里不 import app（避免循环依赖）。"""
+    done = Signal(bool, str)
+
+    def __init__(self, fn, *args):
+        super().__init__()
+        self.fn, self.args = fn, args
+
+    def run(self):
+        try:
+            r = self.fn(*self.args)
+            ok, info = r if isinstance(r, tuple) else (bool(r), "")
+        except Exception as e:
+            ok, info = False, str(e)
+        self.done.emit(bool(ok), str(info))
 
 
 def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = False,
@@ -165,9 +184,110 @@ class AutomationSettingsDialog(ThemedDialog):
         drow.addStretch(1)
         self.body.addLayout(drow)
 
+        # ---- 自动化通知（v1.10.1）：独立钉钉配置，与日常检查的钉钉互不影响 ----
+        self.body.addSpacing(6)
+        self.body.addWidget(SettingGroup("自动化通知"))
+        nf = automation.notify_cfg(cfg)
+
+        nrow = QHBoxLayout()
+        nrow.setSpacing(10)
+        self.sw_notify = ToggleSwitch(bool(nf.get("enabled", False)))
+        self.sw_notify.toggled.connect(self._sync_notify)
+        nrow.addWidget(self.sw_notify)
+        nrow.addWidget(_label("链跑完后发一条通知", 12))
+        nrow.addStretch(1)
+        self.body.addLayout(nrow)
+
+        crow2 = QHBoxLayout()
+        crow2.setSpacing(8)
+        crow2.addWidget(_label("发送时机", 11, "text_muted"))
+        self.combo_timing = ThemedCombo(
+            [("always", "成功失败都发"), ("done", "仅成功时"),
+             ("failed", "仅失败/停止时")],
+            str(nf.get("timing") or "always"), 150)
+        crow2.addWidget(self.combo_timing)
+        crow2.addStretch(1)
+        self.body.addLayout(crow2)
+
+        self.body.addWidget(_label("钉钉 Webhook（独立于日常检查的通知配置）",
+                                   11, "text_muted"))
+        self.ed_webhook = _line_edit("https://oapi.dingtalk.com/robot/send?access_token=…",
+                                     str(nf.get("webhook") or ""))
+        self.body.addWidget(self.ed_webhook)
+
+        self.body.addWidget(_label("加签密钥（机器人开了「加签」才填）", 11, "text_muted"))
+        self.ed_secret = _line_edit("SEC 开头的密钥，没开加签留空",
+                                    str(nf.get("secret") or ""))
+        self.body.addWidget(self.ed_secret)
+
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        self.btn_notify_test = _btn("发送测试", ghost=True)
+        self.btn_notify_test.clicked.connect(self._test_notify)
+        brow.addWidget(self.btn_notify_test)
+        self.lbl_test = _label("", 10, "text_muted")
+        brow.addWidget(self.lbl_test, 1)
+        self.body.addLayout(brow)
+
+        self.sw_win_toast = ToggleSwitch(bool(nf.get("windows_toast", False)))
+        wrow = QHBoxLayout()
+        wrow.setSpacing(10)
+        wrow.addWidget(self.sw_win_toast)
+        wrow.addWidget(_label("同时弹 Windows 系统通知（托盘气泡）", 11, "text_muted"))
+        wrow.addStretch(1)
+        self.body.addLayout(wrow)
+
+        self.body.addWidget(_label(
+            "正文模板（可用变量：%s；结果详情为每步一行）" % " ".join(automation.NOTIFY_VARS),
+            11, "text_muted"))
+        from PySide6.QtWidgets import QPlainTextEdit
+        self.ed_template = QPlainTextEdit(automation.notify_cfg(cfg).get("template") or "")
+        self.ed_template.setFixedHeight(92)
+        tf = QFont("Microsoft YaHei UI")
+        tf.setPixelSize(11)
+        self.ed_template.setFont(tf)
+        tp = THEME.p
+        self.ed_template.setStyleSheet(
+            f"QPlainTextEdit{{background:{rgba(tp.text,0.05)};border:none;"
+            f"border-radius:10px;color:{tp.text};padding:8px;}}")
+        self.body.addWidget(self.ed_template)
+
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
+        self._sync_notify()
+
+    def _sync_notify(self) -> None:
+        on = self.sw_notify.isChecked()
+        for w in (self.combo_timing, self.ed_webhook, self.ed_secret,
+                  self.btn_notify_test, self.sw_win_toast, self.ed_template):
+            w.setEnabled(on)
+
+    def _test_notify(self) -> None:
+        """用当前对话框里填的 webhook 发一条测试（不经过 MainWindow）。"""
+        webhook = self.ed_webhook.text().strip()
+        if not webhook.lower().startswith("https://"):
+            self.lbl_test.setProperty("_fg_key", "danger")
+            tint(self.lbl_test, THEME.p.danger)
+            self.lbl_test.setText("Webhook 需以 https:// 开头")
+            return
+        self.lbl_test.setProperty("_fg_key", "text_muted")
+        tint(self.lbl_test, THEME.p.text_muted)
+        self.lbl_test.setText("正在发送测试…")
+        cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": self.ed_secret.text().strip(),
+                                "enabled": True}}
+        self.btn_notify_test.setEnabled(False)
+
+        def _done(ok, info):
+            self.btn_notify_test.setEnabled(True)
+            self.lbl_test.setProperty("_fg_key", "success" if ok else "danger")
+            tint(self.lbl_test, THEME.p.success if ok else THEME.p.danger)
+            self.lbl_test.setText(info)
+
+        self._test_worker = TestDingWorkerShim(core.Engine.send_dingtalk, cfg_tmp,
+                                               "自动化通知测试消息：配置是通的。")
+        self._test_worker.done.connect(_done)
+        self._test_worker.start()
 
     def accept(self) -> None:
         text = self.ed_time.text().strip()
@@ -180,6 +300,14 @@ class AutomationSettingsDialog(ThemedDialog):
         a["schedule_time"] = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
         a["action_done"] = self.combo_action.value()
         a["shutdown_delay"] = int(self.spin_delay.value())
+        nf = automation.notify_cfg(self.cfg)
+        nf["enabled"] = bool(self.sw_notify.isChecked())
+        nf["timing"] = self.combo_timing.value()
+        nf["webhook"] = self.ed_webhook.text().strip()
+        nf["secret"] = self.ed_secret.text().strip()
+        nf["windows_toast"] = bool(self.sw_win_toast.isChecked())
+        tpl = self.ed_template.toPlainText().strip()
+        nf["template"] = tpl or automation.DEFAULT_NOTIFY_TEMPLATE
         super().accept()
 
 
@@ -667,12 +795,17 @@ class ProgramRow(Card):
         info = path
         if args:
             info += "  ·  " + args
+        interp = str(prog.get("interpreter") or "")
+        if interp:
+            info += "  ·  解释器 " + interp
         self.path_lbl = ElideLabel(info)
         fp = QFont("Microsoft YaHei UI")
         fp.setPixelSize(11)
         self.path_lbl.setFont(fp)
         self.path_lbl.setProperty("_fg_key", "text_muted")
-        self.path_lbl.setToolTip(path + ("\n参数：" + args if args else ""))
+        tip = path + ("\n参数：" + args if args else "") + \
+              ("\n解释器：" + interp if interp else "")
+        self.path_lbl.setToolTip(tip)
         tint(self.path_lbl, THEME.p.text_muted)
         body.addWidget(self.path_lbl)
 
@@ -756,9 +889,26 @@ class _ProgramDialog(ThemedDialog):
         trow.addStretch(1)
         self.body.addLayout(trow)
 
+        # Python 解释器（仅 python 类型显示；空 = 系统 PATH 里的 python.exe）
+        self.interp_wrap = QWidget()
+        iw = QVBoxLayout(self.interp_wrap)
+        iw.setContentsMargins(0, 0, 0, 0)
+        iw.setSpacing(4)
+        iw.addWidget(_label("Python 解释器（留空 = 系统 PATH 里的 python.exe）",
+                            11, "text_muted"))
+        self.ed_interp = _line_edit("python.exe 完整路径",
+                                    str(editing.get("interpreter") or ""))
+        iw.addWidget(self.ed_interp)
+        self.body.addWidget(self.interp_wrap)
+
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
+        self.combo_type.changed.connect(lambda _k: self._sync_interp())
+        self._sync_interp()
+
+    def _sync_interp(self) -> None:
+        self.interp_wrap.setVisible(self.combo_type.value() == "python")
 
     def _pick(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -789,67 +939,139 @@ class _ProgramDialog(ThemedDialog):
         return {"name": self.ed_name.text().strip(),
                 "path": self.ed_path.text().strip(),
                 "args": self.ed_args.text().strip(),
-                "type": self.combo_type.value()}
+                "type": self.combo_type.value(),
+                "interpreter": self.ed_interp.text().strip()}
 
 
 class _ProgImportDialog(ThemedDialog):
-    """从游戏列表导入程序：列出 importable_games，勾选后批量 upsert。"""
+    """从游戏列表导入程序：列出 importable_games，勾选后批量 upsert。
+
+    候选多时分页浏览（每页 10 行）；勾选状态跨页保留。"""
+
+    PAGE_SIZE = 10
 
     def __init__(self, parent, cands):
         super().__init__(parent, "从游戏列表导入程序", 540)
         self._cands = list(cands)
+        self._page = 0
+        self._pages = max(1, (len(self._cands) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        self._checks: dict[int, ToggleSwitch] = {}   # 全量索引 → 开关（跨页保留勾选）
         self.body.addWidget(_label(
             "只列出目录存在且能探测到主程序 exe 的游戏；已移除 / 已排除的不在此列。"
             "同名程序会覆盖程序库里的旧条目。",
             11, "text_muted", wrap=True))
 
-        self._checks: list[ToggleSwitch] = []
         if not self._cands:
             self.body.addWidget(_label(
                 "游戏列表里暂时没有可导入的程序。\n\n"
                 "请先在「游戏列表」页确认游戏目录已填写且存在（目录里有 exe 才能自动探测主程序）。",
                 12, "text_muted", wrap=True))
         else:
-            for g in self._cands:
-                row = QHBoxLayout()
-                row.setSpacing(10)
-                sw = ToggleSwitch(True)
-                sw.toggled.connect(self._sync)
-                self._checks.append(sw)
-                row.addWidget(sw)
-                colw = QVBoxLayout()
-                colw.setSpacing(1)
-                colw.addWidget(_label(g.name, 12, "text", bold=True))
-                sub = g.exe or "未探测到主 exe（不会被导入）"
-                subl = ElideLabel(sub)
-                fs = QFont("Microsoft YaHei UI")
-                fs.setPixelSize(10)
-                subl.setFont(fs)
-                subl.setProperty("_fg_key", "text_muted")
-                subl.setToolTip(g.exe or "")
-                tint(subl, THEME.p.text_muted)
-                colw.addWidget(subl)
-                row.addLayout(colw, 1)
-                self.body.addLayout(row)
+            self.list_holder = QWidget()
+            self.list_lay = QVBoxLayout(self.list_holder)
+            self.list_lay.setContentsMargins(0, 0, 0, 0)
+            self.list_lay.setSpacing(6)
+            self.body.addWidget(self.list_holder)
+
+            # 翻页行：全选当前页 | 页码提示 | 上一页/下一页
+            nav = QHBoxLayout()
+            nav.setSpacing(8)
+            self.btn_page_all = _btn("全选本页", ghost=True)
+            self.btn_page_all.clicked.connect(self._toggle_page)
+            nav.addWidget(self.btn_page_all)
+            self.lbl_page = _label("", 11, "text_muted")
+            nav.addWidget(self.lbl_page, 1)
+            self.btn_prev = _btn("‹ 上一页", ghost=True)
+            self.btn_prev.clicked.connect(lambda: self._turn(-1))
+            nav.addWidget(self.btn_prev)
+            self.btn_next = _btn("下一页 ›", ghost=True)
+            self.btn_next.clicked.connect(lambda: self._turn(1))
+            nav.addWidget(self.btn_next)
+            self.body.addLayout(nav)
+
             self.lbl_hint = _label("", 11, "text_muted")
             self.body.addWidget(self.lbl_hint)
-            self._sync()
+            self._fill_page()
         self.add_footer(ok_text="导入所选")
+
+    def _page_slice(self) -> range:
+        start = self._page * self.PAGE_SIZE
+        return range(start, min(start + self.PAGE_SIZE, len(self._cands)))
+
+    def _fill_page(self) -> None:
+        # 清空当前页控件（先 hide 再 deleteLater，避免残影）
+        while self.list_lay.count():
+            item = self.list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        for i in self._page_slice():
+            g = self._cands[i]
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(10)
+            sw = ToggleSwitch(self._checks[i].isChecked() if i in self._checks else True)
+            sw.toggled.connect(self._sync)
+            self._checks[i] = sw
+            rl.addWidget(sw)
+            colw = QVBoxLayout()
+            colw.setSpacing(1)
+            colw.addWidget(_label(g.name, 12, "text", bold=True))
+            sub = g.exe or "未探测到主 exe（不会被导入）"
+            subl = ElideLabel(sub)
+            fs = QFont("Microsoft YaHei UI")
+            fs.setPixelSize(10)
+            subl.setFont(fs)
+            subl.setProperty("_fg_key", "text_muted")
+            subl.setToolTip(g.exe or "")
+            tint(subl, THEME.p.text_muted)
+            colw.addWidget(subl)
+            rl.addLayout(colw, 1)
+            self.list_lay.addWidget(row)
+        if len(self._cands) <= self.PAGE_SIZE:
+            self.btn_prev.setVisible(False)
+            self.btn_next.setVisible(False)
+            self.btn_page_all.setVisible(False)
+            self.lbl_page.setText("")
+        else:
+            self.lbl_page.setText("第 %d/%d 页 · 共 %d 项"
+                                  % (self._page + 1, self._pages, len(self._cands)))
+            self.btn_prev.setEnabled(self._page > 0)
+            self.btn_next.setEnabled(self._page < self._pages - 1)
+            self.btn_page_all.setText("全选本页" if not self._page_all_checked() else "取消本页")
+        self._sync()
+
+    def _page_all_checked(self) -> bool:
+        return all(self._checks[i].isChecked() for i in self._page_slice())
+
+    def _toggle_page(self) -> None:
+        target = not self._page_all_checked()
+        for i in self._page_slice():
+            self._checks[i].setChecked(target)
+        self._sync()
+
+    def _turn(self, delta: int) -> None:
+        self._page = max(0, min(self._pages - 1, self._page + delta))
+        self._fill_page()
 
     def _sync(self) -> None:
         n = self._checked_count()
         if hasattr(self, "lbl_hint"):
-            self.lbl_hint.setText("已选 %d 个程序" % n)
+            self.lbl_hint.setText("已选 %d 个程序（跨页保留勾选）" % n)
+        if hasattr(self, "btn_page_all") and len(self._cands) > self.PAGE_SIZE:
+            self.btn_page_all.setText("全选本页" if not self._page_all_checked() else "取消本页")
         for b in self.findChildren(QPushButton):
             if b.objectName() == "primary":
                 b.setEnabled(n > 0)
 
     def _checked_count(self) -> int:
-        return sum(1 for sw in self._checks if sw.isChecked())
+        return sum(1 for sw in self._checks.values() if sw.isChecked())
 
     def selected(self) -> list[dict]:
         out = []
-        for i, sw in enumerate(self._checks):
+        for i, sw in sorted(self._checks.items()):
             if not sw.isChecked():
                 continue
             g = self._cands[i]
@@ -1074,7 +1296,8 @@ class AutomationPage(QWidget):
         if dlg.exec():
             prog = dlg.value()
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
-                                      prog["args"], prog["type"])
+                                      prog["args"], prog["type"],
+                                      prog.get("interpreter", ""))
             self.save()
             self._reload_programs()
 
@@ -1090,7 +1313,8 @@ class AutomationPage(QWidget):
             if prog["name"] != name:
                 automation.delete_program(self.cfg, name)
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
-                                      prog["args"], prog["type"])
+                                      prog["args"], prog["type"],
+                                      prog.get("interpreter", ""))
             self.save()
             self._reload_programs()
 

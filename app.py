@@ -1037,17 +1037,48 @@ class MainWindow(QWidget):
             msg = "链「%s」完成，用时 %02d:%02d" % (name, elapsed // 60, elapsed % 60)
             self.page_auto.set_status(msg + "。日志：automation_logs/")
             self.toast.show_text(msg)
+            self._auto_notify(status, summary)
             self._auto_post_action()
         elif status == "cancelled":
             msg = "链「%s」已停止，断点已保存，可点「从断点继续」" % name
             self.page_auto.set_status(msg)
             self.toast.show_text(msg, ok=False)
+            self._auto_notify(status, summary)
         else:
             failed = [r for r in (summary.get("results") or []) if not r.get("ok")]
             tail = ("：" + str(failed[0].get("detail"))) if failed else ""
             msg = "链「%s」有步骤失败%s（断点已保存，可修正后从断点继续）" % (name, tail)
             self.page_auto.set_status(msg)
             self.toast.show_text(msg, ok=False)
+            self._auto_notify(status, summary)
+
+    def _auto_notify(self, status: str, summary: dict) -> None:
+        """自动化通知（v1.10.1）：独立钉钉配置 + 可选系统通知，按用户选的时机发。"""
+        try:
+            nf = automation.notify_cfg(self.cfg)
+        except Exception:
+            return
+        if not nf.get("enabled"):
+            return
+        timing = nf.get("timing") or "always"
+        if timing == "done" and status != "done":
+            return
+        if timing == "failed" and status == "done":
+            return
+        text = automation.render_notify_text(
+            self.cfg, summary.get("chain") or "", status,
+            summary.get("elapsed") or 0, summary.get("results") or [])
+        if nf.get("webhook"):
+            w = TestDingWorker(core.Engine.send_dingtalk,
+                               {"dingtalk": {"webhook": nf.get("webhook") or "",
+                                             "secret": nf.get("secret") or "",
+                                             "enabled": True}},
+                               text)
+            w.start()          # 发完即走，不等回执（不阻塞链完成后的关机延迟）
+        if nf.get("windows_toast"):
+            title = "自动化「%s」%s" % (summary.get("chain") or "",
+                                       {"done": "成功", "cancelled": "已停止"}.get(status, "失败"))
+            self._notify(title, text)
 
     def _auto_post_action(self) -> None:
         act = self.page_auto.automation().get("action_done", "none")
