@@ -7,8 +7,8 @@
 | 项目 | 说明 |
 | --- | --- |
 | 平台 | Windows 10 / 11 |
-| 技术栈 | Python 3 · PySide6 · PyInstaller（单文件 exe，便携免安装） |
-| 当前版本 | **v1.7.33** |
+| 技术栈 | Python 3 · PySide6 · PyInstaller（onedir 目录分发，免安装） |
+| 当前版本 | **v1.7.34** |
 | 仓库 | [DADiDiDiDA/daily-checker](https://github.com/DADiDiDiDA/daily-checker) |
 
 ## 目录
@@ -171,6 +171,8 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 
 依赖：`PySide6`、`pillow`（打包用 `pyinstaller`）。源码目录里的 `config/`、`_test/`、`build/`、`dist/` 均为本地产物，不入库。
 
+打包产出 `dist\DailyChecker\` 目录（`DailyChecker.exe` + `_internal\`，DLL 与 `assets\` 都在 `_internal\` 内）。部署到 `D:\玩机工具\日常检查器\` 时先退出旧实例，把旧 exe（及旧 `_internal\`，如有）移入回收站，再把新 `DailyChecker.exe` 与 `_internal\` 一起复制过去；不能只拷 exe。配置与状态（`config\`、`DailyCheck.txt` 等）在 exe 同目录，部署新版不会覆盖。
+
 ## 文档
 
 | 文件 | 内容 |
@@ -183,7 +185,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 
 - **不做什么**：不读游戏客户端日志、不联网查游戏账号、不自动执行游戏/脚本、不修复异常、不更新程序（更新由 automate-updater 负责）。「游戏」在本项目中是一条指向自动化程序目录的监控项。
 - **不能破的约束**：所有业务判定只在 `core.py` 一处落地，UI 不复制一份；「未完成」走 `effective_failed()`，首页体系走 `home_attention_visible()`；本轮「今天」基准由 `Engine._check_date` 定格；无错天数全集走 `_streak_game_names()`；异常归属程序目录精确优先；程序自动移除过三道护栏；推送判定走 `plan_notify()`；自启值名固定 `DailyChecker`。完整清单与代码位置见 [PROJECT.md](PROJECT.md) §4。
-- **改完怎么验证**：核心逻辑改动补纯 Python 断言（惯例 `_test/verify_dc_v<版本>.py`），UI 改动补离屏 `MainWindow` 冒烟（`win._save_cfg` 打 no-op）；测试隔离 `core.config_dir` / `core.data_root`；打包 `python -m PyInstaller DailyChecker.spec --noconfirm --clean`。
+- **改完怎么验证**：核心逻辑改动补纯 Python 断言（惯例 `_test/verify_dc_v<版本>.py`），UI 改动补离屏 `MainWindow` 冒烟（`win._save_cfg` 打 no-op）；测试隔离 `core.config_dir` / `core.data_root`；打包 `python -m PyInstaller DailyChecker.spec --noconfirm --clean`（v1.7.34 起 onedir，产出 `dist\DailyChecker\` 的 `DailyChecker.exe` + `_internal\`，部署时两者同级整体复制）。
 - **术语约定**：「游戏」= 监控项；「规则」= 判定方式 + 关键字/文件名 + 后缀；「高级规则」= 自带 `scan_folder` 的规则；「onerror / 错误检测」= `on_error` / `screencap` 异常目录监控；「展开层」不用于本项目（配置为单文件 `config/config.json`）。
 - **文档与代码不一致时**：以当前代码为准修订文档并单列清单供维护者复核，不顺手改代码或版本号。
 

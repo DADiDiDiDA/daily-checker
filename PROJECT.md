@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.7.33"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.7.34"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -57,7 +57,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py
 | `theme.py` / `backdrop.py` | 主题 / 背景 | 3 套皮肤 × 明暗（6 套调色板）；`THEME` 单例；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 青绿渐变 + 白对勾 + 红点角标、右键菜单、悬停提示 |
 | `autostart.py` | 系统 | 开机自启注册表值名 `DailyChecker`；`repair()` `:130` 便携自愈 |
-| `DailyChecker.spec` / `assets/` | 构建 / 资源 | PyInstaller onefile，`console=False`；图标 png / ico |
+| `DailyChecker.spec` / `assets/` | 构建 / 资源 | PyInstaller onedir（v1.7.34 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，`console=False`、不启用 UPX；图标 png / ico 在 `_internal\assets\` |
 
 ## 4. 关键不变量（改代码前必须看）
 
@@ -94,6 +94,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py
 | 命令行 `--check` 单发等满 3600 秒 | `_cli_waiters` 非空但没调 `_complete_cli_round()` | 一轮结束即调，与 `--quit-after` 解耦 |
 | 主题切换后部分文字残留旧配色 | 内联着色控件未记 `_fg_key` | `refresh_theme()` 调 `pages.retint_subtree()` |
 | 关窗后托盘图标不可用导致窗口找不到 | `self.tray is not None` 不代表图标显示成功 | `closeEvent` 判 `tray.isVisible()`，不可用时 `showMinimized()` |
+| 只复制了 `DailyChecker.exe`，双击报缺少 DLL / 起不来 | onedir 依赖同级 `_internal\`（PySide6 与 `assets\` 都在其中） | 部署/迁移时 `DailyChecker.exe` 与 `_internal\` 一起复制（v1.7.34 起）；`config_dir()` / `data_root()` 仍取 exe 目录 |
 
 ## 6. 配置与状态文件
 
@@ -127,6 +128,7 @@ python app.py --check               # 命令行跑一轮，不自动发通知
 python -m PyInstaller DailyChecker.spec --noconfirm --clean
 ```
 
+- v1.7.34 起为 onedir：产物 `dist\DailyChecker\`（`DailyChecker.exe` + `_internal\`）；部署时 `DailyChecker.exe` 与 `_internal\` 必须同级整体复制，`config_dir()` / `data_root()` 取 exe 所在目录（不是 `_internal\`）。
 - 回归脚本惯例：放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
 - 测试隔离：`core.config_dir = lambda: TMP` 整体替换函数（改缓存变量无效）；截图/审计把 `core.data_root` 指到临时目录，避免误写「今天已推送」；截图前改 `core.APP_ID` 防撞单实例。
 - 仓库当前 `_test/` 仅有 `smoke_v1732.py` / `verify_dc_v1732.py` / `verify_dc_v1733.py`；历史版本的 `_test/verify_dc_v*.py` 与 `_audit_*` / `_shot_*` 脚本未随仓库保留，仅供追溯。
@@ -138,6 +140,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - 只读自动化程序日志，不读游戏客户端日志；高级规则的 `scan_folder` 支持相对路径（相对 `Game.program_dir`）、绝对路径、`%ENV%`、`;` 分隔多条。
 - 默认配置不含任何真实钉钉 Webhook / 密钥；`update.md` v1.7.33 记录本机 `config/config.json` 曾含真实凭证，列为安全待办（建议轮换）。
 - 托盘图标不可用时（Server Core / 资源管理器异常）关窗退化为最小化到任务栏。
+- **onedir 分发（v1.7.34）**：`DailyChecker.exe` 必须与同级 `_internal\` 一起部署/移动，单独拷走 exe 不能运行；已在本机完成构建、隔离 `--check` 冒烟与部署重启，未做代码签名与多版本 Windows 矩阵实测。
 
 **未验证 / 待验证（不要写成通过）**：
 - UI 全量走查（不同字体缩放 / 深浅主题 / 窄窗口下的布局与交互）：低优先级补测，未跑。
