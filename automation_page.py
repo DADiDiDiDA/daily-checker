@@ -876,8 +876,16 @@ class _ProgramDialog(ThemedDialog):
         self.body.addLayout(prow)
 
         self.body.addWidget(_label("启动参数（可选）", 11, "text_muted"))
-        self.ed_args = _line_edit("如：--minimized", str(editing.get("args") or ""))
-        self.body.addWidget(self.ed_args)
+        arow = QHBoxLayout()
+        arow.setSpacing(6)
+        self.ed_args = _line_edit("如：--minimized；留空可点「自动读取」",
+                                  str(editing.get("args") or ""))
+        arow.addWidget(self.ed_args, 1)
+        self.btn_auto_args = _btn("自动读取", ghost=True)
+        self.btn_auto_args.setFixedWidth(80)
+        self.btn_auto_args.clicked.connect(self._auto_args)
+        arow.addWidget(self.btn_auto_args)
+        self.body.addLayout(arow)
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -910,6 +918,19 @@ class _ProgramDialog(ThemedDialog):
     def _sync_interp(self) -> None:
         self.interp_wrap.setVisible(self.combo_type.value() == "python")
 
+    def _auto_args(self) -> None:
+        """读自动化程序自己的配置（实例名 / config-id / 一条龙配置），填出参数。"""
+        args = automation.detect_args_for(self.ed_path.text().strip())
+        if args:
+            self.ed_args.setText(args)
+            self.lbl_err.setProperty("_fg_key", "text_muted")
+            tint(self.lbl_err, THEME.p.text_muted)
+            self.lbl_err.setText("已按程序配置填入参数，可再手动微调")
+        else:
+            self.lbl_err.setProperty("_fg_key", "danger")
+            tint(self.lbl_err, THEME.p.danger)
+            self.lbl_err.setText("没认出这个程序的配置（支持 MFAAvalonia / MFW / BetterGI / 三月七 / 一条龙）")
+
     def _pick(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "选择程序或脚本", "",
@@ -920,6 +941,10 @@ class _ProgramDialog(ThemedDialog):
         t = automation.type_of_path(path)
         if t:
             self.combo_type.set_value(t)
+        # 浏览后自动尝试读参数（读到了就填，读不到不动）
+        auto = automation.detect_args_for(path)
+        if auto and not self.ed_args.text().strip():
+            self.ed_args.setText(auto)
 
     def accept(self) -> None:
         name = self.ed_name.text().strip()
@@ -1351,13 +1376,14 @@ class AutomationPage(QWidget):
             return
         n = 0
         for it in dlg.selected():
+            args = automation.detect_args_for(it["path"])
             if automation.upsert_program(self.cfg, it["name"], it["path"],
-                                         "", automation.type_of_path(it["path"])):
+                                         args, automation.type_of_path(it["path"])):
                 n += 1
         self.save()
         self._reload_programs()
         if n:
-            self.toast_msg.emit("已从游戏列表导入 %d 个程序" % n)
+            self.toast_msg.emit("已从游戏列表导入 %d 个程序（自动填入可识别的启动参数）" % n)
 
     def refresh_programs(self) -> None:
         """游戏列表变化后由主窗口调用，程序库分页保持最新。"""

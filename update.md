@@ -51,6 +51,14 @@
 
 ---
 
+## v1.10.2
+
+程序库自动读取启动参数：添加/导入程序时自动读自动化程序自己的配置（实例名 / config-id / 一条龙配置名）填出「启动即开工」的参数，版本号 `core.APP_VERSION = "1.10.2"`。
+
+- **`automation.detect_args_for(path)`**：按 exe 名称与目录特征识别五类自动化程序并读其配置——MFAAvalonia（MFAA* / m9a，读 `config/instances` 第一个实例的 `InstanceName` → `--autostart -i "<实例名>" --quit-after-run`）、MFW-PyQt6（mab，读 `config/configs` 里名字带「日常」的配置 → `--config-id <id> --direct-run`）、BetterGI（读 `User/OneDragon` 第一条配置 → `startOneDragon <配置名>`）、March7th Assistant（`daily -e` 每日实训 + 跑完退出）、一条龙系列（`-o -c` 一条龙 + 关游戏）；传目录会先用 `probe_main_exe` 探测主 exe；不认识 / 读不到返回空。
+- **UI 接线**：`_ProgramDialog` 启动参数行加「自动读取」按钮（识别成功填入参数并提示微调，不认识提示支持的程序类型）；浏览选择文件后自动尝试填参（已有手动参数不覆盖）；「从游戏列表导入」批量 upsert 时逐个自动填参；游戏列表联动（添加游戏勾「同时加入程序库」）同样自动填参。
+- **回归**：新增 `_test/verify_dc_v19102.py` 17 项全过（真实目录探测 11 项 + 对话框/导入/联动 6 项），v1.10.1 39 项、v1.10.0 41 项、v1.9.1 45 项仍全过。
+
 ## v1.10.1
 
 导入翻页 + 自动化通知 + 程序库支持 py：版本号 `core.APP_VERSION = "1.10.1"`。

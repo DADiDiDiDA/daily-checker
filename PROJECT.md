@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.1"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.2"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -77,14 +77,16 @@ config.json[automation.chains] ──> AutomationPage（链列表 / 步骤卡片
 config.json[automation.programs]（[{name,path,args,type,interpreter}]，按名称唯一；interpreter 仅 python 类型，v1.10.1）
   ├─> AutomationPage「程序库」分页（SegmentedControl 切「脚本链/程序库」+ QStackedWidget）
   │     ├─ 手动添加 / 编辑：_ProgramDialog（重名与空路径校验，浏览自动猜类型 type_of_path；
-  │     │   python 类型显示「解释器路径」字段，留空 = 系统 PATH）
+  │     │   python 类型显示「解释器路径」字段，留空 = 系统 PATH；「自动读取」按钮 +
+  │     │   浏览后自动填参，走 automation.detect_args_for 读程序自身配置，v1.10.2）
   │     ├─ 从游戏列表导入：automation.importable_games(cfg) → GameInfo(name, folder, exe)
   │     │   过滤 removed_games / check.excluded / 目录不存在 / 探测不到主 exe；
   │     │   probe_main_exe：目录同名 exe 或含 "maa" 优先，其次体积最大顶层 exe；
-  │     │   _ProgImportDialog 每页 10 行分页（v1.10.1），勾选跨页保留、全选只作用当前页
+  │     │   _ProgImportDialog 每页 10 行分页（v1.10.1），勾选跨页保留、全选只作用当前页；
+  │     │   导入时逐个 detect_args_for 自动填启动参数（v1.10.2）
   │     └─ 删除程序：级联把全部链中 post_name==name 的步骤重置 post_type="none"
   ├─> 游戏列表联动：AddGameDialog「同时加入自动化程序库」开关 → app._upsert_prog_from_game()
-  │   （probe_main_exe 探测主 exe，探测不到存目录）；游戏改名同步迁移、取消勾选从库移除；
+  │   （probe_main_exe 探测主 exe，探测不到存目录；detect_args_for 自动填参 v1.10.2）；游戏改名同步迁移、取消勾选从库移除；
   │   _reload_games() 末尾调 page_auto.refresh_programs()
   └─> StepDialog「步骤完成后执行程序」：程序库下拉 + 自定义路径（_custom 哨兵，绝不写回步骤）；
       写 ScriptStep.post_type/post_path/post_args/post_name
@@ -117,7 +119,7 @@ config.json[queue]（标签 + 手动列表 + settings）
 | --- | --- | --- |
 | `core.py` | 纯逻辑 | `BUILTIN_RULES`（6 条）/ `DAILY_GAMES`（20 款）/ `DEFAULT_RULE_MAP`；规则库 CRUD `rule_id_for()` `:491`、`rule_ext()` `:571`、`rule_is_advanced()` `:360`、`rule_scan_folders()` `:396`；路径与配置 `config_dir()` `:790`、`config_path()` `:859`、`load_config()` `:918`、`_sanitize_check_cfg()` `:1006`、`save_config()` `:1146`、`cleanup_runtime()` `:866`；推送状态 `plan_notify()` `:1269`、`load_notify_state()` `:1200`、`mark_notified()` `:1235`；`Engine` `:2406`：`run_check()` `:2908`、`scan_item()`、`scan_errors()` `:2785`、`_resolve_game_name()` `:2833`、`update_streaks()` `:2880`、`_streak_game_names()` `:3043`、`_today_key()` `:2431`；判定口径 `effective_failed()` `:2284`、`home_attention_visible()` `:2273`、`expire_marks()` `:2181`、`game_error_check_enabled()` `:2058`、`prune_missing_program()` `:1912`、`missing_program_guard()` `:1947`、`_has_hit_subdir()` `:1852` |
 | `app.py` | 应用 | `CheckWorker` / `NotifyWorker` / `TestDingWorker` / `AutomationWorker(chain, resume)` / `QueueWorker`；`MainWindow` `:333`（`_apply_theme()` `:706`（含刷新执行窗口）、`_apply_schedule()` `:920`、`_on_schedule_tick()` `:930`、`_on_auto_schedule_tick()` `:947`、`start_automation(resume, auto)` `:960` / `stop_automation()` / `_on_auto_event()` / `_on_auto_done()` / `_auto_notify(status, summary)`（v1.10.1 自动化通知：按 timing 过滤 + 独立钉钉 + 可选系统通知）/ `_auto_post_action()`、`start_queue()` `:1080`、`_ensure_queue_window()` `:1106`、`_on_queue_done()` `:1158`、`_flush_live_edits()` `:1307`、`_shutdown()` `:1325`、`_complete_cli_round()` `:1371`、`start_check()` `:1460`、`_on_check_finished()` `:1518`）；命令行解析、单实例 IPC、`main()`、`_excepthook` |
-| `automation.py` | 纯逻辑 | 脚本链引擎（只依赖标准库 + `core`）：`ScriptStep`（含 v1.10.0 `post_type/post_path/post_args/post_name`，非法 post_type 兜底 none）/ `ChainRunner(resume=False)`（`_launch_post()` 步骤完成后启动程序）/ `_ChainLogger`（`log.write()` 写 `config/automation_logs/auto-日期.log`）/ `load_state()` / `save_state()` / `resume_index()` / `pending_resume()` / `clear_state_for()` `:231` / `update_state_chain()` `:245` / `split_args()` `:253` / `windows_by_title()` / `_running_names()` / `kill_tree()` / `due_for_schedule()`；程序库（v1.10.0）：`get_programs()`（同名留最后/丢脏条目）/ `upsert_program()` / `delete_program()` / `type_of_path()` / `GameInfo` / `importable_games()` / `probe_main_exe()`；通知（v1.10.1）：`NOTIFY_TIMINGS` / `DEFAULT_NOTIFY_TEMPLATE` / `NOTIFY_VARS` / `notify_cfg()`（取/补齐 automation.notify 段）/ `render_notify_text()`（模板变量渲染 + detail 用时摘取）；可命令行直跑 `python automation.py --chain 名称 [--resume]` |
+| `automation.py` | 纯逻辑 | 脚本链引擎（只依赖标准库 + `core`）：`ScriptStep`（含 v1.10.0 `post_type/post_path/post_args/post_name`，非法 post_type 兜底 none）/ `ChainRunner(resume=False)`（`_launch_post()` 步骤完成后启动程序）/ `_ChainLogger`（`log.write()` 写 `config/automation_logs/auto-日期.log`）/ `load_state()` / `save_state()` / `resume_index()` / `pending_resume()` / `clear_state_for()` `:231` / `update_state_chain()` `:245` / `split_args()` `:253` / `windows_by_title()` / `_running_names()` / `kill_tree()` / `due_for_schedule()`；程序库（v1.10.0）：`get_programs()`（同名留最后/丢脏条目）/ `upsert_program()` / `delete_program()` / `type_of_path()` / `GameInfo` / `importable_games()` / `probe_main_exe()`；自动读取启动参数（v1.10.2）：`detect_args_for(path)`（MFAAvalonia 读 config/instances 实例名 → `--autostart -i "<实例>" --quit-after-run`；MFW 读 config/configs「日常」配置 → `--config-id <id> --direct-run`；BetterGI 读 User/OneDragon 配置名 → `startOneDragon <名>`；March7th → `daily -e`；一条龙 → `-o -c`；不认识返回空）；通知（v1.10.1）：`NOTIFY_TIMINGS` / `DEFAULT_NOTIFY_TEMPLATE` / `NOTIFY_VARS` / `notify_cfg()`（取/补齐 automation.notify 段）/ `render_notify_text()`（模板变量渲染 + detail 用时摘取）；可命令行直跑 `python automation.py --chain 名称 [--resume]` |
 | `automation_page.py` | 页面 | `AutomationPage`（「自动化」页：顶部 `SegmentedControl` 切「脚本链/程序库」两分页；脚本链：链列表 `ChainRow`（选中淡强调底+竖条）、步骤卡片 `StepCard.set_run_state()` +「完成后运行：X」、`StepDialog`（超时上限/Python 才显示解释器/「步骤完成后执行程序」节段：库下拉+自定义路径哨兵+参数）、`_ChainNameDialog`（重名校验）、`AutomationSettingsDialog`（定时+完成后动作+自动化通知节段（v1.10.1）：时机三选/独立 webhook+加签/发送测试（`TestDingWorkerShim` 后台线程）/Windows 系统通知/可编辑正文模板）、`_ConfirmDialog`、实时日志框；程序库：`ProgramRow`（类型徽标+路径参数+解释器（py 类型）+编辑/删除）、`_ProgramDialog`（python 类型带解释器字段）、`_ProgImportDialog`（批量勾选导入，每页 10 行翻页，勾选跨页保留）、`_prog_delete` 级联清步骤引用、`refresh_programs()` 供主窗口调用）；信号 `config_changed` / `run_requested` / `resume_requested` / `stop_requested` / `toast_msg` |
 | `queue_engine.py` | 纯逻辑 | 队列执行引擎（只依赖标准库 + `core`）：配置清洗 `sanitize_queue()` / `queue_cfg()`；标签模型 `add_tag()` / `rename_tag()` / `change_tag_kind()` / `delete_tag()` / `validate_item_tags()` / `item_sched_kind()`（按 kind 类型识别，内置标签锁死）；队列项 CRUD `add_item()` / `update_item()` / `delete_item()` / `move_item()`；可执行判定 `judge_executable()` / `build_execution_plan()` / `latest_refresh_point()`；运行状态 `load_queue_state()` / `save_queue_state()` / `item_state()`；调度日志 `log.write()`（写 `config/queue_logs/queue-日期.log`）；调度器 `QueueRunner`（并发配对 / 前后台门控 / 超时强杀 `kill_tree()` / 队尾重跑 / 停止语义；`_save()` 同步最新 `last_run.entries`）；参数解析 `split_args()` `:869`；CLI 辅助 `resolve_tag_names()` |
 | `queue_page.py` | 页面 | `QueuePage`（「队列执行」页：任务卡片 `QueueItemCard`（排期/运行记录两行信息）、任务编辑 `QueueItemDialog`、`TagManagerDialog`、`GlobalSettingsDialog`、标签筛选、可执行状态与原因）；信号 `config_changed` / `run_requested` / `stop_requested` |

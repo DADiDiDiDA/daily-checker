@@ -2111,8 +2111,10 @@ class MainWindow(QWidget):
     def _upsert_prog_from_game(self, name: str, folder: str) -> None:
         """把游戏写进自动化程序库：主 exe 自动探测，探测不到就先存目录。"""
         exe = automation.probe_main_exe(folder) if folder else ""
-        automation.upsert_program(self.cfg, name, exe or (folder or ""),
-                                  "", automation.type_of_path(exe or folder or ""))
+        path = exe or (folder or "")
+        args = automation.detect_args_for(path)
+        automation.upsert_program(self.cfg, name, path,
+                                  args, automation.type_of_path(path))
         if hasattr(self, "page_auto"):
             self.page_auto.refresh_programs()
 

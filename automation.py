@@ -283,6 +283,99 @@ def type_of_path(path: str) -> str:
     return "exe"
 
 
+# ---------------------------------------------------------------- 自动读取启动参数（v1.10.2）
+
+def _first_json(path: str):
+    """读 JSON 文件；损坏/缺失返回 None。"""
+    try:
+        import json
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def detect_args_for(path: str) -> str:
+    """按程序路径自动读自动化程序自己的配置，猜出「启动即开工」的参数。
+
+    覆盖（与本机自动化程序一一对应，读不到 / 不认识返回 ""）：
+    - MFAAvalonia（MFAA*/m9a 等）：config/instances 里第一个实例名
+      → --autostart -i "<实例名>" --quit-after-run
+    - MFW-PyQt6（mab 等）：config/configs 里名字带「日常」的配置 id
+      → --config-id <id> --direct-run
+    - BetterGI：目录下有 BetterGI.exe → startOneDragon <第一条一条龙配置名>
+    - March7th Assistant：目录下有 March7th Launcher.exe → daily -e
+    - 一条龙系列（OneDragon-Launcher 等）→ -o -c
+    """
+    path = (path or "").strip()
+    if not path:
+        return ""
+    # 路径指向目录 → 用探测出的主 exe；指向 exe → 用它自己
+    if os.path.isdir(path):
+        path = probe_main_exe(path)
+        if not path:
+            return ""
+    folder = os.path.dirname(path) or "."
+    exe = os.path.basename(path).lower()
+
+    # 1) MFAAvalonia：exe 名含 mfaa / m9a，或有 config/instances
+    if ("mfaa" in exe or "m9a" in exe
+            or os.path.isdir(os.path.join(folder, "config", "instances"))):
+        inst_dir = os.path.join(folder, "config", "instances")
+        if os.path.isdir(inst_dir):
+            for n in sorted(os.listdir(inst_dir)):
+                if not n.lower().endswith(".json"):
+                    continue
+                d = _first_json(os.path.join(inst_dir, n))
+                if isinstance(d, dict):
+                    name = str(d.get("InstanceName") or "").strip()
+                    if name:
+                        return '--autostart -i "%s" --quit-after-run' % name
+        return ""
+
+    # 2) MFW-PyQt6：mab.exe / 有 config/configs
+    if exe.startswith("mab") or os.path.isdir(os.path.join(folder, "config", "configs")):
+        cfg_dir = os.path.join(folder, "config", "configs")
+        if os.path.isdir(cfg_dir):
+            # 优先名字带「日常」的配置
+            daily_id, first_id = "", ""
+            for n in sorted(os.listdir(cfg_dir)):
+                if not n.lower().endswith(".json"):
+                    continue
+                cid = n[:-5]
+                if not first_id:
+                    first_id = cid
+                d = _first_json(os.path.join(cfg_dir, n))
+                if isinstance(d, dict) and "日常" in str(d.get("name") or ""):
+                    daily_id = cid
+                    break
+            cid = daily_id or first_id
+            if cid:
+                return "--config-id %s --direct-run" % cid
+        return ""
+
+    # 3) BetterGI
+    if "bettergi" in exe:
+        name = ""
+        od_dir = os.path.join(folder, "User", "OneDragon")
+        if os.path.isdir(od_dir):
+            for n in sorted(os.listdir(od_dir)):
+                if n.lower().endswith(".json"):
+                    name = n[:-5]
+                    break
+        return "startOneDragon %s" % name if name else "startOneDragon"
+
+    # 4) March7th Assistant（日常实训 + 跑完退出）
+    if "march7th" in exe:
+        return "daily -e"
+
+    # 5) 一条龙系列（绝区零 / 崩坏三旧版等 OneDragon-Launcher）
+    if "onedragon" in exe.replace("-", "").replace("_", "") or "launcher" in exe:
+        return "-o -c"
+
+    return ""
+
+
 # ---------------------------------------------------------------- 自动化通知（v1.10.1）
 
 NOTIFY_TIMINGS = ("always", "done", "failed")   # 都发 / 仅成功 / 仅失败
