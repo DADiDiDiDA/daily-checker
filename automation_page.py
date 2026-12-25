@@ -11,11 +11,12 @@ import os
 import re
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QRectF
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QLabel, QLayout, QLineEdit, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSizePolicy,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from theme import (GLYPH, THEME, card_color, glyph_font, icon_font_family,
                    qc, rgba, scoped, tint)
@@ -68,40 +69,254 @@ def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = Fals
     return lbl
 
 
-def _btn(text: str, primary: bool = False, ghost: bool = False,
-         danger: bool = False) -> QPushButton:
-    b = QPushButton(text)
-    b.setCursor(Qt.PointingHandCursor)
-    b.setFixedHeight(32)
+def _restyle_btn(b: QPushButton) -> None:
+    """按 _btn_role 重设按钮样式（主题切换时统一刷新，避免残留旧配色）。"""
+    role = b.property("_btn_role") or "normal"
     p = THEME.p
-    if primary:
-        b.setStyleSheet(f"QPushButton{{background:{p.accent};color:#FFFFFF;border:none;"
+    if role == "primary":
+        # accent_on 在浅色皮肤是深字、深色皮肤是浅字；避免深色莫奈浅紫底配白字看不清
+        b.setStyleSheet(f"QPushButton{{background:{p.accent};color:{p.accent_on};border:none;"
                         f"border-radius:8px;padding:0 16px;font-weight:600;}}"
-                        f"QPushButton:hover{{background:{rgba(p.accent,0.85)};}}")
-    elif danger:
+                        f"QPushButton:hover{{background:{p.accent_hover};}}"
+                        f"QPushButton:disabled{{background:{rgba(p.text,0.10)};"
+                        f"color:{rgba(p.text_muted,0.75)};}}")
+    elif role == "danger":
         b.setStyleSheet(f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
                         f"border-radius:8px;padding:0 14px;}}"
-                        f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
-    elif ghost:
+                        f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:{p.text};}}"
+                        f"QPushButton:disabled{{color:{rgba(p.text_muted,0.6)};}}")
+    elif role == "ghost":
         b.setStyleSheet(f"QPushButton{{background:transparent;color:{p.text};"
-                        f"border:1px solid {rgba(p.border,0.22)};border-radius:8px;padding:0 14px;}}"
-                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}")
+                        f"border:1px solid {rgba(p.border,0.24)};border-radius:8px;padding:0 14px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}"
+                        f"QPushButton:disabled{{color:{rgba(p.text_muted,0.6)};}}")
     else:
         b.setStyleSheet(f"QPushButton{{background:{rgba(p.text,0.08)};color:{p.text};border:none;"
                         f"border-radius:8px;padding:0 14px;}}"
-                        f"QPushButton:hover{{background:{rgba(p.text,0.13)};}}")
+                        f"QPushButton:hover{{background:{rgba(p.text,0.13)};}}"
+                        f"QPushButton:disabled{{color:{rgba(p.text_muted,0.6)};}}")
+
+
+def _btn(text: str, primary: bool = False, ghost: bool = False,
+         danger: bool = False, height: int = 32) -> QPushButton:
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
+    b.setFixedHeight(height)
+    role = ("primary" if primary else "danger" if danger
+            else "ghost" if ghost else "normal")
+    b.setProperty("_btn_role", role)
+    _restyle_btn(b)
     return b
+
+
+def _restyle_line_edit(e: QLineEdit) -> None:
+    p = THEME.p
+    e.setStyleSheet(f"QLineEdit{{background:{rgba(p.text,0.06)};"
+                    f"border:1px solid {rgba(p.border,0.18)};"
+                    f"border-radius:8px;color:{p.text};padding:0 10px;min-height:32px;}}"
+                    f"QLineEdit:focus{{border-color:{rgba(p.accent,0.62)};}}"
+                    f"QLineEdit:disabled{{color:{rgba(p.text_muted,0.6)};}}")
 
 
 def _line_edit(placeholder: str = "", text: str = "") -> QLineEdit:
     e = QLineEdit(text)
     e.setPlaceholderText(placeholder)
-    p = THEME.p
-    e.setStyleSheet(f"QLineEdit{{background:{rgba(p.text,0.06)};"
-                    f"border:1px solid {rgba(p.border,0.16)};"
-                    f"border-radius:8px;color:{p.text};padding:0 10px;min-height:30px;}}"
-                    f"QLineEdit:focus{{border-color:{rgba(p.accent,0.55)};}}")
+    e.setProperty("_auto_ui", "line_edit")
+    _restyle_line_edit(e)
     return e
+
+
+def _restyle_log_box(w) -> None:
+    p = THEME.p
+    w.setStyleSheet(f"QPlainTextEdit{{background:{rgba(p.text,0.05)};"
+                    f"border:1px solid {rgba(p.border,0.12)};"
+                    f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+
+
+def _restyle_auto_ui(root) -> None:
+    """主题切换后统一刷新自动化页所有内联配色控件。"""
+    retint_subtree(root)
+    for w in root.findChildren(QWidget):
+        if isinstance(w, QPushButton) and w.property("_btn_role"):
+            _restyle_btn(w)
+        elif isinstance(w, QLineEdit) and w.property("_auto_ui") == "line_edit":
+            _restyle_line_edit(w)
+        elif isinstance(w, (_Badge, _IconBtn)):
+            w.refresh_theme()
+        elif w.property("_auto_ui") == "log_box":
+            _restyle_log_box(w)
+        elif w.property("_auto_ui") == "soft_accent":
+            w.setStyleSheet(f"background:{rgba(THEME.p.accent,0.12)};border-radius:6px;")
+        elif w.property("_auto_ui") == "num_chip":
+            active = w.property("_num_active") == "1"
+            w.setStyleSheet(f"background:{rgba(THEME.p.accent if active else THEME.p.text, 0.11)};"
+                            f"border-radius:7px;")
+
+
+# ============================================================ 细腻 UI 基础组件
+
+
+class _Badge(QLabel):
+    """语义胶囊徽标：低饱和软色底 + 对应语义色文字，随主题实时刷新。"""
+
+    def __init__(self, text: str, color_key: str = "accent", parent=None):
+        super().__init__(text, parent)
+        self._color_key = color_key
+        f = QFont("Microsoft YaHei UI")
+        f.setPixelSize(10)
+        f.setWeight(QFont.DemiBold)
+        self.setFont(f)
+        self.setContentsMargins(8, 2, 8, 2)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
+        self.setColorKey(color_key)
+
+    def setColorKey(self, key: str) -> None:
+        self._color_key = key
+        self._sync()
+
+    def _sync(self) -> None:
+        c = getattr(THEME.p, self._color_key, THEME.p.accent)
+        self.setStyleSheet(f"color:{c};background:{rgba(c, 0.14)};"
+                           f"border:1px solid {rgba(c, 0.22)};border-radius:9px;")
+
+    def refresh_theme(self) -> None:
+        self._sync()
+
+
+class _IconBtn(QPushButton):
+    """图标小按钮。字体与 padding 必须写在自身样式表（v1.9.1 UI 硬约束）。"""
+
+    def __init__(self, glyph: str, tip: str, danger: bool = False, parent=None):
+        super().__init__(glyph, parent)
+        self.setFont(glyph_font(10))
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tip)
+        self._danger = danger
+        self.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        p = THEME.p
+        fam = icon_font_family()
+        col = p.danger if self._danger else p.text_muted
+        hbg = rgba(p.danger, 0.16) if self._danger else rgba(p.text, 0.10)
+        hcol = p.danger if self._danger else p.text
+        self.setStyleSheet(f'QPushButton{{background:transparent;border:none;border-radius:6px;'
+                           f'padding:0px;min-height:0px;font-family:"{fam}";'
+                           f'font-size:11px;color:{col};}}'
+                           f'QPushButton:hover{{background:{hbg};color:{hcol};}}')
+
+
+class _SectionCard(QFrame):
+    """分组卡片：实色 card_color 底 + 细描边 + 可选图标标题栏。
+    paintEvent 实时读 THEME.p，主题切换无需逐控件重设样式。
+    """
+
+    def __init__(self, title: str = "", glyph: str = "", subtitle: str = "",
+                 parent=None, pad: int = 14, radius: int | None = None):
+        super().__init__(parent)
+        self._pad = pad
+        self._radius = radius
+        self.setAttribute(Qt.WA_StyledBackground, False)
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(pad, pad, pad, pad)
+        self.lay.setSpacing(10)
+        if title or glyph:
+            head = QHBoxLayout()
+            head.setSpacing(8)
+            if glyph:
+                ico = QLabel(GLYPH.get(glyph, glyph))
+                ico.setFont(glyph_font(10))
+                ico.setFixedSize(22, 22)
+                ico.setAlignment(Qt.AlignCenter)
+                ico.setProperty("_fg_key", "accent")
+                tint(ico, THEME.p.accent)
+                ico.setProperty("_auto_ui", "soft_accent")
+                ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.14)};border-radius:6px;")
+                head.addWidget(ico)
+            self.head_lbl = _label(title, 12, "text", bold=True)
+            head.addWidget(self.head_lbl)
+            if subtitle:
+                head.addWidget(_label(subtitle, 10, "text_muted"))
+            head.addStretch(1)
+            self.head_row = head
+            self.lay.addLayout(head)
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        rad = self._radius if self._radius is not None else p.radius_card
+        path.addRoundedRect(rect, rad, rad)
+        painter.fillPath(path, card_color(p, hover=False))
+        painter.setPen(QPen(qc(p.border, p.border_alpha + 0.06), 1))
+        painter.drawPath(path)
+        painter.end()
+
+
+class _EmptyState(QWidget):
+    """空态卡片：图标圆徽 + 标题 + 说明 + 可选动作按钮。"""
+
+    def __init__(self, glyph: str, title: str, hint: str, parent=None,
+                 action_text: str = "", action_cb=None, alt_text: str = "",
+                 alt_cb=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 28, 24, 28)
+        lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignCenter)
+
+        ico = QLabel(GLYPH.get(glyph, glyph))
+        ico.setFont(glyph_font(20))
+        ico.setFixedSize(48, 48)
+        ico.setAlignment(Qt.AlignCenter)
+        ico.setProperty("_fg_key", "accent")
+        tint(ico, THEME.p.accent)
+        ico.setProperty("_auto_ui", "soft_accent")
+        ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.12)};border-radius:24px;")
+        lay.addWidget(ico, alignment=Qt.AlignCenter)
+        lay.addWidget(_label(title, 14, "text", bold=True), alignment=Qt.AlignCenter)
+        if hint:
+            h = _label(hint, 11, "text_muted", wrap=True)
+            h.setAlignment(Qt.AlignCenter)
+            h.setMaximumWidth(420)
+            lay.addWidget(h, alignment=Qt.AlignCenter)
+        if action_text or alt_text:
+            lay.addSpacing(4)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.setAlignment(Qt.AlignCenter)
+            if action_text:
+                b = _btn(action_text, primary=True)
+                if action_cb:
+                    b.clicked.connect(action_cb)
+                row.addWidget(b)
+            if alt_text:
+                b2 = _btn(alt_text, ghost=True)
+                if alt_cb:
+                    b2.clicked.connect(alt_cb)
+                row.addWidget(b2)
+            lay.addLayout(row)
+
+
+def _field(label_text: str, widget: QWidget, hint: str = "",
+           color_key: str = "text_muted") -> tuple[QWidget, QLabel]:
+    """表单字段封装：标签 + 控件 + 可选灰提示，返回 (容器, 标签) 便于整组显隐。"""
+    holder = QWidget()
+    lay = QVBoxLayout(holder)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(5)
+    lbl = _label(label_text, 11, color_key)
+    lay.addWidget(lbl)
+    if isinstance(widget, QLayout):
+        lay.addLayout(widget)
+    else:
+        lay.addWidget(widget)
+    if hint:
+        lay.addWidget(_label(hint, 10, "text_muted", wrap=True))
+    return holder, lbl
 
 
 # ============================================================ 对话框
@@ -109,10 +324,12 @@ def _line_edit(placeholder: str = "", text: str = "") -> QLineEdit:
 
 class _ChainNameDialog(ThemedDialog):
     def __init__(self, parent, initial: str = "", taken=()):
-        super().__init__(parent, "脚本链名称", 420)
+        super().__init__(parent, "脚本链名称", 440)
         self.taken = {str(t) for t in (taken or ()) if t}
+        card = _SectionCard("起个好记的名字", "edit", pad=14)
         self.edit = _line_edit("如：深夜日常", initial)
-        self.body.addWidget(self.edit)
+        card.lay.addWidget(_field("链名称", self.edit)[0])
+        self.body.addWidget(card)
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
@@ -136,8 +353,10 @@ class _ConfirmDialog(ThemedDialog):
     """自动化页的轻量确认框（与队列页同一交互样式：确定 / 取消）。"""
 
     def __init__(self, parent, title: str, text: str):
-        super().__init__(parent, title, 420)
-        self.body.addWidget(_label(text, 12, "text", wrap=True))
+        super().__init__(parent, title, 440)
+        card = _SectionCard("", pad=14)
+        card.lay.addWidget(_label(text, 12, "text", wrap=True))
+        self.body.addWidget(card)
         self.add_footer(ok_text="确定")
 
 
@@ -145,23 +364,24 @@ class AutomationSettingsDialog(ThemedDialog):
     """定时触发 + 完成后动作（写回 config.json 的 automation 段）。"""
 
     def __init__(self, parent, cfg: dict):
-        super().__init__(parent, "定时与完成后动作", 500)
+        super().__init__(parent, "定时与完成后动作", 540)
         self.cfg = cfg
         a = automation.automation_cfg(cfg)
 
-        self.body.addWidget(_label(
-            "定时触发固定从第一条脚本链的头部开始运行（不受当前选中哪条链影响），"
-            "每天到点只触发一次；当天错过时间的话，之后启动或定时检查仍会补跑一次。"
-            "完成后动作只在该链全部步骤完成后执行。",
-            11, "text_muted", wrap=True))
-
+        # ---- 分组一：定时触发与完成后动作 ----
+        sched_card = _SectionCard("定时触发与完成后动作", "timer",
+                                  "固定从第一条链开始", pad=14)
         srow = QHBoxLayout()
         srow.setSpacing(10)
         self.sw_sched = ToggleSwitch(bool(a.get("schedule_enabled", False)))
         srow.addWidget(self.sw_sched)
         srow.addWidget(_label("每天定时运行第一条脚本链", 12))
         srow.addStretch(1)
-        self.body.addLayout(srow)
+        sched_card.lay.addLayout(srow)
+        sched_card.lay.addWidget(_label(
+            "每天到点只触发一次；当天错过时间，之后启动或定时检查仍会补跑一次。"
+            "完成后动作只在该链全部步骤完成后执行。",
+            10, "text_muted", wrap=True))
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -171,7 +391,7 @@ class AutomationSettingsDialog(ThemedDialog):
         trow.addWidget(self.ed_time)
         trow.addWidget(_label("24 小时制", 10, "text_muted"))
         trow.addStretch(1)
-        self.body.addLayout(trow)
+        sched_card.lay.addLayout(trow)
 
         arow = QHBoxLayout()
         arow.setSpacing(8)
@@ -181,7 +401,7 @@ class AutomationSettingsDialog(ThemedDialog):
             str(a.get("action_done") or "none"), 130)
         arow.addWidget(self.combo_action)
         arow.addStretch(1)
-        self.body.addLayout(arow)
+        sched_card.lay.addLayout(arow)
 
         drow = QHBoxLayout()
         drow.setSpacing(8)
@@ -191,11 +411,11 @@ class AutomationSettingsDialog(ThemedDialog):
         drow.addWidget(self.spin_delay)
         drow.addWidget(_label("延迟期间点「停止」可取消", 10, "text_muted"))
         drow.addStretch(1)
-        self.body.addLayout(drow)
+        sched_card.lay.addLayout(drow)
+        self.body.addWidget(sched_card)
 
-        # ---- 自动化通知（v1.10.1）：独立钉钉配置，与日常检查的钉钉互不影响 ----
-        self.body.addSpacing(6)
-        self.body.addWidget(SettingGroup("自动化通知"))
+        # ---- 分组二：自动化通知（v1.10.1）：独立钉钉配置 ----
+        notify_card = _SectionCard("自动化通知", "notify", "独立于日常检查", pad=14)
         nf = automation.notify_cfg(cfg)
 
         nrow = QHBoxLayout()
@@ -205,7 +425,7 @@ class AutomationSettingsDialog(ThemedDialog):
         nrow.addWidget(self.sw_notify)
         nrow.addWidget(_label("链跑完后发一条通知", 12))
         nrow.addStretch(1)
-        self.body.addLayout(nrow)
+        notify_card.lay.addLayout(nrow)
 
         crow2 = QHBoxLayout()
         crow2.setSpacing(8)
@@ -216,18 +436,17 @@ class AutomationSettingsDialog(ThemedDialog):
             str(nf.get("timing") or "always"), 150)
         crow2.addWidget(self.combo_timing)
         crow2.addStretch(1)
-        self.body.addLayout(crow2)
+        notify_card.lay.addLayout(crow2)
 
-        self.body.addWidget(_label("钉钉 Webhook（独立于日常检查的通知配置）",
-                                   11, "text_muted"))
         self.ed_webhook = _line_edit("https://oapi.dingtalk.com/robot/send?access_token=…",
                                      str(nf.get("webhook") or ""))
-        self.body.addWidget(self.ed_webhook)
+        wf, _ = _field("钉钉 Webhook", self.ed_webhook)
+        notify_card.lay.addWidget(wf)
 
-        self.body.addWidget(_label("加签密钥（机器人开了「加签」才填）", 11, "text_muted"))
         self.ed_secret = _line_edit("SEC 开头的密钥，没开加签留空",
                                     str(nf.get("secret") or ""))
-        self.body.addWidget(self.ed_secret)
+        sf, _ = _field("加签密钥（机器人开了「加签」才填）", self.ed_secret)
+        notify_card.lay.addWidget(sf)
 
         brow = QHBoxLayout()
         brow.setSpacing(8)
@@ -236,7 +455,7 @@ class AutomationSettingsDialog(ThemedDialog):
         brow.addWidget(self.btn_notify_test)
         self.lbl_test = _label("", 10, "text_muted")
         brow.addWidget(self.lbl_test, 1)
-        self.body.addLayout(brow)
+        notify_card.lay.addLayout(brow)
 
         self.sw_win_toast = ToggleSwitch(bool(nf.get("windows_toast", False)))
         wrow = QHBoxLayout()
@@ -244,22 +463,23 @@ class AutomationSettingsDialog(ThemedDialog):
         wrow.addWidget(self.sw_win_toast)
         wrow.addWidget(_label("同时弹 Windows 系统通知（托盘气泡）", 11, "text_muted"))
         wrow.addStretch(1)
-        self.body.addLayout(wrow)
+        notify_card.lay.addLayout(wrow)
 
-        self.body.addWidget(_label(
-            "正文模板（可用变量：%s；结果详情为每步一行）" % " ".join(automation.NOTIFY_VARS),
-            11, "text_muted"))
-        from PySide6.QtWidgets import QPlainTextEdit
         self.ed_template = QPlainTextEdit(automation.notify_cfg(cfg).get("template") or "")
-        self.ed_template.setFixedHeight(92)
+        self.ed_template.setFixedHeight(86)
+        self.ed_template.setProperty("_auto_ui", "log_box")
         tf = QFont("Microsoft YaHei UI")
         tf.setPixelSize(11)
         self.ed_template.setFont(tf)
         tp = THEME.p
         self.ed_template.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(tp.text,0.05)};border:none;"
+            f"QPlainTextEdit{{background:{rgba(tp.text,0.05)};"
+            f"border:1px solid {rgba(tp.border,0.12)};"
             f"border-radius:10px;color:{tp.text};padding:8px;}}")
-        self.body.addWidget(self.ed_template)
+        tf2, _ = _field("正文模板（可用变量：%s；结果详情为每步一行）"
+                        % " ".join(automation.NOTIFY_VARS), self.ed_template)
+        notify_card.lay.addWidget(tf2)
+        self.body.addWidget(notify_card)
 
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
@@ -321,17 +541,17 @@ class AutomationSettingsDialog(ThemedDialog):
 
 
 class StepDialog(ThemedDialog):
-    """新增 / 编辑一步。"""
+    """新增 / 编辑一步（分组表单：基本 / 运行内容 / 判定与超时 / 完成后执行）。"""
 
     def __init__(self, parent, step: automation.ScriptStep | None = None):
-        super().__init__(parent, "编辑步骤" if step else "新增步骤", 580)
+        super().__init__(parent, "编辑步骤" if step else "新增步骤", 620)
         self.step = step or automation.ScriptStep()
         self._post_custom = ""     # 自定义完成后程序的路径（_custom 哨兵对应的真实值）
 
-        self.body.addWidget(_label("名称", 11, "text_muted"))
+        # ---- 组一：基本设置 ----
+        basic_card = _SectionCard("基本设置", "edit", pad=14)
         self.ed_name = _line_edit("如：原神日常", self.step.name)
-        self.body.addWidget(self.ed_name)
-
+        basic_card.lay.addWidget(_field("步骤名称", self.ed_name)[0])
         trow = QHBoxLayout()
         trow.setSpacing(8)
         trow.addWidget(_label("类型", 11, "text_muted"))
@@ -340,10 +560,18 @@ class StepDialog(ThemedDialog):
                                       self.step.type, 130)
         trow.addWidget(self.combo_type)
         trow.addStretch(1)
-        self.body.addLayout(trow)
+        basic_card.lay.addLayout(trow)
+        self.body.addWidget(basic_card)
+
+        # ---- 组二：运行内容（程序配置 / 等待设置 互斥切换）----
+        run_card = _SectionCard("运行内容", "rocket", "按类型切换", pad=14)
+        self.run_prog_wrap = QWidget()
+        rp = QVBoxLayout(self.run_prog_wrap)
+        rp.setContentsMargins(0, 0, 0, 0)
+        rp.setSpacing(10)
 
         self.path_lbl = _label("程序 / 脚本路径", 11, "text_muted")
-        self.body.addWidget(self.path_lbl)
+        rp.addWidget(self.path_lbl)
         self.prow_holder = QWidget()
         prow = QHBoxLayout(self.prow_holder)
         prow.setContentsMargins(0, 0, 0, 0)
@@ -354,38 +582,38 @@ class StepDialog(ThemedDialog):
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)
-        self.body.addWidget(self.prow_holder)
+        rp.addWidget(self.prow_holder)
 
         self.args_lbl = _label("启动参数（可选）", 11, "text_muted")
-        self.body.addWidget(self.args_lbl)
+        rp.addWidget(self.args_lbl)
         self.ed_args = _line_edit("如：--debug", self.step.args)
-        self.body.addWidget(self.ed_args)
+        rp.addWidget(self.ed_args)
 
         self.workdir_lbl = _label("工作目录（留空 = 程序所在目录）", 11, "text_muted")
-        self.body.addWidget(self.workdir_lbl)
+        rp.addWidget(self.workdir_lbl)
         self.ed_workdir = _line_edit("", self.step.workdir)
-        self.body.addWidget(self.ed_workdir)
+        rp.addWidget(self.ed_workdir)
 
         self.interp_wrap = QWidget()
         iw = QVBoxLayout(self.interp_wrap)
         iw.setContentsMargins(0, 0, 0, 0)
-        iw.setSpacing(6)
-        iw.addWidget(_label("解释器（Python 脚本用，留空 = 系统 python）", 11, "text_muted"))
+        iw.setSpacing(5)
         self.ed_interp = _line_edit("python.exe 路径", self.step.interpreter)
-        iw.addWidget(self.ed_interp)
-        self.body.addWidget(self.interp_wrap)
+        iw.addWidget(_field("解释器（Python 脚本用，留空 = 系统 python）",
+                            self.ed_interp)[0])
+        rp.addWidget(self.interp_wrap)
+        run_card.lay.addWidget(self.run_prog_wrap)
 
-        # ---- 等待时间（v1.10.3）：type=wait 专属，替代路径/参数/判定等节段 ----
+        # 等待时间（v1.10.3）：type=wait 专属
         self.wait_wrap = QWidget()
         wl = QVBoxLayout(self.wait_wrap)
         wl.setContentsMargins(0, 0, 0, 0)
-        wl.setSpacing(6)
-        wl.addWidget(_label("等待方式", 11, "text_muted"))
+        wl.setSpacing(8)
         self.combo_wait = ThemedCombo(
             [("minutes", "等待时长"), ("clock", "等到每天时刻")],
             ("clock" if automation.WAIT_CLOCK_RE.match(self.step.args or "")
              else "minutes"), 130)
-        wl.addWidget(self.combo_wait)
+        wl.addWidget(_field("等待方式", self.combo_wait)[0])
         wrow = QHBoxLayout()
         wrow.setSpacing(8)
         self.spin_wait_min = NumberStepper(
@@ -402,10 +630,14 @@ class StepDialog(ThemedDialog):
         wl.addLayout(wrow)
         wl.addWidget(_label("该步骤不启动任何程序：到点（或时长走完）后直接执行下一步。",
                             10, "text_muted", wrap=True))
-        self.body.addWidget(self.wait_wrap)
+        run_card.lay.addWidget(self.wait_wrap)
+        self.body.addWidget(run_card)
 
+        # ---- 组三：完成判定与超时 ----
+        judge_card = _SectionCard("完成判定与超时", "check", pad=14)
+        self.judge_card = judge_card
         self.finish_lbl = _label("完成判定", 11, "text_muted")
-        self.body.addWidget(self.finish_lbl)
+        judge_card.lay.addWidget(self.finish_lbl)
         self.finish_holder = QWidget()
         frow = QHBoxLayout(self.finish_holder)
         frow.setContentsMargins(0, 0, 0, 0)
@@ -421,7 +653,7 @@ class StepDialog(ThemedDialog):
                                         1, 600, 1, " 分钟", 100)
         frow.addWidget(self.spin_fixed)
         frow.addStretch(1)
-        self.body.addWidget(self.finish_holder)
+        judge_card.lay.addWidget(self.finish_holder)
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -431,17 +663,17 @@ class StepDialog(ThemedDialog):
         trow.addWidget(self.spin_timeout)
         trow.addWidget(_label("0 = 不限时；超时强制结束本步并记失败", 10, "text_muted"))
         trow.addStretch(1)
-        self.body.addLayout(trow)
+        judge_card.lay.addLayout(trow)
 
         self.window_lbl = _label("窗口标题关键词（窗口关闭判定 / 清理残留用）", 11, "text_muted")
-        self.body.addWidget(self.window_lbl)
+        judge_card.lay.addWidget(self.window_lbl)
         self.ed_window = _line_edit("如：崩坏：星穹铁道", self.step.window_keyword)
-        self.body.addWidget(self.ed_window)
+        judge_card.lay.addWidget(self.ed_window)
 
         self.proc_lbl = _label("进程名（快捷方式启动时按进程名跟踪，逗号分隔）", 11, "text_muted")
-        self.body.addWidget(self.proc_lbl)
+        judge_card.lay.addWidget(self.proc_lbl)
         self.ed_proc = _line_edit("如：Yuanshen.exe,mihoyo_launcher.exe", self.step.process_name)
-        self.body.addWidget(self.ed_proc)
+        judge_card.lay.addWidget(self.ed_proc)
 
         crow = QHBoxLayout()
         crow.setSpacing(10)
@@ -453,27 +685,28 @@ class StepDialog(ThemedDialog):
         crow.addWidget(self.chk_close)
         crow.addWidget(_label("完成后清理残留窗口/进程", 12))
         crow.addStretch(1)
-        self.body.addLayout(crow)
+        judge_card.lay.addLayout(crow)
+        self.body.addWidget(judge_card)
 
-        # ---- 步骤完成后执行程序（v1.10.0）----
-        self.body.addSpacing(4)
-        self.body.addWidget(_label("步骤完成后执行程序（可选）", 11, "text_muted"))
+        # ---- 组四：步骤完成后执行程序（v1.10.0）----
+        post_card = _SectionCard("步骤完成后执行程序", "link", "可选", pad=14)
         prow = QHBoxLayout()
         prow.setSpacing(8)
-        self.combo_post = ThemedCombo([], "none", 200)
+        self.combo_post = ThemedCombo([], "none", 220)
         prow.addWidget(self.combo_post)
         self.btn_post_pick = _btn("浏览…", ghost=True)
         self.btn_post_pick.setFixedWidth(70)
         self.btn_post_pick.clicked.connect(self._pick_post)
         prow.addWidget(self.btn_post_pick)
         prow.addStretch(1)
-        self.body.addLayout(prow)
+        post_card.lay.addLayout(prow)
         self.ed_post_args = _line_edit("程序参数（可选），如 --minimized",
                                        self.step.post_args)
-        self.body.addWidget(self.ed_post_args)
+        post_card.lay.addWidget(self.ed_post_args)
         self.post_hint = _label("完成后立即启动，不等待也不判定；失败只写日志，不影响链。",
                                 10, "text_muted", wrap=True)
-        self.body.addWidget(self.post_hint)
+        post_card.lay.addWidget(self.post_hint)
+        self.body.addWidget(post_card)
         self._fill_post_combo()
         self.combo_post.changed.connect(lambda _k: self._sync_post())
         self._sync_post()
@@ -497,7 +730,9 @@ class StepDialog(ThemedDialog):
     def _sync_type(self) -> None:
         is_py = self.combo_type.value() == "python"
         is_wait = self.combo_type.value() == "wait"
-        self.interp_wrap.setVisible(is_py)
+        self.interp_wrap.setVisible(is_py and not is_wait)
+        self.run_prog_wrap.setVisible(not is_wait)
+        self.judge_card.setVisible(not is_wait)
         # wait 类型：隐藏路径/参数/工作目录/判定/清理等程序专属节段，显示等待设置
         for w in (self.path_lbl, self.prow_holder, self.args_lbl,
                   self.ed_args, self.workdir_lbl, self.ed_workdir,
@@ -639,7 +874,7 @@ class StepDialog(ThemedDialog):
 
 
 class ChainRow(Card):
-    """脚本链列表里的一行：选中 = 淡强调底 + 左侧竖条，悬停轻微提亮。"""
+    """脚本链列表里的一行：序号徽标 + 名称 + 断点标记；选中 = 淡强调底 + 左侧竖条。"""
 
     picked = Signal(int)
 
@@ -647,12 +882,26 @@ class ChainRow(Card):
         super().__init__(parent, padding=0, hover=True)
         self.index = index
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(44)
+        self.setFixedHeight(46)
         self.clicked.connect(lambda: self.picked.emit(self.index))
         row = QHBoxLayout()
-        row.setContentsMargins(14, 0, 10, 0)
-        row.setSpacing(6)
+        row.setContentsMargins(13, 0, 10, 0)
+        row.setSpacing(8)
         self.lay.addLayout(row)
+        num = QLabel("%02d" % (index + 1))
+        nf = QFont("Microsoft YaHei UI")
+        nf.setPixelSize(10)
+        nf.setWeight(QFont.DemiBold)
+        num.setFont(nf)
+        num.setAlignment(Qt.AlignCenter)
+        num.setFixedSize(24, 24)
+        num.setProperty("_fg_key", "accent" if active else "text_muted")
+        tint(num, THEME.p.accent if active else THEME.p.text_muted)
+        num.setStyleSheet(f"background:{rgba(THEME.p.accent if active else THEME.p.text, 0.11)};"
+                          f"border-radius:7px;")
+        num.setProperty("_auto_ui", "num_chip")
+        num.setProperty("_num_active", "1" if active else "0")
+        row.addWidget(num)
         self.name_lbl = ElideLabel(name)
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(13)
@@ -663,7 +912,7 @@ class ChainRow(Card):
         tint(self.name_lbl, THEME.p.text)
         row.addWidget(self.name_lbl, 1)
         if pending:
-            self.dot = _label("断点", 10, "warning")
+            self.dot = _Badge("断点", "warning")
             row.addWidget(self.dot)
         self._active = active
 
@@ -671,21 +920,19 @@ class ChainRow(Card):
         # 注意：QColor(rgba(...)) 不是合法颜色字符串，会被当成非法 QColor（黑），
         # 必须用 qc() 生成带 alpha 的 QColor，否则选中行整块变纯黑
         p = THEME.p
-        from PySide6.QtGui import QPainter, QPainterPath, QPen
-        from PySide6.QtCore import QRectF
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
         path.addRoundedRect(rect, 10, 10)
         if self._active:
-            painter.fillPath(path, qc(p.accent, 0.17))
-            painter.setPen(QPen(qc(p.accent, 0.45), 1))
+            painter.fillPath(path, qc(p.accent, 0.14))
+            painter.setPen(QPen(qc(p.accent, 0.42), 1))
         elif self._hover:
-            painter.fillPath(path, qc(p.text, 0.085))
+            painter.fillPath(path, qc(p.text, 0.075))
             painter.setPen(QPen(qc(p.border, 0.20), 1))
         else:
-            painter.fillPath(path, qc(p.text, 0.045))
+            painter.fillPath(path, qc(p.text, 0.035))
             painter.setPen(QPen(qc(p.border, 0.10), 1))
         painter.drawPath(path)
         if self._active:
@@ -697,7 +944,7 @@ class ChainRow(Card):
 
 
 class StepCard(Card):
-    """链里的一步：序号 + 名称 + 判定描述 + 启用开关 + 上移/下移/编辑/删除。"""
+    """链里的一步：时间轴圆点 + 类型胶囊 + 名称 + 判定描述 + 状态徽标 + 操作按钮。"""
 
     edited = Signal(int)
     removed = Signal(int)
@@ -713,14 +960,23 @@ class StepCard(Card):
         self._run_detail = run_detail or ""
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(15, 11, 15, 11)
-        body.setSpacing(5)
+        body.setContentsMargins(15, 12, 15, 11)
+        body.setSpacing(6)
         self.lay.addLayout(body)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
-        self.idx_lbl = _label("%02d" % (index + 1), 13, "accent", bold=True)
-        self.idx_lbl.setFixedWidth(22)
+        top.setSpacing(8)
+        self.idx_lbl = QLabel("%02d" % (index + 1))
+        nf = QFont("Microsoft YaHei UI")
+        nf.setPixelSize(11)
+        nf.setWeight(QFont.DemiBold)
+        self.idx_lbl.setFont(nf)
+        self.idx_lbl.setAlignment(Qt.AlignCenter)
+        self.idx_lbl.setFixedSize(26, 26)
+        self.idx_lbl.setProperty("_fg_key", "accent")
+        tint(self.idx_lbl, THEME.p.accent)
+        self.idx_lbl.setProperty("_auto_ui", "soft_accent")
+        self.idx_lbl.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.12)};border-radius:13px;")
         top.addWidget(self.idx_lbl)
         self.name_lbl = ElideLabel("")
         fn = QFont("Microsoft YaHei UI")
@@ -730,11 +986,13 @@ class StepCard(Card):
         self.name_lbl.setProperty("_fg_key", "text")
         tint(self.name_lbl, THEME.p.text)
         top.addWidget(self.name_lbl, 1)
+        self.type_badge = _Badge("", "accent")
+        top.addWidget(self.type_badge)
 
-        self.btn_up = self._mini_btn(GLYPH["chevron_up"], "上移")
-        self.btn_down = self._mini_btn(GLYPH["chevron_down"], "下移")
-        self.btn_edit = self._mini_btn(GLYPH["edit"], "编辑")
-        self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
+        self.btn_up = _IconBtn(GLYPH["chevron_up"], "上移")
+        self.btn_down = _IconBtn(GLYPH["chevron_down"], "下移")
+        self.btn_edit = _IconBtn(GLYPH["edit"], "编辑")
+        self.btn_del = _IconBtn(GLYPH["close"], "删除", danger=True)
         self.btn_up.setEnabled(index > 0)
         self.btn_down.setEnabled(index < total - 1)
         for b in (self.btn_up, self.btn_down, self.btn_edit, self.btn_del):
@@ -750,47 +1008,52 @@ class StepCard(Card):
         top.addWidget(self.sw)
         body.addLayout(top)
 
+        sub = QHBoxLayout()
+        sub.setContentsMargins(34, 0, 0, 0)
+        sub.setSpacing(8)
         self.desc_lbl = _label("", 11, "text_muted", wrap=True)
-        body.addWidget(self.desc_lbl)
+        sub.addWidget(self.desc_lbl, 1)
+        self.state_lbl = _Badge("", "text_muted")
+        self.state_lbl.setVisible(False)
+        sub.addWidget(self.state_lbl)
+        body.addLayout(sub)
         self.post_lbl = _label("", 10, "text_dim", wrap=True)
         self.post_lbl.setProperty("_fg_key", "text_dim")
+        self.post_lbl.setContentsMargins(34, 0, 0, 0)
         self.post_lbl.setVisible(False)
         body.addWidget(self.post_lbl)
-        self.state_lbl = _label("", 10, "text_muted")
-        self.state_lbl.setProperty("_fg_key", "text_muted")
-        body.addWidget(self.state_lbl)
         self.refresh()
         self.set_run_state(self._run_status, self._run_detail)
 
-    def _mini_btn(self, glyph: str, tip: str, danger: bool = False) -> QPushButton:
-        b = QPushButton(glyph)
-        b.setFont(glyph_font(10))
-        b.setFixedSize(26, 26)
-        b.setCursor(Qt.PointingHandCursor)
-        b.setToolTip(tip)
+    def paintEvent(self, e):
+        # 时间轴：左侧竖线 + 卡片实色底（运行状态运行中时淡强调底）
         p = THEME.p
-        # 全局 QSS 的 QWidget{font-family:…} 优先于 setFont()，图标字体必须写在
-        # 控件自己的样式表里，否则 glyph 落回正文字体显示为空白（按钮看不见）
-        fam = icon_font_family()
-        col = p.danger if danger else p.text_muted
-        hbg = rgba(p.danger, 0.14) if danger else rgba(p.text, 0.10)
-        hcol = p.danger if danger else p.text
-        # padding/min-height 必须归零：全局 QSS 的 QPushButton 带 4px 14px 内边距，
-        # 26x26 的按钮内容区会被压成负数，图标字形整块被裁掉（空白不可见）
-        b.setStyleSheet(f'QPushButton{{background:transparent;border:none;border-radius:6px;'
-                        f'padding:0px;min-height:0px;font-family:"{fam}";'
-                        f'font-size:11px;color:{col};}}'
-                        f'QPushButton:hover{{background:{hbg};color:{hcol};}}'
-                        f'QPushButton:disabled{{color:{rgba(p.text_muted, 0.52)};}}')
-        return b
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 10, 10)
+        painter.fillPath(path, card_color(p, hover=False))
+        if self._run_status == "running":
+            painter.fillPath(path, qc(p.accent, 0.09))
+        painter.setPen(QPen(qc(p.border, p.border_alpha + 0.08), 1))
+        painter.drawPath(path)
+        # 序号圆点下方的竖线，串起整条链
+        x = 15 + 13
+        y0 = 12 + 28
+        if self.height() > y0 + 4:
+            painter.setPen(QPen(qc(p.accent, 0.24), 1.5))
+            painter.drawLine(x, y0, x, self.height() - 4)
+        painter.end()
 
     def refresh(self) -> None:
         s = self.step
         self.name_lbl.setText(s.name or ("等待" if s.is_wait()
                                          else os.path.basename(s.path) or "（未命名步骤）"))
         self.name_lbl.setToolTip(s.name or s.path or "")
-        tdesc = automation.TYPE_DESC.get(s.type, s.type)
-        parts = [tdesc]
+        self.type_badge.setText(automation.TYPE_DESC.get(s.type, s.type))
+        self.type_badge.setColorKey("warning" if s.is_wait() else "accent")
+        parts = []
         if s.is_wait():
             parts.append(automation.wait_step_desc(s))
         else:
@@ -829,16 +1092,17 @@ class StepCard(Card):
             view = self._STATE_VIEW.get(status)
             if view is None:
                 self.state_lbl.setVisible(False)
+                self.update()
                 return
             txt, key = view
             if status in ("failed", "timeout") and detail:
                 txt = "%s：%s" % (txt, detail)
             elif status in ("done", "skipped"):
                 txt = "上次运行：" + txt
-        self.state_lbl.setProperty("_fg_key", key)
         self.state_lbl.setText(txt)
-        tint(self.state_lbl, getattr(THEME.p, key, THEME.p.text_muted))
+        self.state_lbl.setColorKey(key)
         self.state_lbl.setVisible(True)
+        self.update()
 
 
 class ProgramRow(Card):
@@ -854,19 +1118,34 @@ class ProgramRow(Card):
         self._expanded = False
         self.setCursor(Qt.PointingHandCursor)
         body = QVBoxLayout()
-        body.setContentsMargins(15, 10, 12, 10)
-        body.setSpacing(4)
+        body.setContentsMargins(14, 11, 12, 11)
+        body.setSpacing(6)
         self.lay.addLayout(body)
+
+        path = str(prog.get("path") or "")
+        args = str(prog.get("args") or "")
+        interp = str(prog.get("interpreter") or "")
+        t = str(prog.get("type") or "exe")
 
         top = QHBoxLayout()
         top.setSpacing(8)
         self.chev_lbl = QLabel(GLYPH["chevron_down"])
-        cf = glyph_font(11)
-        self.chev_lbl.setFont(cf)
+        self.chev_lbl.setFont(glyph_font(10))
         self.chev_lbl.setProperty("_fg_key", "text_muted")
         tint(self.chev_lbl, THEME.p.text_muted)
-        self.chev_lbl.setFixedWidth(16)
+        self.chev_lbl.setFixedWidth(14)
         top.addWidget(self.chev_lbl)
+
+        ico = QLabel(GLYPH["clock"] if t == "wait" else
+                     GLYPH["brush"] if t == "python" else GLYPH["apps"])
+        ico.setFont(glyph_font(9))
+        ico.setFixedSize(24, 24)
+        ico.setAlignment(Qt.AlignCenter)
+        ico.setProperty("_fg_key", "accent")
+        tint(ico, THEME.p.accent)
+        ico.setProperty("_auto_ui", "soft_accent")
+        ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.12)};border-radius:6px;")
+        top.addWidget(ico)
 
         self.name_lbl = ElideLabel(self.prog_name or "（未命名）")
         fn = QFont("Microsoft YaHei UI")
@@ -877,25 +1156,36 @@ class ProgramRow(Card):
         tint(self.name_lbl, THEME.p.text)
         top.addWidget(self.name_lbl, 1)
 
-        t = str(prog.get("type") or "exe")
         tag = {"exe": "程序", "python": "脚本", "bat": "批处理"}.get(t, t)
-        self.type_lbl = _label(tag, 10, "accent")
-        self.type_lbl.setProperty("_fg_key", "accent")
+        self.type_lbl = _Badge(tag, "warning" if t == "wait" else "accent")
         top.addWidget(self.type_lbl)
         body.addLayout(top)
+
+        # 收起态参数摘要：不展开也能一眼看到启动参数
+        if args:
+            sub = QHBoxLayout()
+            sub.setContentsMargins(46, 0, 0, 0)
+            sub.setSpacing(6)
+            sub.addWidget(_label("参数", 10, "text_muted"))
+            arg_lbl = ElideLabel(args)
+            af = QFont("Microsoft YaHei UI")
+            af.setPixelSize(10)
+            arg_lbl.setFont(af)
+            arg_lbl.setProperty("_fg_key", "text_dim")
+            tint(arg_lbl, THEME.p.text_dim)
+            arg_lbl.setToolTip(args)
+            sub.addWidget(arg_lbl, 1)
+            body.addLayout(sub)
 
         # 展开区：完整信息 + 操作按钮（收起时隐藏）
         self.detail_wrap = QWidget()
         dl = QVBoxLayout(self.detail_wrap)
-        dl.setContentsMargins(16, 0, 0, 0)
+        dl.setContentsMargins(46, 2, 0, 0)
         dl.setSpacing(8)
 
-        path = str(prog.get("path") or "")
-        args = str(prog.get("args") or "")
         info = path
         if args:
             info += "  ·  " + args
-        interp = str(prog.get("interpreter") or "")
         if interp:
             info += "  ·  解释器 " + interp
         self.path_lbl = ElideLabel(info)
@@ -912,8 +1202,8 @@ class ProgramRow(Card):
         act = QHBoxLayout()
         act.setSpacing(8)
         act.addStretch(1)
-        self.btn_edit = self._mini_btn(GLYPH["edit"], "编辑")
-        self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
+        self.btn_edit = _IconBtn(GLYPH["edit"], "编辑")
+        self.btn_del = _IconBtn(GLYPH["close"], "删除", danger=True)
         act.addWidget(self.btn_edit)
         act.addWidget(self.btn_del)
         dl.addLayout(act)
@@ -940,33 +1230,11 @@ class ProgramRow(Card):
                 self.detail_wrap.setVisible(self._expanded)
                 self.chev_lbl.setText(GLYPH["chevron_up"] if self._expanded
                                       else GLYPH["chevron_down"])
-                # 展开时行高自适应（layout 激活由父级 scroll 处理）
+                self.update()
         super().mouseReleaseEvent(e)
-
-    def _mini_btn(self, glyph: str, tip: str, danger: bool = False) -> QPushButton:
-        b = QPushButton(glyph)
-        b.setFont(glyph_font(10))
-        b.setFixedSize(26, 26)
-        b.setCursor(Qt.PointingHandCursor)
-        b.setToolTip(tip)
-        p = THEME.p
-        fam = icon_font_family()
-        col = p.danger if danger else p.text_muted
-        hbg = rgba(p.danger, 0.14) if danger else rgba(p.text, 0.10)
-        hcol = p.danger if danger else p.text
-        # 与 StepCard._mini_btn 相同的硬约束：图标字体 + padding:0 必须写在
-        # 控件自身样式表里，否则全局 QSS 覆盖后图标空白/被裁
-        b.setStyleSheet(f'QPushButton{{background:transparent;border:none;border-radius:6px;'
-                        f'padding:0px;min-height:0px;font-family:"{fam}";'
-                        f'font-size:11px;color:{col};}}'
-                        f'QPushButton:hover{{background:{hbg};color:{hcol};}}'
-                        f'QPushButton:disabled{{color:{rgba(p.text_muted, 0.52)};}}')
-        return b
 
     def paintEvent(self, e):
         p = THEME.p
-        from PySide6.QtGui import QPainter, QPainterPath, QPen
-        from PySide6.QtCore import QRectF
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -988,37 +1256,14 @@ class _ProgramDialog(ThemedDialog):
     """手动添加 / 编辑程序库条目。"""
 
     def __init__(self, parent, taken=(), editing: dict | None = None):
-        super().__init__(parent, "编辑程序" if editing else "添加程序", 520)
+        super().__init__(parent, "编辑程序" if editing else "添加程序", 560)
         self.taken = {str(t) for t in (taken or ()) if t}
         editing = editing or {}
 
-        self.body.addWidget(_label("名称", 11, "text_muted"))
+        # ---- 组一：基本信息 ----
+        base_card = _SectionCard("基本信息", "apps", pad=14)
         self.ed_name = _line_edit("如：MAA", str(editing.get("name") or ""))
-        self.body.addWidget(self.ed_name)
-
-        self.body.addWidget(_label("程序 / 脚本路径", 11, "text_muted"))
-        prow = QHBoxLayout()
-        prow.setSpacing(6)
-        self.ed_path = _line_edit("exe / .lnk 快捷方式 / .py / .bat",
-                                  str(editing.get("path") or ""))
-        prow.addWidget(self.ed_path, 1)
-        pick = _btn("浏览…", ghost=True)
-        pick.setFixedWidth(70)
-        pick.clicked.connect(self._pick)
-        prow.addWidget(pick)
-        self.body.addLayout(prow)
-
-        self.body.addWidget(_label("启动参数（可选）", 11, "text_muted"))
-        arow = QHBoxLayout()
-        arow.setSpacing(6)
-        self.ed_args = _line_edit("如：--minimized；留空可点「自动读取」",
-                                  str(editing.get("args") or ""))
-        arow.addWidget(self.ed_args, 1)
-        self.btn_auto_args = _btn("自动读取", ghost=True)
-        self.btn_auto_args.setFixedWidth(80)
-        self.btn_auto_args.clicked.connect(self._auto_args)
-        arow.addWidget(self.btn_auto_args)
-        self.body.addLayout(arow)
+        base_card.lay.addWidget(_field("名称", self.ed_name)[0])
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -1028,19 +1273,50 @@ class _ProgramDialog(ThemedDialog):
             str(editing.get("type") or "exe"), 130)
         trow.addWidget(self.combo_type)
         trow.addStretch(1)
-        self.body.addLayout(trow)
+        base_card.lay.addLayout(trow)
+
+        self.ed_path = _line_edit("exe / .lnk 快捷方式 / .py / .bat",
+                                  str(editing.get("path") or ""))
+        prow = QHBoxLayout()
+        prow.setSpacing(6)
+        prow.addWidget(self.ed_path, 1)
+        pick = _btn("浏览…", ghost=True)
+        pick.setFixedWidth(70)
+        pick.clicked.connect(self._pick)
+        prow.addWidget(pick)
+        fc, _ = _field("程序 / 脚本路径", prow)
+        base_card.lay.addWidget(fc)
 
         # Python 解释器（仅 python 类型显示；空 = 系统 PATH 里的 python.exe）
         self.interp_wrap = QWidget()
         iw = QVBoxLayout(self.interp_wrap)
         iw.setContentsMargins(0, 0, 0, 0)
-        iw.setSpacing(4)
-        iw.addWidget(_label("Python 解释器（留空 = 系统 PATH 里的 python.exe）",
-                            11, "text_muted"))
+        iw.setSpacing(0)
         self.ed_interp = _line_edit("python.exe 完整路径",
                                     str(editing.get("interpreter") or ""))
-        iw.addWidget(self.ed_interp)
-        self.body.addWidget(self.interp_wrap)
+        iw.addWidget(_field("Python 解释器（留空 = 系统 PATH 里的 python.exe）",
+                            self.ed_interp)[0])
+        base_card.lay.addWidget(self.interp_wrap)
+        self.body.addWidget(base_card)
+
+        # ---- 组二：启动参数 ----
+        args_card = _SectionCard("启动参数", "rocket", "可选 · 支持自动读取", pad=14)
+        self.ed_args = _line_edit("如：--minimized；留空可点「自动读取」",
+                                  str(editing.get("args") or ""))
+        arow = QHBoxLayout()
+        arow.setSpacing(6)
+        arow.addWidget(self.ed_args, 1)
+        self.btn_auto_args = _btn("自动读取", ghost=True)
+        self.btn_auto_args.setFixedWidth(86)
+        self.btn_auto_args.clicked.connect(self._auto_args)
+        arow.addWidget(self.btn_auto_args)
+        ac, _ = _field("启动程序的命令行参数", arow)
+        args_card.lay.addWidget(ac)
+        args_card.lay.addWidget(_label(
+            "点「自动读取」识别 MFAAvalonia / MFW / BetterGI / 三月七 / 一条龙等程序的配置，"
+            "自动填出「启动即开工」的参数；浏览选文件时也会尝试自动填入。",
+            10, "text_muted", wrap=True))
+        self.body.addWidget(args_card)
 
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
@@ -1109,7 +1385,7 @@ class _ProgImportDialog(ThemedDialog):
     PAGE_SIZE = 10
 
     def __init__(self, parent, cands):
-        super().__init__(parent, "从游戏列表导入程序", 540)
+        super().__init__(parent, "从游戏列表导入程序", 580)
         self._cands = list(cands)
         self._page = 0
         self._pages = max(1, (len(self._cands) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
@@ -1120,32 +1396,34 @@ class _ProgImportDialog(ThemedDialog):
             11, "text_muted", wrap=True))
 
         if not self._cands:
-            self.body.addWidget(_label(
-                "游戏列表里暂时没有可导入的程序。\n\n"
-                "请先在「游戏列表」页确认游戏目录已填写且存在（目录里有 exe 才能自动探测主程序）。",
-                12, "text_muted", wrap=True))
+            self.body.addWidget(_EmptyState(
+                "folder", "暂时没有可导入的程序",
+                "请先在「游戏列表」页确认游戏目录已填写且存在"
+                "（目录里有 exe 才能自动探测主程序）。"))
         else:
             self.list_holder = QWidget()
             self.list_lay = QVBoxLayout(self.list_holder)
             self.list_lay.setContentsMargins(0, 0, 0, 0)
-            self.list_lay.setSpacing(6)
+            self.list_lay.setSpacing(7)
             self.body.addWidget(self.list_holder)
 
             # 翻页行：全选当前页 | 页码提示 | 上一页/下一页
+            nav_card = _SectionCard("", pad=9)
             nav = QHBoxLayout()
             nav.setSpacing(8)
-            self.btn_page_all = _btn("全选本页", ghost=True)
+            self.btn_page_all = _btn("全选本页", ghost=True, height=28)
             self.btn_page_all.clicked.connect(self._toggle_page)
             nav.addWidget(self.btn_page_all)
             self.lbl_page = _label("", 11, "text_muted")
             nav.addWidget(self.lbl_page, 1)
-            self.btn_prev = _btn("‹ 上一页", ghost=True)
+            self.btn_prev = _btn("‹ 上一页", ghost=True, height=28)
             self.btn_prev.clicked.connect(lambda: self._turn(-1))
             nav.addWidget(self.btn_prev)
-            self.btn_next = _btn("下一页 ›", ghost=True)
+            self.btn_next = _btn("下一页 ›", ghost=True, height=28)
             self.btn_next.clicked.connect(lambda: self._turn(1))
             nav.addWidget(self.btn_next)
-            self.body.addLayout(nav)
+            nav_card.lay.addLayout(nav)
+            self.body.addWidget(nav_card)
 
             self.lbl_hint = _label("", 11, "text_muted")
             self.body.addWidget(self.lbl_hint)
@@ -1166,16 +1444,25 @@ class _ProgImportDialog(ThemedDialog):
                 w.deleteLater()
         for i in self._page_slice():
             g = self._cands[i]
-            row = QWidget()
-            rl = QHBoxLayout(row)
+            row = _SectionCard("", pad=9)
+            rl = QHBoxLayout()
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(10)
             sw = ToggleSwitch(self._checks[i].isChecked() if i in self._checks else True)
             sw.toggled.connect(self._sync)
             self._checks[i] = sw
             rl.addWidget(sw)
+            ico = QLabel(GLYPH["apps"])
+            ico.setFont(glyph_font(9))
+            ico.setFixedSize(22, 22)
+            ico.setAlignment(Qt.AlignCenter)
+            ico.setProperty("_fg_key", "accent")
+            tint(ico, THEME.p.accent)
+            ico.setProperty("_auto_ui", "soft_accent")
+            ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.12)};border-radius:6px;")
+            rl.addWidget(ico)
             colw = QVBoxLayout()
-            colw.setSpacing(1)
+            colw.setSpacing(2)
             colw.addWidget(_label(g.name, 12, "text", bold=True))
             sub = g.exe or "未探测到主 exe（不会被导入）"
             subl = ElideLabel(sub)
@@ -1187,6 +1474,9 @@ class _ProgImportDialog(ThemedDialog):
             tint(subl, THEME.p.text_muted)
             colw.addWidget(subl)
             rl.addLayout(colw, 1)
+            if not g.exe:
+                rl.addWidget(_Badge("无法探测", "warning"))
+            row.lay.addLayout(rl)
             self.list_lay.addWidget(row)
         if len(self._cands) <= self.PAGE_SIZE:
             self.btn_prev.setVisible(False)
@@ -1255,6 +1545,10 @@ class AutomationPage(QWidget):
         self._current_index = 0
         self._cards: list[StepCard] = []
         self._running = False
+        self._btn_resume_wanted = False
+        self._log_collapsed = False
+        self._prog_query = ""
+        self._prog_type = "all"
         self._build_ui()
         self.reload()
         self._load_log_tail()
@@ -1265,7 +1559,7 @@ class AutomationPage(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(10)
 
-        # 顶部分页切换：脚本链 / 程序库（程序库与游戏列表共用一份自动化程序目录）
+        # 顶栏：分页切换 + 上下文说明 + 随分页切换的动作区（不再两页按钮混排）
         self.tab_seg = SegmentedControl([("chains", "脚本链"), ("programs", "程序库")],
                                         "chains")
         self.tab_seg.changed.connect(self._switch_tab)
@@ -1274,15 +1568,34 @@ class AutomationPage(QWidget):
         head_row.addWidget(self.tab_seg)
         head_row.addStretch(1)
         self.lbl_prog_hint = _label(
-            "程序库与「游戏列表」共用：添加游戏时可一并加入这里，也可手动添加任意程序。",
+            "按顺序编排自动化步骤，支持断点续跑与定时触发。",
             11, "text_muted")
         head_row.addWidget(self.lbl_prog_hint, 1)
+        self.head_actions = QHBoxLayout()
+        self.head_actions.setSpacing(8)
+        # 脚本链分页动作
+        self.btn_sched = _btn("定时与完成后动作", ghost=True)
+        self.btn_sched.clicked.connect(self._open_sched)
+        self.head_actions.addWidget(self.btn_sched)
+        self.btn_resume = _btn("从断点继续", ghost=True)
+        self.btn_resume.clicked.connect(self.resume_requested.emit)
+        self.btn_resume.setVisible(False)
+        self.head_actions.addWidget(self.btn_resume)
+        self.btn_run = _btn("▶  运行", primary=True)
+        self.btn_run.clicked.connect(self.run_requested.emit)
+        self.head_actions.addWidget(self.btn_run)
+        self.btn_stop = _btn("■  停止", danger=True)
+        self.btn_stop.clicked.connect(self.stop_requested.emit)
+        self.btn_stop.setVisible(False)
+        self.head_actions.addWidget(self.btn_stop)
+        # 程序库分页动作
         self.btn_prog_add = _btn("＋ 手动添加程序", ghost=True)
         self.btn_prog_add.clicked.connect(self._prog_add)
-        head_row.addWidget(self.btn_prog_add)
+        self.head_actions.addWidget(self.btn_prog_add)
         self.btn_prog_import = _btn("从游戏列表导入…", primary=True)
         self.btn_prog_import.clicked.connect(self._prog_import)
-        head_row.addWidget(self.btn_prog_import)
+        self.head_actions.addWidget(self.btn_prog_import)
+        head_row.addLayout(self.head_actions)
         root.addLayout(head_row)
 
         self.stack = QStackedWidget()
@@ -1298,115 +1611,152 @@ class AutomationPage(QWidget):
         progs_page = QWidget()
         pl = QVBoxLayout(progs_page)
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(8)
+        pl.setSpacing(10)
         self._build_programs_ui(pl)
         self.stack.addWidget(progs_page)
+        self._switch_tab("chains")
 
     def _switch_tab(self, key: str) -> None:
-        self.stack.setCurrentIndex(0 if key == "chains" else 1)
-        if key == "programs":
+        is_chains = key == "chains"
+        self.stack.setCurrentIndex(0 if is_chains else 1)
+        self.lbl_prog_hint.setText(
+            "按顺序编排自动化步骤，支持断点续跑与定时触发。" if is_chains
+            else "程序库与「游戏列表」共用：添加游戏时可一并加入，也可手动添加任意程序。")
+        if is_chains:
+            self.btn_resume.setVisible(self._btn_resume_wanted)
+            self.btn_stop.setVisible(self._running)
+            self.btn_run.setVisible(not self._running)
+            self.btn_sched.setVisible(True)
+        else:
+            for b in (self.btn_sched, self.btn_resume, self.btn_run, self.btn_stop):
+                b.setVisible(False)
+        for b in (self.btn_prog_add, self.btn_prog_import):
+            b.setVisible(not is_chains)
+        if not is_chains:
             self._reload_programs()
 
     # ---------- 结构：脚本链分页 ----------
     def _build_chains_ui(self, outer: QHBoxLayout) -> None:
 
-        # 左：链列表
-        left_w = QWidget()
-        ll = QVBoxLayout(left_w)
-        ll.setContentsMargins(0, 0, 0, 0)
-        ll.setSpacing(8)
-        left_w.setFixedWidth(236)
-        ll.addWidget(SettingGroup("脚本链"))
+        # 左：链列表分组卡
+        left_card = _SectionCard("脚本链", "rocket", parent=None, pad=12)
+        left_card.setFixedWidth(248)
+        self.chain_count_badge = _Badge("0 条", "accent")
+        left_card.head_row.addWidget(self.chain_count_badge)
+
         self.chain_list = QWidget()
         self.chain_lay = QVBoxLayout(self.chain_list)
-        self.chain_lay.setContentsMargins(0, 0, 2, 0)
+        self.chain_lay.setContentsMargins(0, 0, 0, 0)
         self.chain_lay.setSpacing(6)
         self.chain_lay.addStretch(1)
         self.chain_scroll = self._wrap_scroll(self.chain_list)
-        ll.addWidget(self.chain_scroll, 1)
+        left_card.lay.addWidget(self.chain_scroll, 1)
 
         brow = QHBoxLayout()
         brow.setSpacing(6)
-        self.btn_add_chain = _btn("新建链", ghost=True)
+        self.btn_add_chain = _btn("＋ 新建链", primary=True)
         self.btn_add_chain.clicked.connect(self._add_chain)
-        self.btn_rename_chain = _btn("改名", ghost=True)
+        brow.addWidget(self.btn_add_chain, 1)
+        self.btn_rename_chain = _IconBtn(GLYPH["edit"], "重命名当前链")
         self.btn_rename_chain.clicked.connect(self._rename_chain)
-        self.btn_del_chain = _btn("删除链", ghost=True)
+        brow.addWidget(self.btn_rename_chain)
+        self.btn_del_chain = _IconBtn(GLYPH["delete"], "删除当前链", danger=True)
         self.btn_del_chain.clicked.connect(self._del_chain)
-        for b in (self.btn_add_chain, self.btn_rename_chain, self.btn_del_chain):
-            brow.addWidget(b)
-        ll.addLayout(brow)
+        brow.addWidget(self.btn_del_chain)
+        left_card.lay.addLayout(brow)
+        outer.addWidget(left_card)
 
-        # 右：当前链详情
+        # 右：当前链概览 + 步骤时间轴 + 日志
         right_w = QWidget()
         rl = QVBoxLayout(right_w)
         rl.setContentsMargins(0, 0, 0, 0)
-        rl.setSpacing(8)
+        rl.setSpacing(10)
 
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        self.title_lbl = _label("", 15, "text", bold=True)
-        head.addWidget(self.title_lbl, 1)
-        self.btn_sched = _btn("定时与完成后动作", ghost=True)
-        self.btn_sched.clicked.connect(self._open_sched)
-        head.addWidget(self.btn_sched)
-        self.btn_resume = _btn("从断点继续", ghost=True)
-        self.btn_resume.clicked.connect(self.resume_requested.emit)
-        self.btn_resume.setVisible(False)
-        head.addWidget(self.btn_resume)
-        self.btn_run = _btn("▶  运行", primary=True)
-        self.btn_run.clicked.connect(self.run_requested.emit)
-        head.addWidget(self.btn_run)
-        self.btn_stop = _btn("■  停止", danger=True)
-        self.btn_stop.clicked.connect(self.stop_requested.emit)
-        self.btn_stop.setVisible(False)
-        head.addWidget(self.btn_stop)
-        rl.addLayout(head)
+        # 链概览卡
+        info_card = _SectionCard("", pad=14)
+        irow = QHBoxLayout()
+        irow.setSpacing(10)
+        self.title_lbl = _label("", 16, "text", bold=True)
+        irow.addWidget(self.title_lbl, 1)
+        self.summary_lbl = _Badge("", "text_dim")
+        irow.addWidget(self.summary_lbl)
+        info_card.lay.addLayout(irow)
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        self.status_dot = QLabel("●")
+        self.status_dot.setFixedWidth(12)
+        self.status_dot.setProperty("_fg_key", "accent")
+        tint(self.status_dot, THEME.p.accent)
+        srow.addWidget(self.status_dot)
+        self.status_lbl = _label("", 11, "text_muted", wrap=True)
+        srow.addWidget(self.status_lbl, 1)
+        info_card.lay.addLayout(srow)
+        rl.addWidget(info_card)
 
-        self.status_lbl = _label("", 12, "text_muted", wrap=True)
-        rl.addWidget(self.status_lbl)
-
+        # 步骤编排卡
+        steps_card = _SectionCard("步骤编排", "apps", "按顺序执行", pad=14)
         self.steps_holder = QWidget()
         self.steps_lay = QVBoxLayout(self.steps_holder)
         self.steps_lay.setContentsMargins(0, 0, 0, 0)
         self.steps_lay.setSpacing(8)
         self.steps_scroll = self._wrap_scroll(self.steps_holder)
-        rl.addWidget(self.steps_scroll, 1)
-
+        steps_card.lay.addWidget(self.steps_scroll, 1)
         foot = QHBoxLayout()
         foot.setSpacing(8)
         self.btn_add_step = _btn("＋ 添加步骤", ghost=True)
         self.btn_add_step.clicked.connect(self._add_step)
         foot.addWidget(self.btn_add_step)
-        self.summary_lbl = _label("", 11, "text_muted")
-        foot.addWidget(self.summary_lbl, 1)
-        self.btn_log = _btn("打开日志目录", ghost=True)
-        self.btn_log.clicked.connect(self._open_log)
-        foot.addWidget(self.btn_log)
-        rl.addLayout(foot)
+        foot.addStretch(1)
+        self.btn_log_toggle = _btn("收起日志", ghost=True, height=28)
+        self.btn_log_toggle.clicked.connect(self._toggle_log)
+        foot.addWidget(self.btn_log_toggle)
+        steps_card.lay.addLayout(foot)
+        rl.addWidget(steps_card, 1)
 
+        # 日志卡
+        self.log_card = _SectionCard("运行日志", "history", pad=12)
+        self.btn_log = _IconBtn(GLYPH["folder"], "打开日志目录")
+        self.btn_log.clicked.connect(self._open_log)
+        self.log_card.head_row.addWidget(self.btn_log)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(140)
+        self.log_box.setFixedHeight(124)
         self.log_box.setMaximumBlockCount(500)
+        self.log_box.setProperty("_auto_ui", "log_box")
+        _restyle_log_box(self.log_box)
         f = QFont("Consolas")
         f.setPixelSize(11)
         self.log_box.setFont(f)
-        p = THEME.p
-        self.log_box.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
-        rl.addWidget(self.log_box)
+        self.log_card.lay.addWidget(self.log_box)
+        rl.addWidget(self.log_card)
 
-        outer.addWidget(left_w)
         outer.addWidget(right_w, 1)
 
     # ---------- 结构：程序库分页 ----------
     def _build_programs_ui(self, root: QVBoxLayout) -> None:
+        # 筛选工具卡
+        filter_card = _SectionCard("", pad=12)
+        frow = QHBoxLayout()
+        frow.setSpacing(8)
+        self.ed_prog_search = _line_edit("搜索名称 / 路径 / 参数 / 解释器…")
+        self.ed_prog_search.setProperty("_auto_ui", "line_edit")
+        self.ed_prog_search.textChanged.connect(self._on_prog_filter)
+        frow.addWidget(self.ed_prog_search, 1)
+        self.combo_prog_type = ThemedCombo(
+            [("all", "全部类型"), ("exe", "程序/快捷方式"),
+             ("python", "Python 脚本"), ("bat", "批处理")], "all", 130)
+        self.combo_prog_type.changed.connect(self._on_prog_filter)
+        frow.addWidget(self.combo_prog_type)
+        self.btn_prog_clear = _btn("清除筛选", ghost=True, height=32)
+        self.btn_prog_clear.clicked.connect(self._clear_prog_filter)
+        frow.addWidget(self.btn_prog_clear)
+        filter_card.lay.addLayout(frow)
+        root.addWidget(filter_card)
+
         self.prog_list_holder = QWidget()
         self.prog_lay = QVBoxLayout(self.prog_list_holder)
         self.prog_lay.setContentsMargins(0, 0, 2, 0)
-        self.prog_lay.setSpacing(6)
+        self.prog_lay.setSpacing(8)
         self.prog_lay.addStretch(1)
         self.prog_scroll = self._wrap_scroll(self.prog_list_holder)
         root.addWidget(self.prog_scroll, 1)
@@ -1420,6 +1770,25 @@ class AutomationPage(QWidget):
         foot.addWidget(self.btn_prog_log)
         root.addLayout(foot)
 
+    def _on_prog_filter(self, *_args) -> None:
+        self._prog_query = self.ed_prog_search.text().strip().lower()
+        self._prog_type = self.combo_prog_type.value()
+        if self.stack.currentIndex() == 1:
+            self._reload_programs()
+
+    def _clear_prog_filter(self) -> None:
+        self.ed_prog_search.blockSignals(True)
+        self.ed_prog_search.setText("")
+        self.ed_prog_search.blockSignals(False)
+        self.combo_prog_type.set_value("all")
+        self._on_prog_filter()
+
+    def _toggle_log(self) -> None:
+        self._log_collapsed = not self._log_collapsed
+        self.log_box.setVisible(not self._log_collapsed)
+        self.btn_log_toggle.setText("展开日志" if self._log_collapsed else "收起日志")
+        self.log_card.adjustSize()
+
     def _reload_programs(self) -> None:
         while self.prog_lay.count():
             item = self.prog_lay.takeAt(0)
@@ -1427,24 +1796,36 @@ class AutomationPage(QWidget):
             if w is not None:
                 w.hide()
                 w.deleteLater()
-        progs = automation.get_programs(self.cfg)
-        if not progs:
-            tip = _label(
-                "程序库还是空的。\n\n"
-                "点右上角「从游戏列表导入…」把游戏列表里的自动化程序一键加进来"
-                "（自动探测主程序 exe）；或点「＋ 手动添加程序」添加任意程序。\n"
-                "加进来之后，脚本链的每个步骤都能选「步骤完成后执行程序」。",
-                12, "text_muted", wrap=True)
-            self.prog_lay.addWidget(tip)
-        for p in progs:
-            row = ProgramRow(p)
-            row.edited.connect(self._prog_edit)
-            row.deleted.connect(self._prog_delete)
-            self.prog_lay.addWidget(row)
+        all_progs = automation.get_programs(self.cfg)
+        q = self._prog_query
+        t = self._prog_type
+        progs = [p for p in all_progs
+                 if (t == "all" or str(p.get("type") or "exe") == t)
+                 and (not q or q in " ".join(str(p.get(k) or "")
+                                             for k in ("name", "path", "args", "interpreter")).lower())]
+        if not all_progs:
+            self.prog_lay.addWidget(_EmptyState(
+                "apps", "程序库还是空的",
+                "从游戏列表一键导入自动化程序，或手动添加任意程序；"
+                "加入后，脚本链每一步都能选择「步骤完成后执行程序」。",
+                action_text="从游戏列表导入…", action_cb=self._prog_import,
+                alt_text="＋ 手动添加程序", alt_cb=self._prog_add))
+        elif not progs:
+            self.prog_lay.addWidget(_EmptyState(
+                "search", "没有匹配的程序",
+                "换个关键词，或清除类型筛选查看全部 %d 个程序。" % len(all_progs),
+                action_text="清除筛选", action_cb=self._clear_prog_filter))
+        else:
+            for p in progs:
+                row = ProgramRow(p)
+                row.edited.connect(self._prog_edit)
+                row.deleted.connect(self._prog_delete)
+                self.prog_lay.addWidget(row)
         self.prog_lay.addStretch(1)
-        if progs:
+        if all_progs:
             self.prog_count_lbl.setText(
-                "共 %d 个程序 · 步骤完成后可从中选择执行" % len(progs))
+                "显示 %d / %d 个程序 · 步骤完成后可从中选择执行"
+                % (len(progs), len(all_progs)))
         else:
             self.prog_count_lbl.setText("")
 
@@ -1557,6 +1938,7 @@ class AutomationPage(QWidget):
             self._current_index = max(0, min(self._current_index, len(chains) - 1))
         else:
             self._current_index = 0
+        self.chain_count_badge.setText("%d 条" % len(chains))
 
         # 左侧链列表
         while self.chain_lay.count():
@@ -1584,19 +1966,28 @@ class AutomationPage(QWidget):
                 w.hide()
                 w.deleteLater()
         self._cards = []
+        self._btn_resume_wanted = False
         if c is None:
             self.title_lbl.setText("还没有脚本链")
-            self.status_lbl.setText("点左下角「新建链」，再添加自动化程序步骤。")
+            self.status_lbl.setText("")
+            self.status_dot.setProperty("_fg_key", "text_muted")
+            tint(self.status_dot, THEME.p.text_muted)
             self.summary_lbl.setText("")
-            self.btn_resume.setVisible(False)
+            self.summary_lbl.setVisible(False)
+            self.steps_lay.addWidget(_EmptyState(
+                "rocket", "创建第一条脚本链",
+                "把多个自动化程序按顺序串起来，支持断点续跑、定时触发与完成后通知。",
+                action_text="＋ 新建链", action_cb=self._add_chain))
+            self.steps_lay.addStretch(1)
             self._sync_buttons()
             return
         self.title_lbl.setText(str(c.get("name") or "未命名链"))
         steps = c.get("steps") or []
         if not steps:
-            self.steps_lay.addWidget(_label(
-                "这条链还没有步骤。点下方「添加步骤」，按顺序把要依次运行的自动化程序加进来。",
-                12, "text_muted", wrap=True))
+            self.steps_lay.addWidget(_EmptyState(
+                "add", "这条链还没有步骤",
+                "按顺序把要依次运行的自动化程序、脚本或等待时间加进来。",
+                action_text="＋ 添加第一步", action_cb=self._add_step))
         else:
             same_chain = st.get("chain") == c.get("name")
             step_states = (st.get("step_states")
@@ -1616,26 +2007,40 @@ class AutomationPage(QWidget):
         self.steps_lay.addStretch(1)
 
         n_enabled = sum(1 for d in steps if isinstance(d, dict) and d.get("enabled", True))
-        self.summary_lbl.setText("共 %d 步（启用 %d 步）" % (len(steps), n_enabled))
+        if steps:
+            self.summary_lbl.setText("共 %d 步 · 启用 %d 步" % (len(steps), n_enabled))
+            self.summary_lbl.setVisible(True)
+        else:
+            self.summary_lbl.setText("")
+            self.summary_lbl.setVisible(False)
 
         pending = (c.get("name") == pending_chain and pending_idx >= 0
                    and pending_idx < len(steps))
-        self.btn_resume.setVisible(bool(pending) and not self._running)
-        if pending and not self._running:
+        self._btn_resume_wanted = bool(pending) and not self._running
+        if self._running:
+            self.status_dot.setProperty("_fg_key", "accent")
+            tint(self.status_dot, THEME.p.accent)
+        elif pending:
+            self.status_dot.setProperty("_fg_key", "warning")
+            tint(self.status_dot, THEME.p.warning)
             self.status_lbl.setText(
                 "上次运行在步骤 %d「%s」处中断，可点「从断点继续」跳过已完成的步骤。"
                 % (pending_idx + 1,
                    automation.ScriptStep.from_dict(steps[pending_idx]).name or "?"))
-        elif not self._running:
+        else:
+            self.status_dot.setProperty("_fg_key", "success")
+            tint(self.status_dot, THEME.p.success)
             self.status_lbl.setText("就绪：点「运行」按顺序执行这条链，每一步都会写入日志。")
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
         has_chain = bool(self.chains())
-        self.btn_run.setVisible(not self._running)
+        is_chains = self.stack.currentIndex() == 0
+        self.btn_run.setVisible(is_chains and not self._running)
         self.btn_run.setEnabled(has_chain)
         self.btn_sched.setEnabled(not self._running)
-        self.btn_stop.setVisible(self._running)
+        self.btn_stop.setVisible(is_chains and self._running)
+        self.btn_resume.setVisible(is_chains and self._btn_resume_wanted)
         self.btn_add_step.setEnabled(has_chain and not self._running)
         self.btn_add_chain.setEnabled(not self._running)
         self.btn_rename_chain.setEnabled(has_chain and not self._running)
@@ -1799,9 +2204,7 @@ class AutomationPage(QWidget):
         core.open_in_explorer(automation.log.log_dir())
 
     def refresh_theme(self) -> None:
-        retint_subtree(self)
-        p = THEME.p
-        self.log_box.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+        _restyle_auto_ui(self)
         self.reload()
+        if self.stack.currentIndex() == 1:
+            self._reload_programs()
