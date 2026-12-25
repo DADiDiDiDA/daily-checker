@@ -12,18 +12,27 @@ import re
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+                               QScrollArea, QSizePolicy, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
-from theme import (GLYPH, THEME, glyph_font, icon_font_family, qc, rgba,
-                   scoped, tint)
+from theme import (GLYPH, THEME, card_color, glyph_font, icon_font_family,
+                   qc, rgba, scoped, tint)
 from widgets import (Card, ElideLabel, NumberStepper, SegmentedControl,
                      SettingGroup, ThemedCombo, ToggleSwitch, WrapLabel)
 from pages import ThemedDialog, retint_subtree
 
 import automation
 import core
+
+
+def _is_minutes(raw: str) -> bool:
+    """wait 步骤 args 是否为分钟数形态（非 HH:MM）。"""
+    try:
+        return float(raw) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 class TestDingWorkerShim(QThread):
@@ -333,8 +342,11 @@ class StepDialog(ThemedDialog):
         trow.addStretch(1)
         self.body.addLayout(trow)
 
-        self.body.addWidget(_label("程序 / 脚本路径", 11, "text_muted"))
-        prow = QHBoxLayout()
+        self.path_lbl = _label("程序 / 脚本路径", 11, "text_muted")
+        self.body.addWidget(self.path_lbl)
+        self.prow_holder = QWidget()
+        prow = QHBoxLayout(self.prow_holder)
+        prow.setContentsMargins(0, 0, 0, 0)
         prow.setSpacing(6)
         self.ed_path = _line_edit("exe / .lnk 快捷方式 / .py / .bat", self.step.path)
         prow.addWidget(self.ed_path, 1)
@@ -342,13 +354,15 @@ class StepDialog(ThemedDialog):
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)
-        self.body.addLayout(prow)
+        self.body.addWidget(self.prow_holder)
 
-        self.body.addWidget(_label("启动参数（可选）", 11, "text_muted"))
+        self.args_lbl = _label("启动参数（可选）", 11, "text_muted")
+        self.body.addWidget(self.args_lbl)
         self.ed_args = _line_edit("如：--debug", self.step.args)
         self.body.addWidget(self.ed_args)
 
-        self.body.addWidget(_label("工作目录（留空 = 程序所在目录）", 11, "text_muted"))
+        self.workdir_lbl = _label("工作目录（留空 = 程序所在目录）", 11, "text_muted")
+        self.body.addWidget(self.workdir_lbl)
         self.ed_workdir = _line_edit("", self.step.workdir)
         self.body.addWidget(self.ed_workdir)
 
@@ -361,8 +375,40 @@ class StepDialog(ThemedDialog):
         iw.addWidget(self.ed_interp)
         self.body.addWidget(self.interp_wrap)
 
-        self.body.addWidget(_label("完成判定", 11, "text_muted"))
-        frow = QHBoxLayout()
+        # ---- 等待时间（v1.10.3）：type=wait 专属，替代路径/参数/判定等节段 ----
+        self.wait_wrap = QWidget()
+        wl = QVBoxLayout(self.wait_wrap)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.setSpacing(6)
+        wl.addWidget(_label("等待方式", 11, "text_muted"))
+        self.combo_wait = ThemedCombo(
+            [("minutes", "等待时长"), ("clock", "等到每天时刻")],
+            ("clock" if automation.WAIT_CLOCK_RE.match(self.step.args or "")
+             else "minutes"), 130)
+        wl.addWidget(self.combo_wait)
+        wrow = QHBoxLayout()
+        wrow.setSpacing(8)
+        self.spin_wait_min = NumberStepper(
+            max(1, int(float(self.step.args) if _is_minutes(self.step.args) else 30)),
+            1, 1440, 1, " 分钟", 110)
+        wrow.addWidget(self.spin_wait_min)
+        self.ed_wait_clock = _line_edit("HH:MM，如 04:30（已过则等明天）",
+                                        self.step.args
+                                        if automation.WAIT_CLOCK_RE.match(self.step.args or "")
+                                        else "")
+        self.ed_wait_clock.setMaximumWidth(220)
+        wrow.addWidget(self.ed_wait_clock)
+        wrow.addStretch(1)
+        wl.addLayout(wrow)
+        wl.addWidget(_label("该步骤不启动任何程序：到点（或时长走完）后直接执行下一步。",
+                            10, "text_muted", wrap=True))
+        self.body.addWidget(self.wait_wrap)
+
+        self.finish_lbl = _label("完成判定", 11, "text_muted")
+        self.body.addWidget(self.finish_lbl)
+        self.finish_holder = QWidget()
+        frow = QHBoxLayout(self.finish_holder)
+        frow.setContentsMargins(0, 0, 0, 0)
         frow.setSpacing(8)
         self.combo_finish = ThemedCombo(
             [("exit", "进程退出"), ("window", "窗口关闭"), ("log", "日志标记"),
@@ -375,7 +421,7 @@ class StepDialog(ThemedDialog):
                                         1, 600, 1, " 分钟", 100)
         frow.addWidget(self.spin_fixed)
         frow.addStretch(1)
-        self.body.addLayout(frow)
+        self.body.addWidget(self.finish_holder)
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -387,11 +433,13 @@ class StepDialog(ThemedDialog):
         trow.addStretch(1)
         self.body.addLayout(trow)
 
-        self.body.addWidget(_label("窗口标题关键词（窗口关闭判定 / 清理残留用）", 11, "text_muted"))
+        self.window_lbl = _label("窗口标题关键词（窗口关闭判定 / 清理残留用）", 11, "text_muted")
+        self.body.addWidget(self.window_lbl)
         self.ed_window = _line_edit("如：崩坏：星穹铁道", self.step.window_keyword)
         self.body.addWidget(self.ed_window)
 
-        self.body.addWidget(_label("进程名（快捷方式启动时按进程名跟踪，逗号分隔）", 11, "text_muted"))
+        self.proc_lbl = _label("进程名（快捷方式启动时按进程名跟踪，逗号分隔）", 11, "text_muted")
+        self.body.addWidget(self.proc_lbl)
         self.ed_proc = _line_edit("如：Yuanshen.exe,mihoyo_launcher.exe", self.step.process_name)
         self.body.addWidget(self.ed_proc)
 
@@ -430,10 +478,15 @@ class StepDialog(ThemedDialog):
         self.combo_post.changed.connect(lambda _k: self._sync_post())
         self._sync_post()
 
+        self.lbl_err_step = _label("", 11, "danger", wrap=True)
+        self.lbl_err_step.hide()
+        self.body.addWidget(self.lbl_err_step)
+
         self._sync_finish()
         self._sync_type()
         self.combo_finish.changed.connect(lambda _k: self._sync_finish())
         self.combo_type.changed.connect(lambda _k: self._sync_type())
+        self.combo_wait.changed.connect(lambda _k: self._sync_wait_mode())
         self.add_footer()
 
     def _sync_finish(self) -> None:
@@ -442,7 +495,22 @@ class StepDialog(ThemedDialog):
         self.spin_fixed.setVisible(f == "fixed")
 
     def _sync_type(self) -> None:
-        self.interp_wrap.setVisible(self.combo_type.value() == "python")
+        is_py = self.combo_type.value() == "python"
+        is_wait = self.combo_type.value() == "wait"
+        self.interp_wrap.setVisible(is_py)
+        # wait 类型：隐藏路径/参数/工作目录/判定/清理等程序专属节段，显示等待设置
+        for w in (self.path_lbl, self.prow_holder, self.args_lbl,
+                  self.ed_args, self.workdir_lbl, self.ed_workdir,
+                  self.finish_lbl, self.finish_holder, self.window_lbl,
+                  self.ed_window, self.proc_lbl, self.ed_proc):
+            w.setVisible(not is_wait)
+        self.wait_wrap.setVisible(is_wait)
+        self._sync_wait_mode()
+
+    def _sync_wait_mode(self) -> None:
+        by_clock = self.combo_wait.value() == "clock"
+        self.spin_wait_min.setVisible(not by_clock)
+        self.ed_wait_clock.setVisible(by_clock)
 
     # ---- 步骤完成后执行程序 ----
     def _fill_post_combo(self) -> None:
@@ -510,23 +578,39 @@ class StepDialog(ThemedDialog):
                 self.combo_type.set_value("bat")
 
     def accept(self) -> None:
-        path = self.ed_path.text().strip()
-        if not path and not self.ed_name.text().strip():
+        is_wait = self.combo_type.value() == "wait"
+        path = "" if is_wait else self.ed_path.text().strip()
+        if not path and not self.ed_name.text().strip() and not is_wait:
             return          # 名称和路径都空 → 视为取消
         self.step.name = self.ed_name.text().strip()
         self.step.type = self.combo_type.value()
         self.step.path = path
-        self.step.args = self.ed_args.text().strip()
-        self.step.workdir = self.ed_workdir.text().strip()
+        if is_wait:
+            # wait 类型：args 存「分钟数」或「HH:MM」
+            if self.combo_wait.value() == "clock":
+                raw = self.ed_wait_clock.text().strip()
+                m = automation.WAIT_CLOCK_RE.match(raw)
+                if not m or not (0 <= int(m.group(1)) <= 23
+                                 and 0 <= int(m.group(2)) <= 59):
+                    self.lbl_err_step.setText("等待时刻格式应为 HH:MM（0-23 时，0-59 分）")
+                    self.lbl_err_step.show()
+                    return
+                self.step.args = "%02d:%02d" % (int(raw.split(":")[0]),
+                                                int(raw.split(":")[1]))
+            else:
+                self.step.args = str(self.spin_wait_min.value())
+        else:
+            self.step.args = self.ed_args.text().strip()
+        self.step.workdir = "" if is_wait else self.ed_workdir.text().strip()
         self.step.interpreter = self.ed_interp.text().strip()
-        self.step.finish = self.combo_finish.value()
-        self.step.log_marker = self.ed_marker.text().strip()
+        self.step.finish = "fixed" if is_wait else self.combo_finish.value()
+        self.step.log_marker = "" if is_wait else self.ed_marker.text().strip()
         self.step.fixed_minutes = float(self.spin_fixed.value())
         self.step.timeout_minutes = float(self.spin_timeout.value())
-        self.step.window_keyword = self.ed_window.text().strip()
-        self.step.process_name = self.ed_proc.text().strip()
+        self.step.window_keyword = "" if is_wait else self.ed_window.text().strip()
+        self.step.process_name = "" if is_wait else self.ed_proc.text().strip()
         self.step.stop_on_fail = self.chk_stop.isChecked()
-        self.step.close_windows = self.chk_close.isChecked()
+        self.step.close_windows = False if is_wait else self.chk_close.isChecked()
         # 步骤完成后执行程序
         ppath = self._post_path_value()
         self.step.post_path = ppath
@@ -649,7 +733,7 @@ class StepCard(Card):
 
         self.btn_up = self._mini_btn(GLYPH["chevron_up"], "上移")
         self.btn_down = self._mini_btn(GLYPH["chevron_down"], "下移")
-        self.btn_edit = self._mini_btn(GLYPH["save"], "编辑")
+        self.btn_edit = self._mini_btn(GLYPH["edit"], "编辑")
         self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
         self.btn_up.setEnabled(index > 0)
         self.btn_down.setEnabled(index < total - 1)
@@ -702,15 +786,19 @@ class StepCard(Card):
 
     def refresh(self) -> None:
         s = self.step
-        self.name_lbl.setText(s.name or os.path.basename(s.path) or "（未命名步骤）")
+        self.name_lbl.setText(s.name or ("等待" if s.is_wait()
+                                         else os.path.basename(s.path) or "（未命名步骤）"))
         self.name_lbl.setToolTip(s.name or s.path or "")
         tdesc = automation.TYPE_DESC.get(s.type, s.type)
         parts = [tdesc]
-        if s.args:
-            parts.append("参数 " + s.args)
-        parts.append("完成判定：" + s.finish_desc())
-        if s.timeout_minutes > 0:
-            parts.append("超时 %.0f 分钟" % s.timeout_minutes)
+        if s.is_wait():
+            parts.append(automation.wait_step_desc(s))
+        else:
+            if s.args:
+                parts.append("参数 " + s.args)
+            parts.append("完成判定：" + s.finish_desc())
+            if s.timeout_minutes > 0:
+                parts.append("超时 %.0f 分钟" % s.timeout_minutes)
         if not s.enabled:
             parts.append("已停用")
         self.desc_lbl.setText(" · ".join(parts))
@@ -754,7 +842,8 @@ class StepCard(Card):
 
 
 class ProgramRow(Card):
-    """程序库列表里的一行：名称 + 类型 + 路径 + 参数 + 编辑/删除。"""
+    """程序库列表里的一行：收起时显示名称 + 类型 + 展开箭头；点击卡片展开
+    操作区（完整路径/参数/编辑/删除）。卡片用 card_color 实色底，与背景区分。"""
 
     edited = Signal(str)      # 程序名
     deleted = Signal(str)     # 程序名
@@ -762,6 +851,8 @@ class ProgramRow(Card):
     def __init__(self, prog: dict, parent=None):
         super().__init__(parent, padding=0, hover=True)
         self.prog_name = str(prog.get("name") or "")
+        self._expanded = False
+        self.setCursor(Qt.PointingHandCursor)
         body = QVBoxLayout()
         body.setContentsMargins(15, 10, 12, 10)
         body.setSpacing(4)
@@ -769,6 +860,14 @@ class ProgramRow(Card):
 
         top = QHBoxLayout()
         top.setSpacing(8)
+        self.chev_lbl = QLabel(GLYPH["chevron_down"])
+        cf = glyph_font(11)
+        self.chev_lbl.setFont(cf)
+        self.chev_lbl.setProperty("_fg_key", "text_muted")
+        tint(self.chev_lbl, THEME.p.text_muted)
+        self.chev_lbl.setFixedWidth(16)
+        top.addWidget(self.chev_lbl)
+
         self.name_lbl = ElideLabel(self.prog_name or "（未命名）")
         fn = QFont("Microsoft YaHei UI")
         fn.setPixelSize(13)
@@ -783,12 +882,13 @@ class ProgramRow(Card):
         self.type_lbl = _label(tag, 10, "accent")
         self.type_lbl.setProperty("_fg_key", "accent")
         top.addWidget(self.type_lbl)
-
-        self.btn_edit = self._mini_btn(GLYPH["save"], "编辑")
-        self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
-        top.addWidget(self.btn_edit)
-        top.addWidget(self.btn_del)
         body.addLayout(top)
+
+        # 展开区：完整信息 + 操作按钮（收起时隐藏）
+        self.detail_wrap = QWidget()
+        dl = QVBoxLayout(self.detail_wrap)
+        dl.setContentsMargins(16, 0, 0, 0)
+        dl.setSpacing(8)
 
         path = str(prog.get("path") or "")
         args = str(prog.get("args") or "")
@@ -807,10 +907,41 @@ class ProgramRow(Card):
               ("\n解释器：" + interp if interp else "")
         self.path_lbl.setToolTip(tip)
         tint(self.path_lbl, THEME.p.text_muted)
-        body.addWidget(self.path_lbl)
+        dl.addWidget(self.path_lbl)
+
+        act = QHBoxLayout()
+        act.setSpacing(8)
+        act.addStretch(1)
+        self.btn_edit = self._mini_btn(GLYPH["edit"], "编辑")
+        self.btn_del = self._mini_btn(GLYPH["close"], "删除", danger=True)
+        act.addWidget(self.btn_edit)
+        act.addWidget(self.btn_del)
+        dl.addLayout(act)
+        self.detail_wrap.setVisible(False)
+        body.addWidget(self.detail_wrap)
 
         self.btn_edit.clicked.connect(lambda: self.edited.emit(self.prog_name))
         self.btn_del.clicked.connect(lambda: self.deleted.emit(self.prog_name))
+
+    def mouseReleaseEvent(self, e):
+        # 命中操作按钮时不翻转展开态（按钮自己处理点击）
+        if self._hoverable and e.button() == Qt.LeftButton:
+            w = QApplication.widgetAt(e.globalPosition().toPoint())
+            hit_btn = False
+            while w is not None:
+                if w in (self.btn_edit, self.btn_del):
+                    hit_btn = True
+                    break
+                if w is self:
+                    break
+                w = w.parentWidget()
+            if not hit_btn:
+                self._expanded = not self._expanded
+                self.detail_wrap.setVisible(self._expanded)
+                self.chev_lbl.setText(GLYPH["chevron_up"] if self._expanded
+                                      else GLYPH["chevron_down"])
+                # 展开时行高自适应（layout 激活由父级 scroll 处理）
+        super().mouseReleaseEvent(e)
 
     def _mini_btn(self, glyph: str, tip: str, danger: bool = False) -> QPushButton:
         b = QPushButton(glyph)
@@ -841,12 +972,14 @@ class ProgramRow(Card):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
         path.addRoundedRect(rect, 10, 10)
-        if self._hover:
-            painter.fillPath(path, qc(p.text, 0.085))
-            painter.setPen(QPen(qc(p.border, 0.20), 1))
+        # 用全局 card_color（浅色=近白实色，深色=亮于背景的实色），与页面背景区分
+        painter.fillPath(path, card_color(p, hover=self._hover))
+        if self._expanded:
+            painter.setPen(QPen(qc(p.accent, 0.45), 1))
+        elif self._hover:
+            painter.setPen(QPen(qc(p.border, 0.30), 1))
         else:
-            painter.fillPath(path, qc(p.text, 0.045))
-            painter.setPen(QPen(qc(p.border, 0.10), 1))
+            painter.setPen(QPen(qc(p.border, 0.16), 1))
         painter.drawPath(path)
         painter.end()
 

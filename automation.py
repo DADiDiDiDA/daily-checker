@@ -42,8 +42,48 @@ FINISH_DESC = {
     "log": "日志出现标记",
     "fixed": "固定时长",
 }
-TYPE_CHOICES = ("exe", "python", "bat")
-TYPE_DESC = {"exe": "程序/快捷方式", "python": "Python 脚本", "bat": "批处理"}
+TYPE_CHOICES = ("exe", "python", "bat", "wait")
+TYPE_DESC = {"exe": "程序/快捷方式", "python": "Python 脚本", "bat": "批处理",
+             "wait": "等待时间"}
+
+# wait 步骤的 args 形态：<分钟数>（如 "30" = 等 30 分钟）或 "HH:MM"（等到每天该时刻，
+# 已过则等明天的该时刻）
+WAIT_MINUTES_RE = re.compile(r"^\d{1,4}(?:\.\d{1,2})?$")
+WAIT_CLOCK_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def wait_step_desc(step: "ScriptStep") -> str:
+    """wait 步骤的展示文案。"""
+    raw = (step.args or "").strip()
+    if WAIT_CLOCK_RE.match(raw):
+        return "等到每天 %s" % raw
+    try:
+        m = float(raw)
+        if m > 0:
+            return "等待 %g 分钟" % m
+    except ValueError:
+        pass
+    return "等待（未设置时长/时刻）"
+
+
+def wait_step_deadline(step: "ScriptStep", now: float | None = None) -> float:
+    """wait 步骤的目标时间戳：相对时长 = now + 分钟；HH:MM = 今天（过点则明天）该时刻。"""
+    raw = (step.args or "").strip()
+    now = time.time() if now is None else now
+    m = WAIT_CLOCK_RE.match(raw)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            lt = time.localtime(now)
+            target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0,
+                                  0, 0, -1))
+            if target <= now:      # 已过该时刻 → 等明天
+                target += 86400
+            return target
+    try:
+        return now + max(0.0, float(raw)) * 60
+    except ValueError:
+        return now
 
 # ---------------------------------------------------------------- 步骤 / 链模型
 
@@ -102,6 +142,10 @@ class ScriptStep:
             st.finish = "exit"
         return st
 
+    def is_wait(self) -> bool:
+        """等待时间步骤（v1.10.3）：不启动任何程序，只等到点。"""
+        return self.type == "wait"
+
     def to_dict(self) -> dict:
         return {
             "name": self.name, "type": self.type, "path": self.path,
@@ -117,6 +161,8 @@ class ScriptStep:
         }
 
     def finish_desc(self) -> str:
+        if self.is_wait():
+            return wait_step_desc(self)
         if self.finish == "window":
             return f"窗口「{self.window_keyword or '?'}」关闭"
         if self.finish == "log":
@@ -786,8 +832,9 @@ class ChainRunner:
             save_state(st)
             self._event(kind="step", index=i, status="running", detail="")
             log.write("步骤 %d/%d「%s」开始：%s"
-                      % (i + 1, len(steps), step.name or os.path.basename(step.path),
-                         self._cmd_desc(step)))
+                      % (i + 1, len(steps), step.name or
+                         ("等待" if step.is_wait() else os.path.basename(step.path)),
+                         wait_step_desc(step) if step.is_wait() else self._cmd_desc(step)))
             ok, detail = self._run_step(step, i, len(steps))
             if self.cancel.is_set() and not ok:
                 # 被主动停止：该步不记失败，保留为待续跑位置（下次从这里继续）
@@ -888,6 +935,29 @@ class ChainRunner:
         t0 = time.time()
         timeout = max(0.0, step.timeout_minutes) * 60
         cancel_waited = False
+
+        # 等待时间步骤（v1.10.3）：不启动任何程序，到点即完成（支持停止/超时）
+        if step.is_wait():
+            deadline = wait_step_deadline(step)
+            if deadline <= t0:
+                log.write("%s 等待时长/时刻未设置，立即完成" % label, "WARN")
+                return True, "用时 00:00"
+            desc = wait_step_desc(step)
+            lt = time.localtime(deadline)
+            log.write("%s %s，到点 %s"
+                      % (label, desc, time.strftime("%H:%M", lt)))
+            while True:
+                if self.cancel.wait(1.0):
+                    return False, "已取消（断点已保存，可继续）"
+                now = time.time()
+                if now >= deadline:
+                    log.write("%s 已到点，判定完成" % label)
+                    return True, "用时 %02d:%02d" % (int(now - t0) // 60,
+                                                    int(now - t0) % 60)
+                if timeout > 0 and now - t0 > timeout:
+                    log.write("%s 超过时限 %.0f 分钟，强制结束本步"
+                              % (label, timeout / 60), "WARN")
+                    return False, "超时（%.0f 分钟）" % (timeout / 60)
 
         proc = None
         names = self._track_names(step)

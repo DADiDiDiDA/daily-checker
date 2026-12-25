@@ -434,7 +434,15 @@ def card_color(p: Palette, hover: bool = False, alpha_scale: float = 1.0):
         if hover:
             alpha = min(1.0, alpha + 0.02)
         return qc("#FFFFFF", alpha)
-    return qc(p.card_alt if hover else p.card, min(1.0, alpha))
+    c = qc(p.card_alt if hover else p.card, min(1.0, alpha))
+    if not p.dark:
+        # 浅色主题：卡片近白，页底被浅色壁纸提亮后也近白（如 miuix light
+        # 实测 diff 仅 7），会融成一色。叠 4% 文字色做沉降感，保证与背景
+        # 可辨（全皮肤明暗像素 diff≥25），视觉上仍是白色卡片。
+        c = QColor(int(c.red() * 0.96 + QColor(p.text).red() * 0.04),
+                   int(c.green() * 0.96 + QColor(p.text).green() * 0.04),
+                   int(c.blue() * 0.96 + QColor(p.text).blue() * 0.04), c.alpha())
+    return c
 
 
 def _rel_lum(c: QColor) -> float:
@@ -531,6 +539,7 @@ GLYPH = {
     "clock": "\uE823",
     "timer": "\uE916",
     "save": "\uE74E",
+    "edit": "\uE70F",
     "notify": "\uE8BD",
     "rocket": "\uE7E6",
     "chat": "\uE9A1",
