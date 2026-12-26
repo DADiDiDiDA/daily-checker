@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QPushButton,
 import core
 import autostart
 import automation
+import chain_relay
+from relay_dialog import RelayDialog
 import history
 import queue_engine as qe
 from queue_window import QueueExecWindow
@@ -449,7 +451,9 @@ class MainWindow(QWidget):
         shot = os.environ.get("AM_SHOT", "").strip()
         if shot:
             QTimer.singleShot(2600, lambda: self._dev_shot(shot))
-        if self._cli.get("run_queue"):
+        if self._cli.get("run_chain"):
+            QTimer.singleShot(500, self._boot_run_chain)
+        elif self._cli.get("run_queue"):
             seq = list(self._cli.get("sequence") or ["run_queue"])
             tags = list(self._cli.get("tags") or [])
             QTimer.singleShot(500, lambda: self._begin_cli_sequence(seq, tags, self._cli))
@@ -457,8 +461,50 @@ class MainWindow(QWidget):
             QTimer.singleShot(500, lambda: self.start_check(silent=True))
         elif not start_hidden:
             QTimer.singleShot(600, lambda: self.start_check(silent=False))
+            QTimer.singleShot(1200, self._boot_relay_check)
         else:
+            QTimer.singleShot(1200, self._boot_relay_check)
             QTimer.singleShot(4000, lambda: self.start_check(silent=True))
+
+    # ---------- 链级接力（v1.10.6） ----------
+    def _boot_run_chain(self) -> None:
+        """计划任务首次启动：--run-chain <链名> 直接跑指定链。"""
+        name = str(self._cli.get("run_chain") or "").strip()
+        if not name:
+            return
+        chain_relay.clear_flag("", self.cfg)
+        self.start_automation_by_name(name, auto=True)
+
+    def _boot_relay_check(self) -> None:
+        """开机自启检测接力标记：有标记则弹倒计时窗。"""
+        try:
+            if not chain_relay.relay_cfg(self.cfg).get("enabled", True):
+                return
+            nxt = chain_relay.read_flag(self.cfg)
+            if not nxt:
+                return
+            if automation.get_chain(self.cfg, nxt) is None:
+                chain_relay.clear_flag("", self.cfg)
+                automation.log.write("接力标记「%s」对应链不存在，已清除标记" % nxt, "WARN")
+                return
+            self._prompt_relay(nxt)
+        except Exception as e:
+            automation.log.write("接力检测异常：%s" % e, "ERROR")
+
+    def _prompt_relay(self, chain_name: str) -> None:
+        """显示倒计时接力窗；取消或启动后均清除标记。"""
+        seconds = chain_relay.countdown_seconds(self.cfg)
+        dlg = RelayDialog(self, chain_name, seconds)
+        dlg.exec()
+        choice = dlg.choice
+        if choice == "cancel":
+            chain_relay.clear_flag("", self.cfg)
+            automation.log.write("接力已取消：不启动「%s」链，标记已清除" % chain_name, "WARN")
+            self.toast.show_text("已取消启动「%s」链" % chain_name, ok=False)
+            return
+        chain_relay.clear_flag("", self.cfg)
+        automation.log.write("接力确认：倒计时结束/立即启动「%s」链，标记已清除" % chain_name)
+        self.start_automation_by_name(chain_name, auto=True)
 
     # ---------- UI ----------
     def _build_ui(self) -> None:
@@ -964,24 +1010,38 @@ class MainWindow(QWidget):
 
     # ---------- 自动化脚本链 ----------
     def start_automation(self, resume: bool = False, auto: bool = False) -> None:
-        if self.auto_worker is not None and self.auto_worker.isRunning():
-            self.toast.show_text("自动化正在运行中", ok=False)
-            return
         if auto:
             # 定时触发固定跑第一条链（不跟随用户在页面上选中的链，重启后行为一致）
             self.page_auto._current_index = 0
         chain = self.page_auto.current_chain()
-        if chain is None:
-            self._on_nav("automation")
-            self.toast.show_text("还没有脚本链，先在「自动化」页新建一条", ok=False)
+        self.start_automation_by_name(str(chain.get("name") or "") if chain else "",
+                                      resume=resume, auto=auto)
+
+    def start_automation_by_name(self, name: str, resume: bool = False,
+                                 auto: bool = False) -> None:
+        """按链名启动（手动 / 定时 / 计划任务 / 接力共用）。"""
+        if self.auto_worker is not None and self.auto_worker.isRunning():
+            self.toast.show_text("自动化正在运行中", ok=False)
             return
+        chains = self.page_auto.chains()
+        idx = next((i for i, c in enumerate(chains)
+                    if str(c.get("name") or "") == str(name or "")), -1)
+        if idx < 0:
+            if not auto:
+                self._on_nav("automation")
+                self.toast.show_text("未找到脚本链「%s」" % (name or ""), ok=False)
+            else:
+                automation.log.write("触发跳过：未找到脚本链「%s」" % (name or ""), "WARN")
+            return
+        self.page_auto._current_index = idx
+        chain = chains[idx]
         steps = chain.get("steps") or []
         if not steps:
             if not auto:
                 self._on_nav("automation")
                 self.toast.show_text("这条链还没有步骤", ok=False)
             else:
-                automation.log.write("定时触发跳过：第一条链「%s」还没有步骤" % (chain.get("name") or ""), "WARN")
+                automation.log.write("触发跳过：链「%s」还没有步骤" % (chain.get("name") or ""), "WARN")
             return
         if resume:
             st = automation.load_state()
@@ -1042,7 +1102,7 @@ class MainWindow(QWidget):
             self.page_auto.set_status(msg + "。日志：automation_logs/")
             self.toast.show_text(msg)
             self._auto_notify(status, summary)
-            self._auto_post_action()
+            self._auto_post_action(summary)
         elif status == "cancelled":
             msg = "链「%s」已停止，断点已保存，可点「从断点继续」" % name
             self.page_auto.set_status(msg)
@@ -1055,6 +1115,8 @@ class MainWindow(QWidget):
             self.page_auto.set_status(msg)
             self.toast.show_text(msg, ok=False)
             self._auto_notify(status, summary)
+        if self._cli_quit_after and self._cli.get("run_chain"):
+            QTimer.singleShot(300, self.quit_app)
 
     def _auto_notify(self, status: str, summary: dict) -> None:
         """自动化通知（v1.10.1）：独立钉钉配置 + 可选系统通知，按用户选的时机发。"""
@@ -1084,7 +1146,22 @@ class MainWindow(QWidget):
                                        {"done": "成功", "cancelled": "已停止"}.get(status, "失败"))
             self._notify(title, text)
 
-    def _auto_post_action(self) -> None:
+    def _auto_post_action(self, summary: dict | None = None) -> None:
+        """链级「结束后操作」优先；未配置时沿用全局 action_done（兼容旧版）。"""
+        name = str((summary or {}).get("chain") or "")
+        chain = next((c for c in self.page_auto.chains()
+                      if str(c.get("name") or "") == name), None)
+        pa = chain_relay.post_action(chain)
+        if pa["type"] != "none":
+            ok, detail, kind = chain_relay.execute_post_action(chain, self.cfg)
+            automation.log.write("链「%s」结束后操作（%s）：%s" %
+                                 (name, chain_relay.POST_ACTION_DESC[pa["type"]], detail),
+                                 "WARN" if not ok else "INFO")
+            self.toast.show_text(detail, ok=ok)
+            if kind == "next_chain":
+                # 不重启的接力：同样弹倒计时窗，给用户选择是否接着执行
+                self._prompt_relay(pa["next_chain"])
+            return
         act = self.page_auto.automation().get("action_done", "none")
         if act not in ("shutdown", "sleep"):
             return
@@ -1289,6 +1366,11 @@ class MainWindow(QWidget):
         p = payload or {}
         c = dict(p.get("cli") or {})
         req_id = str(p.get("req_id") or "")
+        if c.get("run_chain"):
+            # 计划任务转发：常驻实例直接启动指定链；触发进程立即返回，不等回执
+            chain_relay.clear_flag("", self.cfg)
+            self.start_automation_by_name(str(c.get("run_chain") or ""), auto=True)
+            return
         if c.get("run_queue"):
             seq = list(c.get("sequence") or ["run_queue"])
             if c.get("quit_after"):
@@ -2465,11 +2547,18 @@ def parse_cli(argv: list) -> dict:
     """
     out = {"check": False, "notify": False, "run_queue": False, "quit_after": False,
            "hidden": False, "show": False, "help": False, "tags": [],
-           "sequence": [], "error": ""}
+           "run_chain": "", "sequence": [], "error": ""}
     i = 0
     n = len(argv)
     while i < n:
         low = str(argv[i]).lower()
+        if low == "--run-chain":
+            if i + 1 >= n:
+                out["error"] = "参数 --run-chain 缺少链名"
+                return out
+            out["run_chain"] = str(argv[i + 1])
+            i += 2
+            continue
         if low == "--tag":
             if i + 1 >= n:
                 out["error"] = "参数 --tag 缺少标签名"
@@ -2511,10 +2600,12 @@ def main() -> int:
               "  --notify      检查完成后发送钉钉通知（配合 --check）\n"
               "  --run-queue   运行当前可执行队列（不显示主窗口，只弹执行窗口）\n"
               "  --tag <标签>  只执行同时带该标签的任务（可多次传入 = AND，配合 --run-queue）\n"
-              "  --quit-after  检查/通知完成后自动退出；--run-queue 时跑完关闭执行窗口\n"
+              "  --run-chain <链名>  启动指定的自动化脚本链（计划任务首段入口）\n"
+              "  --quit-after  检查/通知完成后自动退出；--run-chain 时跑完关闭程序\n"
               "  --hidden      后台静默启动，不显示主窗口（别名 --tray / --silent / -t）\n"
               "  --show        把已运行实例的主窗口叫到前台（优先于 --hidden）\n"
               "示例: DailyChecker.exe --check --notify --quit-after --hidden\n"
+              "      DailyChecker.exe --run-chain 01 --quit-after --hidden\n"
               "      DailyChecker.exe --run-queue --tag 后台标签 --quit-after\n"
               "      DailyChecker.exe --show")
         return 0
@@ -2530,7 +2621,10 @@ def main() -> int:
     start_hidden = (parsed["hidden"] and not show)
     cli = {"check": parsed["check"], "notify": parsed["notify"],
            "quit_after": parsed["quit_after"], "run_queue": parsed["run_queue"],
+           "run_chain": parsed["run_chain"],
            "tags": list(parsed["tags"]), "sequence": list(parsed["sequence"])}
+    if cli["run_chain"]:
+        start_hidden = True
     if cli["run_queue"]:
         # --run-queue 不启动主 GUI，只弹执行窗口（带 --check 时主窗口按 --check 规则）
         if not cli["check"] and not show:

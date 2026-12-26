@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.5"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.6"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -126,6 +126,8 @@ config.json[queue]（标签 + 手动列表 + settings）
 | `queue_window.py` | 窗口 | `QueueExecWindow`（独立执行窗口：紧凑槽位 `SlotCard` 单任务单槽 / 双任务分屏、状态徽标、已运行时长、调度日志框、`load_last_run()` 中断态归一、「显示已完成」开关、运行中关窗确认、`refresh_theme()` 全量重刷）；信号 `stop_requested` / `closed` |
 | `pages.py` | 页面 | `DashboardView`（总览，v1.10.5 增「最近检查历史」卡：`set_history()` / `_toggle_history_more()` / `_rebuild_history()`，默认 3 条、可展开 10 条，实时刷新照旧）、`GameListView` / `GamesPage`、`RulesView` / `GameRulesView` / `FolderMapView`（判定规则三子页）、`SettingsPage`、`retint_subtree()` `:46`、全部 `ThemedDialog` |
 | `widgets.py` | 控件 | 与 automate-updater 同源：`NavButton` / `Card` / `Badge` / `Chip` / `GameRow` / `StatTile` / `Toast` / `ToggleSwitch` / `ThemedCombo` / `NumberStepper` / `WrapLabel` / `ElideLabel` / `SuffixMultiSelect` |
+| `chain_relay.py` | 纯逻辑 | 链级接力（v1.10.6）：`FLAG_DIR_DEFAULT` / `COUNTDOWN_DEFAULT=10` / `relay_cfg()` / `flag_dir()` / `countdown_seconds()` / `flag_path()` / `write_flag()`（原子写）/ `read_flag()`（取最新有效标记，损坏内容忽略）/ `clear_flag()` / `pre_action()` / `post_action()`（5 种结束后动作：none/reboot/shutdown/next_chain/next_chain_reboot）/ `pre_action_desc()` / `post_action_desc()` / `power_cmd()` / `run_power_action()` / `execute_post_action()` |
+| `relay_dialog.py` | 窗口 | 重启后接力倒计时窗 `RelayDialog(parent, chain_name, seconds)`（v1.10.6）：大字「N 秒后启动「XX 链」」、进度条、明显「取消接力」与「立即启动」按钮，QTimer 每秒递减，归零自动 `accept()`；`choice = start | cancel | timeout` |
 | `history.py` | 纯逻辑 | 日常检查结果历史（v1.10.5）：`record(result, elapsed)` 原子写 `config/check_history.json`（取消/致命不记，最多 `MAX_RUNS=60` 次）、`load()` 坏文件回退空结构、`recent(n)` 新→旧、`latest_by_game()` 按游戏取最近状态（优先级 异常 > 未完成 > 存疑 > 已完成）、`fmt_elapsed()`；只用于展示，不参与检查判定 |
 | `theme.py` / `backdrop.py` | 主题 / 背景 | 3 套皮肤 × 明暗（6 套调色板）；`THEME` 单例；`tint()` / `flat()` / `scoped()`（无 objectName 时分配唯一 `scoped_<n>`）/ `qc()`（带 alpha 的 QColor，QPainter 专用）；`card_color()`（v1.10.3：浅色主题叠 4% 文字色暗化，防「近白卡片 × 被浅壁纸提亮的页底」融成一色，全 6 组合像素 diff≥25）；`GLYPH["edit"]`=\uE70F 铅笔（≠`save`=\uE74E）；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 青绿渐变 + 白对勾 + 红点角标、右键菜单、悬停提示 |
@@ -651,3 +653,11 @@ python app.py --check            # 命令行跑一轮，不发通知
   注意**不能用字节数估算行数**——短异常行 600 行只有几 KB，字节预检会漏截，
   所以必须无条件读、按真实行数截断（异常是低频事件，全量读开销可忽略）。
 - 细节：`_RUNTIME_KEEP_DAYS = 7` 常量；清理函数返回删除文件数（测试用）。
+
+## v1.10.6 补记：链级接力与 01~04 链导入
+
+- **链级配置**：`config.json` 中每条链新增 `pre_action` / `post_action` 两个 dict；`automation.relay` 段存 `enabled` / `flag_dir` / `countdown_seconds`（默认 10）。`ChainRunner.run()` 在步骤前执行 `pre_action` 等待（可取消，发 `pre_action` 事件），summary 回传 `post_action`；GUI 侧 `_auto_post_action(summary)` 在通知后执行链级结束后操作，CLI 直跑由 `automation.main()` 执行。链级结束后操作优先于全局 `action_done`。
+- **标记与电源**：标记沿用 `D:\Application\Automate\Cache\next_chain_XX.flag`，`read_flag()` 只认内容有效的首行链名，损坏文件直接跳过（不回退文件名，避免误启动）。`execute_post_action()` 中 `reboot` / `shutdown` 先清标记再执行 `shutdown /r|s /f /t 0`；`next_chain` 只写标记；`next_chain_reboot` 写标记并立即重启。
+- **首次入口与自启**：新增 `--run-chain <链名>`，计划任务「启动自动化」改为 `DailyChecker.exe --run-chain 01 --quit-after --hidden`；HKCU Run 自启（`autostart.py`，命令 `--tray`）启动后 `_boot_relay_check()` 检测标记并弹 `RelayDialog`；`_prompt_relay()` 在成功触发或取消时均清标记。`app.py` 的 `start_automation_by_name()` 统一手动/定时/计划任务/接力四条路径。
+- **01~04 导入**：10 个辅助脚本位于 `config/automation_scripts/`，共 53 步；参考链的 5 个重启/闸门脚本由链级配置替代，03 链中段「判断4点」转为 `wait` 步骤（`args="04:00"`, `wait_past="immediate"`）。`ScriptStep.wait_past` 新增（默认 `tomorrow` 兼容旧行为，`immediate` 用于参考链时间闸门；`wait_step_desc` / `wait_step_deadline` 用 `getattr` 兼容旧 stub）。04 链「日常检查」步骤去掉 `--quit-after` 并清空 `process_name`，避免转发给常驻托盘时把自身进程关闭。
+- **验证**：`_test/verify_dc_v19106.py` 81 项全过；旧测试 `v19104` 的「SettingsDialog 分组卡」断言随新增「重启后接力」卡更新为 3；其余 v1.10.5 及更早回归全过。

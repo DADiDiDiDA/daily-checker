@@ -25,6 +25,7 @@ from widgets import (Card, ElideLabel, NumberStepper, SegmentedControl,
 from pages import ThemedDialog, retint_subtree
 
 import automation
+import chain_relay
 import core
 import history
 
@@ -415,6 +416,28 @@ class AutomationSettingsDialog(ThemedDialog):
         sched_card.lay.addLayout(drow)
         self.body.addWidget(sched_card)
 
+        # ---- 分组一·补：重启后接力（v1.10.6）----
+        r = chain_relay.relay_cfg(cfg)
+        relay_card = _SectionCard("重启后接力", "link", "开机自启检测到标记后弹窗", pad=14)
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        crow.addWidget(_label("倒计时", 11, "text_muted"))
+        self.spin_countdown = NumberStepper(
+            chain_relay.countdown_seconds(cfg), chain_relay.COUNTDOWN_MIN,
+            chain_relay.COUNTDOWN_MAX, 1, " 秒", 110)
+        crow.addWidget(self.spin_countdown)
+        crow.addWidget(_label("倒计时内可取消或立即启动", 10, "text_muted"))
+        crow.addStretch(1)
+        relay_card.lay.addLayout(crow)
+        self.ed_flag_dir = _line_edit(
+            chain_relay.FLAG_DIR_DEFAULT, str(r.get("flag_dir") or ""))
+        fw, _ = _field("标记目录", self.ed_flag_dir)
+        relay_card.lay.addWidget(fw)
+        relay_card.lay.addWidget(_label(
+            "各链在「本链设置」里配置结束后操作；重启后由开机自启检测标记并弹倒计时窗。",
+            10, "text_muted", wrap=True))
+        self.body.addWidget(relay_card)
+
         # ---- 分组二：自动化通知（v1.10.1）：独立钉钉配置 ----
         notify_card = _SectionCard("自动化通知", "notify", "独立于日常检查", pad=14)
         nf = automation.notify_cfg(cfg)
@@ -530,6 +553,9 @@ class AutomationSettingsDialog(ThemedDialog):
         a["schedule_time"] = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
         a["action_done"] = self.combo_action.value()
         a["shutdown_delay"] = int(self.spin_delay.value())
+        r = chain_relay.relay_cfg(self.cfg)
+        r["countdown_seconds"] = int(self.spin_countdown.value())
+        r["flag_dir"] = self.ed_flag_dir.text().strip() or chain_relay.FLAG_DIR_DEFAULT
         nf = automation.notify_cfg(self.cfg)
         nf["enabled"] = bool(self.sw_notify.isChecked())
         nf["timing"] = self.combo_timing.value()
@@ -538,6 +564,145 @@ class AutomationSettingsDialog(ThemedDialog):
         nf["windows_toast"] = bool(self.sw_win_toast.isChecked())
         tpl = self.ed_template.toPlainText().strip()
         nf["template"] = tpl or automation.DEFAULT_NOTIFY_TEMPLATE
+        super().accept()
+
+
+class ChainSettingsDialog(ThemedDialog):
+    """单条链的「启动前操作 / 结束后操作」设置（v1.10.6）。"""
+
+    def __init__(self, parent, cfg: dict, chain: dict):
+        super().__init__(parent, "链设置 · 启动前与结束后操作", 560)
+        self.cfg = cfg
+        self.chain = chain
+        self.chain_name = str(chain.get("name") or "")
+        pa = chain_relay.pre_action(chain)
+        po = chain_relay.post_action(chain)
+        r = chain_relay.relay_cfg(cfg)
+
+        # ---- 启动前操作 ----
+        pre_card = _SectionCard("启动前操作", "timer", "执行第一步之前", pad=14)
+        prow = QHBoxLayout()
+        prow.setSpacing(8)
+        prow.addWidget(_label("操作", 11, "text_muted"))
+        self.combo_pre = ThemedCombo(
+            [(t, chain_relay.PRE_ACTION_DESC[t]) for t in chain_relay.PRE_ACTIONS],
+            pa["type"], 160)
+        prow.addWidget(self.combo_pre)
+        prow.addStretch(1)
+        pre_card.lay.addLayout(prow)
+
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        crow.addWidget(_label("等待时刻", 11, "text_muted"))
+        self.ed_clock = _line_edit("HH:MM，如 02:00", pa["clock"] or "02:00")
+        self.ed_clock.setMaximumWidth(130)
+        crow.addWidget(self.ed_clock)
+        crow.addWidget(_label("已过时刻", 11, "text_muted"))
+        self.combo_past = ThemedCombo(
+            [(t, chain_relay.PAST_DESC[t]) for t in chain_relay.PAST_CHOICES],
+            pa["past"], 150)
+        crow.addWidget(self.combo_past)
+        crow.addStretch(1)
+        self.pre_wrap = QWidget()
+        pw = QVBoxLayout(self.pre_wrap)
+        pw.setContentsMargins(0, 0, 0, 0)
+        pw.setSpacing(8)
+        pw.addLayout(crow)
+        pw.addWidget(_label(
+            "等待期间可点「停止」取消；已过时刻选「立即执行」可避免休眠或超时后卡到次日。",
+            10, "text_muted", wrap=True))
+        pre_card.lay.addWidget(self.pre_wrap)
+        self.body.addWidget(pre_card)
+
+        # ---- 结束后操作 ----
+        post_card = _SectionCard("结束后操作", "rocket", "全部步骤完成后", pad=14)
+        arow = QHBoxLayout()
+        arow.setSpacing(8)
+        arow.addWidget(_label("操作", 11, "text_muted"))
+        self.combo_post = ThemedCombo(
+            [(t, chain_relay.POST_ACTION_DESC[t]) for t in chain_relay.POST_ACTIONS],
+            po["type"], 210)
+        arow.addWidget(self.combo_post)
+        arow.addStretch(1)
+        post_card.lay.addLayout(arow)
+
+        self.relay_wrap = QWidget()
+        rw = QVBoxLayout(self.relay_wrap)
+        rw.setContentsMargins(0, 0, 0, 0)
+        rw.setSpacing(8)
+        nrow = QHBoxLayout()
+        nrow.setSpacing(8)
+        nrow.addWidget(_label("下一个链", 11, "text_muted"))
+        others = [str(c.get("name") or "") for c in automation.automation_cfg(cfg)["chains"]
+                  if isinstance(c, dict) and str(c.get("name") or "") != self.chain_name]
+        items = [("", "请选择…")] + [(n, n + " 链") for n in others if n]
+        self.combo_next = ThemedCombo(items, po["next_chain"] if po["next_chain"] in others else "", 170)
+        nrow.addWidget(self.combo_next)
+        nrow.addStretch(1)
+        rw.addLayout(nrow)
+        post_card.lay.addWidget(self.relay_wrap)
+
+        drow = QHBoxLayout()
+        drow.setSpacing(8)
+        drow.addWidget(_label("重启 / 关机延迟", 11, "text_muted"))
+        self.spin_delay = NumberStepper(po["delay"], 0, 300, 1, " 秒", 110)
+        drow.addWidget(self.spin_delay)
+        drow.addStretch(1)
+        post_card.lay.addLayout(drow)
+        post_card.lay.addWidget(_label(
+            "「启动下一个链并重启」会写入 next_chain_XX.flag 并立即重启；重启后程序自启，"
+            "弹倒计时窗显示即将启动的链，可取消。只有成功触发或取消时才会清除标记。",
+            10, "text_muted", wrap=True))
+        self.body.addWidget(post_card)
+
+        # ---- 接力状态提示 ----
+        tip_card = _SectionCard("接力状态", "link", pad=12)
+        tip_card.lay.addWidget(_label(
+            "倒计时 %d 秒 · 标记目录 %s" % (chain_relay.countdown_seconds(cfg),
+                                            chain_relay.flag_dir(cfg)),
+            10, "text_muted", wrap=True))
+        import autostart
+        on = autostart.is_enabled()
+        tip_card.lay.addWidget(_label(
+            ("开机自启：已开启（重启后会自动检测标记并弹窗）" if on else
+             "开机自启：未开启！请在「设置」中开启开机自启，否则重启后不会弹接力窗"),
+            10, "success" if on else "danger", wrap=True))
+        self.body.addWidget(tip_card)
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.lbl_err.hide()
+        self.body.addWidget(self.lbl_err)
+
+        self.combo_pre.changed.connect(lambda _k: self._sync())
+        self.combo_post.changed.connect(lambda _k: self._sync())
+        self._sync()
+        self.add_footer()
+
+    def _sync(self) -> None:
+        self.pre_wrap.setVisible(self.combo_pre.value() == "wait_clock")
+        t = self.combo_post.value()
+        self.relay_wrap.setVisible(t in ("next_chain", "next_chain_reboot"))
+
+    def accept(self) -> None:
+        pa_type = self.combo_pre.value()
+        clock = self.ed_clock.text().strip()
+        if pa_type == "wait_clock":
+            m = chain_relay.CLOCK_RE.match(clock)
+            if not m or not (0 <= int(m.group(1)) <= 23 and 0 <= int(m.group(2)) <= 59):
+                self.lbl_err.setText("等待时刻应为 HH:MM（0-23 时，0-59 分）")
+                self.lbl_err.show()
+                return
+            clock = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
+        po_type = self.combo_post.value()
+        nxt = self.combo_next.value() if po_type in ("next_chain", "next_chain_reboot") else ""
+        if po_type in ("next_chain", "next_chain_reboot") and not nxt:
+            self.lbl_err.setText("请选择「下一个链」")
+            self.lbl_err.show()
+            return
+        self.chain["pre_action"] = {"type": pa_type, "clock": clock,
+                                    "past": self.combo_past.value()}
+        self.chain["post_action"] = {"type": po_type, "next_chain": nxt,
+                                     "delay": int(self.spin_delay.value())}
         super().accept()
 
 
@@ -629,6 +794,15 @@ class StepDialog(ThemedDialog):
         wrow.addWidget(self.ed_wait_clock)
         wrow.addStretch(1)
         wl.addLayout(wrow)
+        prow2 = QHBoxLayout()
+        prow2.setSpacing(8)
+        prow2.addWidget(_label("已过时刻", 11, "text_muted"))
+        self.combo_wait_past = ThemedCombo(
+            [(t, chain_relay.PAST_DESC[t]) for t in chain_relay.PAST_CHOICES],
+            self.step.wait_past, 150)
+        prow2.addWidget(self.combo_wait_past)
+        prow2.addStretch(1)
+        wl.addLayout(prow2)
         wl.addWidget(_label("该步骤不启动任何程序：到点（或时长走完）后直接执行下一步。",
                             10, "text_muted", wrap=True))
         run_card.lay.addWidget(self.wait_wrap)
@@ -747,6 +921,7 @@ class StepDialog(ThemedDialog):
         by_clock = self.combo_wait.value() == "clock"
         self.spin_wait_min.setVisible(not by_clock)
         self.ed_wait_clock.setVisible(by_clock)
+        self.combo_wait_past.setVisible(by_clock)
 
     # ---- 步骤完成后执行程序 ----
     def _fill_post_combo(self) -> None:
@@ -835,6 +1010,7 @@ class StepDialog(ThemedDialog):
                                                 int(raw.split(":")[1]))
             else:
                 self.step.args = str(self.spin_wait_min.value())
+            self.step.wait_past = self.combo_wait_past.value()
         else:
             self.step.args = self.ed_args.text().strip()
         self.step.workdir = "" if is_wait else self.ed_workdir.text().strip()
@@ -1631,6 +1807,9 @@ class AutomationPage(QWidget):
         self.head_actions = QHBoxLayout()
         self.head_actions.setSpacing(8)
         # 脚本链分页动作
+        self.btn_chain_settings = _btn("本链设置", ghost=True)
+        self.btn_chain_settings.clicked.connect(self._open_chain_settings)
+        self.head_actions.addWidget(self.btn_chain_settings)
         self.btn_sched = _btn("定时与完成后动作", ghost=True)
         self.btn_sched.clicked.connect(self._open_sched)
         self.head_actions.addWidget(self.btn_sched)
@@ -1684,8 +1863,10 @@ class AutomationPage(QWidget):
             self.btn_stop.setVisible(self._running)
             self.btn_run.setVisible(not self._running)
             self.btn_sched.setVisible(True)
+            self.btn_chain_settings.setVisible(True)
         else:
-            for b in (self.btn_sched, self.btn_resume, self.btn_run, self.btn_stop):
+            for b in (self.btn_sched, self.btn_resume, self.btn_run,
+                      self.btn_stop, self.btn_chain_settings):
                 b.setVisible(False)
         for b in (self.btn_prog_add, self.btn_prog_import):
             b.setVisible(not is_chains)
@@ -1748,6 +1929,9 @@ class AutomationPage(QWidget):
         self.status_lbl = _label("", 11, "text_muted", wrap=True)
         srow.addWidget(self.status_lbl, 1)
         info_card.lay.addLayout(srow)
+        self.relay_lbl = _label("", 10, "text_dim", wrap=True)
+        self.relay_lbl.setProperty("_fg_key", "text_dim")
+        info_card.lay.addWidget(self.relay_lbl)
         rl.addWidget(info_card)
 
         # 步骤编排卡
@@ -2051,6 +2235,7 @@ class AutomationPage(QWidget):
         if c is None:
             self.title_lbl.setText("还没有脚本链")
             self.status_lbl.setText("")
+            self.relay_lbl.setText("")
             self.status_dot.setProperty("_fg_key", "text_muted")
             tint(self.status_dot, THEME.p.text_muted)
             self.summary_lbl.setText("")
@@ -2063,6 +2248,9 @@ class AutomationPage(QWidget):
             self._sync_buttons()
             return
         self.title_lbl.setText(str(c.get("name") or "未命名链"))
+        self.relay_lbl.setText("启动前：%s   ｜   结束后：%s"
+                               % (chain_relay.pre_action_desc(c),
+                                  chain_relay.post_action_desc(c)))
         steps = c.get("steps") or []
         if not steps:
             self.steps_lay.addWidget(_EmptyState(
@@ -2120,6 +2308,7 @@ class AutomationPage(QWidget):
         self.btn_run.setVisible(is_chains and not self._running)
         self.btn_run.setEnabled(has_chain)
         self.btn_sched.setEnabled(not self._running)
+        self.btn_chain_settings.setEnabled(has_chain and not self._running)
         self.btn_stop.setVisible(is_chains and self._running)
         self.btn_resume.setVisible(is_chains and self._btn_resume_wanted)
         self.btn_add_step.setEnabled(has_chain and not self._running)
@@ -2181,7 +2370,18 @@ class AutomationPage(QWidget):
         self.save()
         self.reload()
 
-    # ---------- 定时 / 完成后动作 ----------
+    # ---------- 链级设置 / 定时 ----------
+    def _open_chain_settings(self) -> None:
+        if self._running:
+            return
+        c = self.current_chain()
+        if c is None:
+            return
+        dlg = ChainSettingsDialog(self.window(), self.cfg, c)
+        if dlg.exec():
+            self.save()
+            self.reload()
+
     def _open_sched(self) -> None:
         if self._running:
             return

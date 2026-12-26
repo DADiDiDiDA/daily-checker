@@ -28,6 +28,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+import chain_relay
 import core
 
 CREATE_NO_WINDOW = 0x08000000
@@ -56,7 +57,8 @@ def wait_step_desc(step: "ScriptStep") -> str:
     """wait 步骤的展示文案。"""
     raw = (step.args or "").strip()
     if WAIT_CLOCK_RE.match(raw):
-        return "等到每天 %s" % raw
+        suffix = "（过点即执行）" if getattr(step, "wait_past", "tomorrow") == "immediate" else ""
+        return "等到每天 %s%s" % (raw, suffix)
     try:
         m = float(raw)
         if m > 0:
@@ -67,7 +69,11 @@ def wait_step_desc(step: "ScriptStep") -> str:
 
 
 def wait_step_deadline(step: "ScriptStep", now: float | None = None) -> float:
-    """wait 步骤的目标时间戳：相对时长 = now + 分钟；HH:MM = 今天（过点则明天）该时刻。"""
+    """wait 步骤的目标时间戳：相对时长 = now + 分钟；HH:MM = 今天该时刻。
+
+    wait_past="immediate"：已过该时刻立即完成（参考 ScriptChainer 时间闸门语义）；
+    wait_past="tomorrow"（默认）：已过则等明天同一时刻。
+    """
     raw = (step.args or "").strip()
     now = time.time() if now is None else now
     m = WAIT_CLOCK_RE.match(raw)
@@ -77,7 +83,9 @@ def wait_step_deadline(step: "ScriptStep", now: float | None = None) -> float:
             lt = time.localtime(now)
             target = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0,
                                   0, 0, -1))
-            if target <= now:      # 已过该时刻 → 等明天
+            if target <= now:
+                if getattr(step, "wait_past", "tomorrow") == "immediate":
+                    return now
                 target += 86400
             return target
     try:
@@ -105,6 +113,7 @@ class ScriptStep:
     log_marker: str = ""         # log 判定：完成标记字符串
     fixed_minutes: float = 10.0  # fixed 判定：固定等待分钟数
     timeout_minutes: float = 0.0  # 0 = 不限时
+    wait_past: str = "tomorrow"  # wait=HH:MM 已过时刻：tomorrow | immediate
     enabled: bool = True
     stop_on_fail: bool = True    # 失败时中断整条链
     close_windows: bool = False  # 完成后按窗口标题/进程树清理残留
@@ -130,6 +139,9 @@ class ScriptStep:
                 setattr(st, f, float(d.get(f) or 0))
             except (TypeError, ValueError):
                 setattr(st, f, 10.0 if f == "fixed_minutes" else 0.0)
+        st.wait_past = str(d.get("wait_past") or "tomorrow").strip()
+        if st.wait_past not in chain_relay.PAST_CHOICES:
+            st.wait_past = "tomorrow"
         st.enabled = bool(d.get("enabled", True))
         st.stop_on_fail = bool(d.get("stop_on_fail", True))
         st.close_windows = bool(d.get("close_windows", False))
@@ -154,7 +166,8 @@ class ScriptStep:
             "window_keyword": self.window_keyword,
             "process_name": self.process_name, "log_file": self.log_file,
             "log_marker": self.log_marker, "fixed_minutes": self.fixed_minutes,
-            "timeout_minutes": self.timeout_minutes, "enabled": self.enabled,
+            "timeout_minutes": self.timeout_minutes, "wait_past": self.wait_past,
+            "enabled": self.enabled,
             "stop_on_fail": self.stop_on_fail, "close_windows": self.close_windows,
             "post_type": self.post_type, "post_path": self.post_path,
             "post_args": self.post_args, "post_name": self.post_name,
@@ -184,6 +197,7 @@ def automation_cfg(cfg: dict) -> dict:
     a.setdefault("shutdown_delay", 60)
     a.setdefault("schedule_enabled", False)
     a.setdefault("schedule_time", "02:00")
+    chain_relay.relay_cfg(a)
     return a
 
 
@@ -889,6 +903,28 @@ class ChainRunner:
         save_state(st)
         self._event(kind="chain", status="running", name=name)
 
+        # 链级「启动前操作」（v1.10.6）：等待到指定时刻后再执行第一步
+        pa = chain_relay.pre_action(self.chain)
+        if pa["type"] == "wait_clock" and pa["clock"]:
+            pre_step = ScriptStep(name="启动前等待", type="wait", args=pa["clock"],
+                                  wait_past=pa["past"])
+            deadline = wait_step_deadline(pre_step)
+            desc = pre_step.finish_desc()
+            log.write("链「%s」%s：%s" % (name, chain_relay.pre_action_desc(self.chain), desc))
+            self._event(kind="pre_action", status="waiting", detail=desc)
+            while True:
+                if self.cancel.wait(1.0):
+                    log.write("链「%s」启动前等待被取消" % name, "WARN")
+                    self._event(kind="chain", status="cancelled", name=name)
+                    return {"chain": name, "status": "cancelled",
+                            "elapsed": int(time.time() - t0), "results": [],
+                            "log_file": log.today_file(), "resumed_from": 1,
+                            "post_action": chain_relay.post_action(self.chain)}
+                if time.time() >= deadline:
+                    log.write("链「%s」启动前等待已到点，开始执行" % name)
+                    self._event(kind="pre_action", status="done", detail="已到点")
+                    break
+
         results = []
         failed = False
         cancelled = False
@@ -954,7 +990,8 @@ class ChainRunner:
         self._event(kind="chain", status=status, name=name)
         return {"chain": name, "status": status, "elapsed": elapsed,
                 "results": results, "log_file": log.today_file(),
-                "resumed_from": start_idx + 1}
+                "resumed_from": start_idx + 1,
+                "post_action": chain_relay.post_action(self.chain)}
 
     # ---- 内部 ----
     def _cmd_desc(self, step: ScriptStep) -> str:
@@ -1006,9 +1043,14 @@ class ChainRunner:
 
         # 等待时间步骤（v1.10.3）：不启动任何程序，到点即完成（支持停止/超时）
         if step.is_wait():
-            deadline = wait_step_deadline(step)
+            deadline = wait_step_deadline(step, now=t0)
             if deadline <= t0:
-                log.write("%s 等待时长/时刻未设置，立即完成" % label, "WARN")
+                if (WAIT_CLOCK_RE.match((step.args or "").strip())
+                        and step.wait_past == "immediate"):
+                    log.write("%s 已过 %s，按「过点即执行」立即完成"
+                              % (label, (step.args or "").strip()))
+                else:
+                    log.write("%s 等待时长/时刻未设置，立即完成" % label, "WARN")
                 return True, "用时 00:00"
             desc = wait_step_desc(step)
             lt = time.localtime(deadline)
@@ -1262,6 +1304,10 @@ def main(argv: list[str]) -> int:
     runner = ChainRunner(chain, cancel, resume=args.resume)
     summary = runner.run()
     print("结束：%s" % summary["status"])
+    if summary["status"] == "done":
+        ok, detail, kind = chain_relay.execute_post_action(chain, cfg)
+        if kind != "none":
+            print("结束后操作：%s" % detail)
     return 0 if summary["status"] == "done" else 1
 
 
