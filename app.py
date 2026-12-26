@@ -29,6 +29,8 @@ import history
 import queue_engine as qe
 from queue_window import QueueExecWindow
 from automation_page import AutomationPage
+from programs_page import ProgramsPage
+from automation_log_page import AutomationLogPage
 from queue_page import QueuePage
 from backdrop import BACKDROP
 from pages import (AddGameDialog, DashboardView, ExcludeDialog, FolderMapDialog, GamesPage,
@@ -549,7 +551,7 @@ class MainWindow(QWidget):
         self.nav_home = NavButton("home", "home", "总览")
         self.nav_games = NavButton("games", "apps", "游戏列表")
         self.nav_methods = NavButton("methods", "check", "判定规则", chevron=True)
-        self.nav_auto = NavButton("automation", "rocket", "自动化")
+        self.nav_auto = NavButton("automation", "rocket", "自动化", chevron=True)
         self.nav_queue = NavButton("queue", "clock", "队列执行")
         self.nav_settings = NavButton("settings", "settings", "设置")
 
@@ -565,6 +567,18 @@ class MainWindow(QWidget):
         for b in self.sub_navs:
             sub_lay.addWidget(b)
 
+        self.nav_chains = NavButton("chains", "", "脚本链", sub=True)
+        self.nav_programs = NavButton("programs", "", "程序库", sub=True)
+        self.nav_logs = NavButton("logs", "", "运行日志", sub=True)
+        self.auto_sub_navs = [self.nav_chains, self.nav_programs, self.nav_logs]
+        self.auto_sub_holder = QWidget()
+        flat(self.auto_sub_holder)
+        auto_sub_lay = QVBoxLayout(self.auto_sub_holder)
+        auto_sub_lay.setContentsMargins(0, 0, 0, 2)
+        auto_sub_lay.setSpacing(0)
+        for b in self.auto_sub_navs:
+            auto_sub_lay.addWidget(b)
+
         for btn in (self.nav_home, self.nav_games, self.nav_methods):
             btn.clicked.connect(self._on_nav)
             self.nav_group.append(btn)
@@ -577,11 +591,18 @@ class MainWindow(QWidget):
             btn.clicked.connect(self._on_nav)
             self.nav_group.append(btn)
             sl.addWidget(btn)
+            if btn is self.nav_auto:
+                sl.addWidget(self.auto_sub_holder)
+        self.nav_group.extend(self.auto_sub_navs)
+        for btn in self.auto_sub_navs:
+            btn.clicked.connect(self._on_nav)
         self.nav_settings.clicked.connect(self._on_nav)
         self.nav_group.append(self.nav_settings)
         sl.addWidget(self.nav_settings)
         self._last_methods_key = "fm"
         self._set_methods_expanded(True)
+        self._last_auto_key = "chains"
+        self._set_auto_expanded(True)
 
         sl.addStretch(1)
 
@@ -695,6 +716,16 @@ class MainWindow(QWidget):
         self.page_auto.stop_requested.connect(self.stop_automation)
         self.page_auto.toast_msg.connect(
             lambda t: self.toast.show_text(t))
+        self.page_auto.open_logs_requested.connect(lambda: self._on_nav("logs"))
+
+        self.page_programs = ProgramsPage(self.cfg)
+        self.page_programs.config_changed.connect(self._save_cfg)
+        self.page_programs.toast_msg.connect(
+            lambda t: self.toast.show_text(t))
+        self.page_programs.open_logs_requested.connect(lambda: self._on_nav("logs"))
+
+        self.page_logs = AutomationLogPage(self.cfg)
+        self.page_logs.load_tail()
 
         self.page_queue = QueuePage(self.cfg)
         self.page_queue.config_changed.connect(self._save_cfg)
@@ -702,7 +733,8 @@ class MainWindow(QWidget):
         self.page_queue.stop_requested.connect(self.stop_queue)
 
         for page in (self.page_home, self.page_games, mp.folder, mp.rules,
-                     mp.games, self.page_auto, self.page_queue, self.page_settings):
+                     mp.games, self.page_auto, self.page_programs, self.page_logs,
+                     self.page_queue, self.page_settings):
             wrap = QWidget()
             wl = QVBoxLayout(wrap)
             # 顶边距 14：原来只有 4px，页面首行控件（标题/按钮/筛选 chip）
@@ -719,7 +751,8 @@ class MainWindow(QWidget):
         from PySide6.QtGui import QKeySequence, QShortcut
         for key, seq in (("home", "Ctrl+1"), ("games", "Ctrl+2"),
                          ("rules", "Ctrl+3"), ("settings", "Ctrl+4"),
-                         ("automation", "Ctrl+5"), ("queue", "Ctrl+6")):
+                         ("automation", "Ctrl+5"), ("queue", "Ctrl+6"),
+                         ("programs", "Ctrl+7"), ("logs", "Ctrl+8")):
             sc = QShortcut(QKeySequence(seq), self)
             sc.activated.connect(lambda k=key: self._on_nav(k))
         QShortcut(QKeySequence("F5"), self).activated.connect(self.start_check)
@@ -777,6 +810,10 @@ class MainWindow(QWidget):
             self.page_methods.refresh_theme()
         if hasattr(self, "page_auto"):
             self.page_auto.refresh_theme()
+        if hasattr(self, "page_programs"):
+            self.page_programs.refresh_theme()
+        if hasattr(self, "page_logs"):
+            self.page_logs.refresh_theme()
         if hasattr(self, "page_queue"):
             self.page_queue.refresh_theme()
         if getattr(self, "queue_win", None) is not None:
@@ -899,16 +936,23 @@ class MainWindow(QWidget):
             self._bg_timer.start(120)
 
     # ---------- 导航 ----------
-    SUB_KEYS = ("fm", "rules", "game_rules")
+    AUTO_SUB_KEYS = ("chains", "programs", "logs")
+    SUB_KEYS = ("fm", "rules", "game_rules") + AUTO_SUB_KEYS
     TITLES = {"home": "总览", "games": "游戏列表", "fm": "文件夹关键词映射",
               "rules": "规则库", "game_rules": "程序检查规则",
-              "automation": "自动化", "queue": "队列执行", "settings": "设置"}
+              "automation": "自动化", "chains": "脚本链", "programs": "程序库",
+              "logs": "运行日志", "queue": "队列执行", "settings": "设置"}
     PAGE_INDEX = {"home": 0, "games": 1, "fm": 2, "rules": 3,
-                  "game_rules": 4, "automation": 5, "queue": 6, "settings": 7}
+                  "game_rules": 4, "automation": 5, "chains": 5,
+                  "programs": 6, "logs": 7, "queue": 8, "settings": 9}
 
     def _set_methods_expanded(self, on: bool) -> None:
         self.sub_holder.setVisible(on)
         self.nav_methods.set_expanded(on)
+
+    def _set_auto_expanded(self, on: bool) -> None:
+        self.auto_sub_holder.setVisible(on)
+        self.nav_auto.set_expanded(on)
 
     def _on_nav(self, key: str) -> None:
         if key == "methods":
@@ -918,7 +962,17 @@ class MainWindow(QWidget):
             if not on:
                 return
             key = self._last_methods_key
-        if key in self.SUB_KEYS:
+        elif key == "automation":
+            on = not self.auto_sub_holder.isVisible()
+            self._set_auto_expanded(on)
+            if not on:
+                return
+            key = self._last_auto_key
+        if key in self.AUTO_SUB_KEYS:
+            self._last_auto_key = key
+            if not self.auto_sub_holder.isVisible():
+                self._set_auto_expanded(True)
+        elif key in ("fm", "rules", "game_rules"):
             self._last_methods_key = key
             if not self.sub_holder.isVisible():
                 self._set_methods_expanded(True)
@@ -927,7 +981,10 @@ class MainWindow(QWidget):
             nav.set_active(nav.key == key)
         # 二级项高亮时一级项不再重复铺底色，避免两块高亮叠在一起
         self.nav_methods.set_active(False)
+        self.nav_auto.set_active(False)
         self.page_title.setText(self.TITLES[key])
+        if key == "logs" and hasattr(self, "page_logs"):
+            self.page_logs.reload_files()
 
     # ---------- 托盘 / 定时 ----------
     def _dev_shot(self, path: str) -> None:
@@ -1028,7 +1085,7 @@ class MainWindow(QWidget):
                     if str(c.get("name") or "") == str(name or "")), -1)
         if idx < 0:
             if not auto:
-                self._on_nav("automation")
+                self._on_nav("chains")
                 self.toast.show_text("未找到脚本链「%s」" % (name or ""), ok=False)
             else:
                 automation.log.write("触发跳过：未找到脚本链「%s」" % (name or ""), "WARN")
@@ -1038,7 +1095,7 @@ class MainWindow(QWidget):
         steps = chain.get("steps") or []
         if not steps:
             if not auto:
-                self._on_nav("automation")
+                self._on_nav("chains")
                 self.toast.show_text("这条链还没有步骤", ok=False)
             else:
                 automation.log.write("触发跳过：链「%s」还没有步骤" % (chain.get("name") or ""), "WARN")
@@ -1052,7 +1109,7 @@ class MainWindow(QWidget):
                 self.toast.show_text("这条链上次已全部完成，将从头运行", ok=False)
                 resume = False
         if not auto:
-            self._on_nav("automation")
+            self._on_nav("chains")
         self.page_auto.set_running(True)
         self.page_auto.set_status(
             "正在运行：%s%s" % (chain.get("name"), "（从断点继续）" if resume else ""))
@@ -1079,7 +1136,7 @@ class MainWindow(QWidget):
         try:
             kind = ev.get("kind")
             if kind == "log":
-                self.page_auto.append_log(ev.get("line", ""))
+                self.page_logs.append_log(ev.get("line", ""))
             elif kind == "step":
                 self.page_auto.set_step_state(ev.get("index", 0),
                                               ev.get("status", ""),
@@ -1654,7 +1711,7 @@ class MainWindow(QWidget):
         history.record(result, result.get("elapsed", 0))
         self.page_home.set_history()
         if hasattr(self, "page_auto"):
-            self.page_auto.refresh_program_records()
+            self.page_programs.refresh_program_records()
         # 「程序不存在时自动移除」：引擎只判定该不该删，真正改配置放在主线程做，
         # 顺便把列表重建一次（被移除的行必须立刻消失，否则用户看到的还是旧清单）。
         pruned = [n for n in (result.get("pruned") or []) if n]
@@ -2207,7 +2264,7 @@ class MainWindow(QWidget):
         automation.upsert_program(self.cfg, name, path,
                                   args, automation.type_of_path(path))
         if hasattr(self, "page_auto"):
-            self.page_auto.refresh_programs()
+            self.page_programs.reload()
 
     def _sync_item_rule(self, it) -> None:
         """规则变了：把条目上的关键字 / 扩展名 / 规则说明同步过来。"""
@@ -2285,7 +2342,7 @@ class MainWindow(QWidget):
         if hasattr(self, "page_methods"):
             self.page_methods.refresh(self.cfg)
         if hasattr(self, "page_auto"):
-            self.page_auto.refresh_programs()
+            self.page_programs.reload()
 
     def _rescan_one(self, it) -> None:
         if not it.excluded:

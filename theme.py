@@ -544,4 +544,5 @@ GLYPH = {
     "rocket": "\uE7E6",
     "chat": "\uE9A1",
     "cloud": "\uE753",
+    "grip": "\uE701",
 }
