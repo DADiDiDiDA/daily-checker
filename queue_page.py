@@ -277,27 +277,29 @@ class QueueItemDialog(ThemedDialog):
 
         self.body.addWidget(_label("运行状态（前台 / 后台 / 单独运行，三类不混选；"
                                    "不选按前台处理）", 11, "text_muted"))
+        # v1.10.14：三类 chips 合并成一排（前台 → 后台 → 单独运行），
+        # 鼠标悬停提示该标签的运行状态类别
         tag_wrap = QWidget()
-        tl = QVBoxLayout(tag_wrap)
+        tl = QHBoxLayout(tag_wrap)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(6)
         self._tag_btns: dict = {}
         kind_names = {qe.KIND_SPECIAL: "前台", qe.KIND_NORMAL: "后台",
                       qe.KIND_EXCLUSIVE: "单独运行"}
+        kind_tips = {qe.KIND_SPECIAL: "前台：逐个运行，可与 1 个后台配对",
+                     qe.KIND_NORMAL: "后台：可并发",
+                     qe.KIND_EXCLUSIVE: "单独运行：独占，等其他任务全部结束才开始"}
         for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL, qe.KIND_EXCLUSIVE):
-            row = QHBoxLayout()
-            row.setSpacing(6)
-            row.addWidget(_label(kind_names[kind], 11, "text_muted"))
             for t in self.tags:
                 if t.get("kind") != kind:
                     continue
                 b = Chip(t["name"])
+                b.setToolTip("%s · %s" % (kind_names[kind], kind_tips[kind]))
                 b.set_active(t["id"] in selected)
                 b.clicked.connect(lambda _=False, tid=t["id"]: self._toggle_tag(tid))
                 self._tag_btns[t["id"]] = b
-                row.addWidget(b)
-            row.addStretch(1)
-            tl.addLayout(row)
+                tl.addWidget(b)
+        tl.addStretch(1)
         self.body.addWidget(tag_wrap)
         self.lbl_tag_state = _label("", 10, "text_muted")
         self.body.addWidget(self.lbl_tag_state)

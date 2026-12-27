@@ -357,6 +357,23 @@ class MainWindow(QWidget):
         core.migrate_cache_state(self.cfg)
         if core.expire_marks(self.cfg):
             core.save_config(self.cfg)
+        # v1.10.14 一次性迁移：程序库补齐链里推断的游戏进程名；已有队列任务
+        # 的运行状态按「模拟器进程→后台、其余→前台」刷新一次（只动仅含内置
+        # 前台/后台标签的任务，单独运行与自定义标签不动）。落盘标记防重复执行，
+        # 之后用户手动改的标签不会再被覆盖。
+        _qsec = self.cfg.get("queue") if isinstance(self.cfg.get("queue"), dict) else None
+        if _qsec is not None and not _qsec.get("retag_v11014"):
+            try:
+                _n_gp = automation.backfill_game_processes(self.cfg)
+                _n_tag = automation.retag_queue_items(self.cfg)
+                qe.sanitize_queue(_qsec)   # 顺带补齐「单独运行」等内置标签
+                _qsec["retag_v11014"] = True
+                core.save_config(self.cfg)
+                if _n_gp or _n_tag:
+                    print("[migrate] v1.10.14: game_process +%d, retag %d"
+                          % (_n_gp, _n_tag))
+            except Exception as _e:
+                print("[migrate] v1.10.14 failed: %r" % (_e,))
         # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
         core.cleanup_runtime()
 

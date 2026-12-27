@@ -426,6 +426,71 @@ def infer_game_processes(cfg: dict) -> dict[str, str]:
     return out
 
 
+def backfill_game_processes(cfg: dict) -> int:
+    """把链步骤推断出的游戏进程名补进程序库条目（v1.10.14）。
+
+    只填「未填写」的条目：手动填写过的保持不变；链里也推断不出的不动。
+    返回补填的条目数。
+    """
+    inferred = infer_game_processes(cfg)
+    if not inferred:
+        return 0
+    a = automation_cfg(cfg)
+    progs = a.get("programs") if isinstance(a.get("programs"), list) else []
+    n = 0
+    for d in progs:
+        if not isinstance(d, dict):
+            continue
+        name = str(d.get("name") or "").strip()
+        if (name and name in inferred
+                and not str(d.get("game_process") or "").strip()):
+            d["game_process"] = inferred[name]
+            n += 1
+    return n
+
+
+# 内置运行状态标签 id（与 queue_engine 对应；此处不 import queue_engine 保持分层）
+_QUEUE_TAG_FG = "tag_foreground"
+_QUEUE_TAG_BG = "tag_background"
+
+
+def retag_queue_items(cfg: dict) -> int:
+    """按「模拟器进程 → 后台、其余 → 前台」刷新已有队列任务的运行状态
+    标签（v1.10.14 一次性迁移）。
+
+    只处理当前标签仅含内置前台/后台的任务：打了「单独运行」或自定义标签、
+    以及未打标签（按前台处理）的任务一律不动。判定依据 = 关联程序条目的
+    game_process（未填时回退链推断）；游戏进程为空 → 前台。返回改动条数。
+    """
+    q = cfg.get("queue") if isinstance(cfg.get("queue"), dict) else None
+    if not q:
+        return 0
+    items = q.get("items") if isinstance(q.get("items"), list) else []
+    progs = {p["name"]: p for p in get_programs(cfg)}
+    gp_map = infer_game_processes(cfg)
+    n = 0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        tags = it.get("tags") if isinstance(it.get("tags"), list) else []
+        tset = {t for t in tags if isinstance(t, str)}
+        if not tset or not tset <= {_QUEUE_TAG_FG, _QUEUE_TAG_BG}:
+            continue
+        pname = str(it.get("program") or "").strip()
+        gp = ""
+        if pname:
+            gp = str((progs.get(pname) or {}).get("game_process") or "").strip()
+            if not gp:
+                gp = str(gp_map.get(pname) or "").strip()
+        if not gp:
+            gp = str(gp_map.get(str(it.get("name") or "").strip()) or "").strip()
+        want = _QUEUE_TAG_BG if is_emulator_process(gp) else _QUEUE_TAG_FG
+        if tset != {want}:
+            it["tags"] = [want]
+            n += 1
+    return n
+
+
 def sync_program_from_queue(cfg: dict, name: str, path: str, args: str,
                             type_: str) -> bool:
     """队列任务改动写回程序库（v1.10.12 双向同步）：
