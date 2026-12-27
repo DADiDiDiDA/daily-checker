@@ -2149,28 +2149,161 @@ def m9a_instance_config(path: str, args: str = "") -> Optional[dict]:
     return first
 
 
+def _mumu_index_of_instance(inst):
+    """从 M9A 实例配置里取 MuMu 多开号（vmindex，0=设备1）；读不到返回 None。
+
+    v1.10.20：三个来源依次兜底——
+      1. EmulatorMultiInstanceNumber（老版 MFAAvalonia 配置）；
+      2. AdbDevice.Config → {"extras": {"mumu": {"index": N, "path": ...}}}；
+      3. EmulatorConfig 里的 `-v N`（如 " -p pkg -v 1"）。
+    """
+    if not isinstance(inst, dict):
+        return None
+    raw = inst.get("EmulatorMultiInstanceNumber")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    ad = inst.get("AdbDevice")
+    if isinstance(ad, dict):
+        cfg_raw = ad.get("Config")
+        try:
+            c = json.loads(cfg_raw) if isinstance(cfg_raw, str) else (cfg_raw or {})
+            idx = ((c.get("extras") or {}).get("mumu") or {}).get("index")
+            if idx is not None and str(idx).strip() != "":
+                return int(idx)
+        except Exception:
+            pass
+    ec = str(inst.get("EmulatorConfig") or "")
+    m = re.search(r"(?:^|\s)-v\s+(\d+)", ec)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    return None
+
+
+def _mumu_manager_of_instance(inst) -> str:
+    """从 M9A 实例配置里定位 MuMuManager.exe；找不到返回 ""（v1.10.20）。"""
+    if not isinstance(inst, dict):
+        return ""
+    cands = []
+    adb = str(inst.get("AdbPath") or "").strip()
+    ad = inst.get("AdbDevice")
+    if not adb and isinstance(ad, dict):
+        adb = str(ad.get("AdbPath") or "").strip()
+    if adb:
+        cands.append(os.path.join(os.path.dirname(adb), "MuMuManager.exe"))
+    if isinstance(ad, dict):
+        cfg_raw = ad.get("Config")
+        try:
+            c = json.loads(cfg_raw) if isinstance(cfg_raw, str) else (cfg_raw or {})
+            mp = ((c.get("extras") or {}).get("mumu") or {}).get("path")
+            if mp:
+                cands.append(os.path.join(str(mp), "nx_main", "MuMuManager.exe"))
+        except Exception:
+            pass
+    sw = str(inst.get("SoftwarePath") or "").strip()
+    if sw:
+        cands.append(os.path.join(os.path.dirname(sw), "MuMuManager.exe"))
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return ""
+
+
+def find_mumu_manager() -> str:
+    """定位本机 MuMuManager.exe（v1.10.20 读不到程序级配置时的兜底）。
+
+    注册表卸载项（InstallLocation / DisplayIcon）→ 常见安装目录；找不到返回 ""。
+    """
+    dirs = []
+    try:
+        import winreg
+        for root, base in ((winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                           (winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")):
+            try:
+                k = winreg.OpenKey(root, base)
+            except OSError:
+                continue
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, i)
+                    i += 1
+                except OSError:
+                    break
+                if "mumu" not in sub.lower():
+                    continue
+                try:
+                    sk = winreg.OpenKey(k, sub)
+                except OSError:
+                    continue
+                for val in ("InstallLocation", "DisplayIcon"):
+                    try:
+                        v, _t = winreg.QueryValueEx(sk, val)
+                    except OSError:
+                        continue
+                    sval = str(v or "").strip().strip('"')
+                    if sval:
+                        dirs.append(sval if os.path.isdir(sval)
+                                    else os.path.dirname(sval))
+    except Exception:
+        pass
+    dirs += [r"D://ProgramFiles//MuMuPlayer", r"C://Program Files//Netease//MuMuPlayer-12.0"]
+    for d in dirs:
+        for sub in ("", "nx_main", "shell", os.path.join("shell", "nx_main")):
+            c = os.path.join(d, sub, "MuMuManager.exe") if sub else os.path.join(d, "MuMuManager.exe")
+            if os.path.isfile(c):
+                return c
+    return ""
+
+
 def mumu_target_for_program(path: str, args: str = ""):
     """按 M9A 实例配置定位该程序使用的 MuMu 设备：(MuMuManager.exe, 多开号) | None。
 
-    多开号取实例配置里的 EmulatorMultiInstanceNumber（0=设备1，1=设备2…）；
-    MuMuManager.exe 取同 AdbPath 目录下的同名程序。
+    多开号（v1.10.20）：EmulatorMultiInstanceNumber → AdbDevice.Config extras.mumu.index
+    → EmulatorConfig `-v N`；管理器路径：AdbPath 同目录 → AdbDevice.Config 的 mumu.path
+    → SoftwarePath 同目录。读不到返回 None。
     """
     inst = m9a_instance_config(path, args)
     if not inst:
         return None
-    try:
-        idx = int(inst.get("EmulatorMultiInstanceNumber"))
-    except (TypeError, ValueError):
+    idx = _mumu_index_of_instance(inst)
+    if idx is None:
         return None
-    adb = str(inst.get("AdbPath") or "").strip()
-    if not adb:
-        ad = inst.get("AdbDevice")
-        if isinstance(ad, dict):
-            adb = str(ad.get("AdbPath") or "").strip()
-    if not adb:
+    mgr = _mumu_manager_of_instance(inst)
+    if not mgr:
         return None
-    mgr = os.path.join(os.path.dirname(adb), "MuMuManager.exe")
-    if not os.path.isfile(mgr):
+    return (mgr, idx)
+
+
+def mumu_device_index(path: str, args: str = "", default: int = 0) -> int:
+    """该程序使用的 MuMu 多开号（vmindex）；读不到按默认设备（default=0 → 设备1）。"""
+    inst = m9a_instance_config(path, args)
+    idx = _mumu_index_of_instance(inst) if inst else None
+    return int(default) if idx is None else int(idx)
+
+
+def mumu_close_target(path: str, args: str = "", default_index: int = 0):
+    """关闭模拟器设备用的 (MuMuManager.exe, 多开号)（v1.10.20）。
+
+    M9A 配置能读到 → 用实际多开号与管理器；读不到多开号 → 按默认设备
+    （default_index=0，设备1），管理器从程序配置或注册表兜底找；都没有 → None。
+    """
+    t = mumu_target_for_program(path, args)
+    if t:
+        return t
+    inst = m9a_instance_config(path, args)
+    idx = _mumu_index_of_instance(inst) if inst else None
+    if idx is None:
+        idx = int(default_index)
+    mgr = (_mumu_manager_of_instance(inst) if inst else "") or find_mumu_manager()
+    if not mgr:
         return None
     return (mgr, idx)
 

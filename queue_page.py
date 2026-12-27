@@ -289,7 +289,7 @@ class QueueItemDialog(ThemedDialog):
         kind_tips = {qe.KIND_SPECIAL: "前台：等后台程序与游戏进程全部拉起后逐个运行；"
                                        "结束立刻接下一个前台",
                      qe.KIND_NORMAL: "后台：优先启动；结束后等前台结束再起下一个；"
-                                       "无前台时不同游戏可并发",
+                                       "无前台时不同设备/游戏可并发",
                      qe.KIND_EXCLUSIVE: "单独运行：独占，等其他任务全部结束才开始"}
         for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL, qe.KIND_EXCLUSIVE):
             for t in self.tags:
@@ -426,7 +426,7 @@ class QueueItemDialog(ThemedDialog):
         kind = qe.tag_kind_of_ids(sel, self.tags)
         desc = {qe.KIND_SPECIAL: "前台（等后台程序与游戏进程全部拉起后逐个运行，结束立刻接下一个）",
                 qe.KIND_NORMAL: "后台（优先启动；结束等前台结束再起下一个；"
-                               "无前台时不同游戏可并发）",
+                               "无前台时不同设备/游戏可并发）",
                 qe.KIND_EXCLUSIVE: "单独运行（独占：等其他全部结束才开始，"
                                    "运行期间不启动任何任务）"}.get(kind, "")
         self.lbl_tag_state.setText("当前运行状态：%s" % desc)
@@ -715,7 +715,7 @@ class _PlanPreviewDialog(ThemedDialog):
         self.body.addWidget(_label(
             "按真实调度规则模拟（并发上限 %d、后台优先启动并等游戏进程拉起后配前台"
             "（至少 %d 秒）、前台结束接下一个、后台结束等前台结束再起下一个、"
-            "无前台时不同游戏后台可并发）；"
+            "无前台时不同设备/游戏后台可并发）；"
             "用时按上次运行估算，没有记录的任务按超时上限估算。"
             % (max(1, min(2, int(settings.get("concurrency") or 2))),
                max(0, int(settings.get("bg_delay_sec")
@@ -783,7 +783,7 @@ class TagManagerDialog(ThemedDialog):
         self.cfg = cfg
         self.body.addWidget(_label(
             "内置标签名称/运行状态锁定、不可删除；系统按运行状态识别（后台 = 优先启动、"
-            "无前台时不同游戏可并发，前台 = 逐个运行，单独运行 = 独占），不靠名字。"
+            "无前台时不同设备/游戏可并发，前台 = 逐个运行，单独运行 = 独占），不靠名字。"
             "同一任务的运行状态三类互斥；"
             "删除自定义标签会自动从任务上移除。",
             11, "text_muted", wrap=True))
@@ -806,7 +806,7 @@ class TagManagerDialog(ThemedDialog):
         self.ed_new = _line_edit("新标签名称")
         arow.addWidget(self.ed_new, 1)
         self.combo_kind = ThemedCombo(
-            [(qe.KIND_NORMAL, "后台（优先启动 / 不同游戏可并发）"),
+            [(qe.KIND_NORMAL, "后台（优先启动 / 不同设备可并发）"),
              (qe.KIND_SPECIAL, "前台（逐个运行）"),
              (qe.KIND_EXCLUSIVE, "单独运行（独占）")],
             qe.KIND_NORMAL, 170)
@@ -1211,7 +1211,7 @@ class QueuePage(QWidget):
                 "还没有任务。点「添加任务」把要自动执行的程序加进来：新任务默认打「前台标签」"
                 "（等后台程序与游戏进程全部拉起后逐个运行、结束立刻接下一个）；"
                 "打「后台标签」的任务优先启动，结束后等前台结束再起下一个，"
-                "无前台时不同游戏的后台可并发（上限 2）。",
+                "无前台时不同设备/游戏的后台可并发（上限 2）。",
                 12, "text_muted", wrap=True))
         for i, it in enumerate(items):
             iid = it.get("id") or ""

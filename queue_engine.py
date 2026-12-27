@@ -977,6 +977,11 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "program": prog_name,
             "game_process": (str((prog or {}).get("game_process") or "").strip()
                              if prog is not None else ""),
+            # v1.10.20：模拟器游戏按 MuMu 设备分组（同设备串行）；PC 游戏空 → 回退程序名/任务名
+            "game_key": compute_game_key({
+                "game_process": (str((prog or {}).get("game_process") or "").strip()
+                                 if prog is not None else ""),
+                "path": e_path, "args": e_args or ""}),
             "check_failed": bool(check_failed),
             "extra_retry": extra_retry,
             "last_run": max(str(ist.get("last_success") or ""),
@@ -1018,15 +1023,38 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
 # ==================== 智能编排预览（v1.10.11） ====================
 
 def entry_game_key(e: dict) -> str:
-    """任务「对应的游戏」标识（v1.10.15，后台并发判定用）。
+    """任务「对应的游戏」标识（后台并发去重用）。
 
-    优先关联的程序库条目名（program），未关联取任务名（name）；小写去空白。
-    同名的两个后台任务视为同一游戏 → 一次只跑 1 个；不同游戏可并发。
+    1. 条目预计算的 game_key 优先（v1.10.20）：游戏进程是模拟器的任务 → 按 MuMu
+       设备分组 `mumu:<多开号>`（0=设备1；读不到多开号按默认 0 号设备），同一台
+       模拟器设备上的游戏视为同一游戏 → 一次只跑 1 个；不同设备可并发。
+    2. 否则（PC 游戏 / 无设备信息）沿用 v1.10.15 规则：关联的程序库条目名
+       （program）优先，未关联取任务名（name）；小写去空白。
     """
+    gk = str((e or {}).get("game_key") or "").strip()
+    if gk:
+        return gk.lower()
     p = str((e or {}).get("program") or "").strip()
     if p:
         return p.lower()
     return str((e or {}).get("name") or "").strip().lower()
+
+
+def compute_game_key(entry: dict) -> str:
+    """按条目算并发分组键（v1.10.20）：模拟器游戏 → `mumu:<多开号>`（读不到按 0）；
+    PC 游戏 / 非模拟器 → ""（交给 entry_game_key 的 program/name 回退）。"""
+    names = parse_proc_names(entry.get("game_process"))
+    if not names:
+        return ""
+    try:
+        import automation as _auto
+        if not any(_auto.is_emulator_process(n) for n in names):
+            return ""
+        idx = _auto.mumu_device_index(str(entry.get("path") or ""),
+                                      str(entry.get("args") or ""), default=0)
+        return "mumu:%d" % int(idx)
+    except Exception:
+        return ""
 
 
 def simulate_schedule(entries: List[dict], settings: dict,
@@ -1037,7 +1065,7 @@ def simulate_schedule(entries: List[dict], settings: dict,
     elapsed_of(entry) -> float：该任务的预估运行秒数（默认用 timeout 上限）；
     返回启动序列：[{seq, name, kind, start_sec, est_sec, note}]，start_sec 为相对
     队列启动的时刻（秒）；前台配对门控（后台先起、延迟 bg_delay_sec 再起前台）、
-    后台结束等前台结束再起下一个后台、无前台时同游戏后台串行/不同游戏并发、
+    后台结束等前台结束再起下一个后台、无前台时同设备（同游戏）后台串行/不同设备并发、
     并发上限都与实际执行一致。
     """
     settings = settings or {}
@@ -1125,7 +1153,7 @@ def simulate_schedule(entries: List[dict], settings: dict,
                     break
                 pending.remove(e)
                 _sim_start(order, running, e, t, elapsed_of,
-                           "后台并发（不同游戏）" if running else "后台")
+                           "后台并发（不同设备/游戏）" if running else "后台")
                 continue
             break
         # —— 推进时间：取最近的「预计完成」或「前台门控解除」事件点 ——
@@ -1565,7 +1593,7 @@ class QueueRunner:
       - 前台结束立刻接下一个前台（与仍在跑的后台配对）；后台结束时若前台还在跑，
         要等这个前台结束才起下一个后台（下一个后台起来后再按延迟配前台）；
       - 无前台待跑/在跑时：后台按「对应的游戏」（关联程序库条目名，否则任务名）
-        判定并发——同一游戏一次只跑 1 个（等它结束）、不同游戏可并发；
+        判定并发——同一 MuMu 设备（同一游戏；game_key `mumu:<多开号>`，读不到按默认 0 号设备）一次只跑 1 个（等它结束）、不同设备可并发（v1.10.20）；
       - 单独运行独占：运行中不启动任何任务，排到队首且槽位清空才开始；
       - 退出码 0 = 成功；非 0 / 超时强杀 / 启动失败 = 失败；
       - 失败在本次会话内最多自动重跑 max_retries 次（默认 1），追加队尾；
@@ -1749,8 +1777,8 @@ class QueueRunner:
            bg_ready_timeout_sec 仍未检测到则放行并在日志说明）。
         3. 前台：门控放行后起前台（无后台待跑时立刻起）；前台结束时若有待跑
            前台立刻接上（与仍在跑的后台配对）。
-        4. 无前台待跑/在跑：后台按「对应游戏」判定并发——同一游戏一次只跑
-           1 个，不同游戏可并发（受 concurrency 上限约束）。
+        4. 无前台待跑/在跑：后台按「对应游戏/模拟器设备」判定并发——同设备
+           （同游戏）一次只跑 1 个，不同设备可并发（受 concurrency 上限约束）。
         """
         while len(self.running) < self.concurrency and self.pending:
             if any(s["entry"].get("kind") == SCHED_SOLO
@@ -1793,7 +1821,7 @@ class QueueRunner:
                 self._gate_armed = False
                 self._gate_gp = []
                 continue
-            # 3) 前台已全部处理完：后台按游戏判定并发（同游戏串行，不同游戏并发）
+            # 3) 前台已全部处理完：后台按设备/游戏判定并发（同设备串行，不同设备并发）
             if has_bg and not has_fg and not fg_running:
                 running_games = {entry_game_key(s["entry"])
                                  for s in self.running.values()
@@ -1803,7 +1831,7 @@ class QueueRunner:
                             and _retry_ready(e, now)
                             and entry_game_key(e) not in running_games), None)
                 if hit is None:
-                    break          # 剩的都是同游戏后台：等它结束
+                    break          # 剩的都是同设备（同游戏）后台：等它结束
                 self.pending.remove(hit)
                 self._start(hit, now)
                 continue
@@ -1946,7 +1974,7 @@ class QueueRunner:
         if emu:
             try:
                 import automation
-                target = automation.mumu_target_for_program(
+                target = automation.mumu_close_target(
                     str(entry.get("path") or ""), str(entry.get("args") or ""))
                 if target:
                     automation.shutdown_mumu_device(target[0], target[1])
