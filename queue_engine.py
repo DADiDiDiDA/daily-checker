@@ -481,6 +481,16 @@ def resolve_tag_names(cfg: dict, names) -> Tuple[bool, List[str], List[str], str
     return True, ids, [], ""
 
 
+def tag_names_of_ids(tag_ids, tags: List[dict]) -> List[str]:
+    """标签 id 列表 → 名称列表（用于界面提示「正在按 xx 标签筛选」）。"""
+    out: List[str] = []
+    for tid in tag_ids or []:
+        t = find_tag(tags, tid)
+        if t is not None and t.get("name") not in out:
+            out.append(str(t.get("name") or tid))
+    return out
+
+
 # ==================== 队列项 CRUD ====================
 
 def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, str]:

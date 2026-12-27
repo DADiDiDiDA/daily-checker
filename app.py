@@ -28,6 +28,8 @@ from relay_dialog import RelayDialog
 import history
 import queue_engine as qe
 from queue_window import QueueExecWindow
+from chain_window import ChainExecWindow
+from chain_editor import ChainEditorWindow
 from automation_page import AutomationPage
 from programs_page import ProgramsPage
 from automation_log_page import AutomationLogPage
@@ -369,6 +371,8 @@ class MainWindow(QWidget):
         self.auto_worker = None
         self.queue_worker = None
         self.queue_win = None
+        self.chain_win = None
+        self.editor_win = None
         # 当前这轮推送的来源与「系统通知是否已弹」：发送完成时据此记录
         # 「今天已推送」以及来源文案
         self._notify_source = "manual"
@@ -717,8 +721,7 @@ class MainWindow(QWidget):
         self.page_auto.config_changed.connect(self._save_cfg)
         self.page_auto.run_requested.connect(lambda: self.start_automation(False))
         self.page_auto.resume_requested.connect(lambda: self.start_automation(True))
-        self.page_auto.run_from_requested.connect(
-            lambda idx: self.start_automation(False, start_index=idx))
+        self.page_auto.open_editor_requested.connect(self._ensure_editor_window)
         self.page_auto.stop_requested.connect(self.stop_automation)
         self.page_auto.toast_msg.connect(
             lambda t: self.toast.show_text(t))
@@ -735,7 +738,7 @@ class MainWindow(QWidget):
 
         self.page_queue = QueuePage(self.cfg)
         self.page_queue.config_changed.connect(self._save_cfg)
-        self.page_queue.run_requested.connect(lambda: self.start_queue(False))
+        self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
 
         for page in (self.page_home, self.page_games, mp.folder, mp.rules,
@@ -824,6 +827,10 @@ class MainWindow(QWidget):
             self.page_queue.refresh_theme()
         if getattr(self, "queue_win", None) is not None:
             self.queue_win.refresh_theme()
+        if getattr(self, "chain_win", None) is not None:
+            self.chain_win.refresh_theme()
+        if getattr(self, "editor_win", None) is not None:
+            self.editor_win.refresh_theme()
         # 只刷配色，不重建整页（重建会丢掉用户正在输入、还没失焦的 Webhook 等内容）
         if hasattr(self, "page_settings"):
             self.page_settings.refresh_theme()
@@ -1130,6 +1137,10 @@ class MainWindow(QWidget):
         tail = "（从断点继续）" if resume else (
             "（从第 %d 步开始）" % (start_index + 1) if start_index else "")
         self.page_auto.set_status("正在运行：%s%s" % (chain.get("name"), tail))
+        # 链执行细节窗口（v1.10.10）：手动/自动触发都弹出，与队列执行窗口同款交互
+        self._ensure_chain_window()
+        self.chain_win.begin_run(chain, ("从断点继续" if resume else
+                                         ("从第 %d 步开始" % (start_index + 1)) if start_index else ""))
         self.auto_worker = AutomationWorker(
             chain, resume=resume,
             step_delay=automation.step_delay_seconds(self.cfg),
@@ -1166,6 +1177,11 @@ class MainWindow(QWidget):
                         "正在运行第 %d 步…" % (ev.get("index", 0) + 1))
             elif kind == "chain" and ev.get("status") == "running":
                 self.page_auto.set_status("正在运行：%s" % ev.get("name", ""))
+            # 链执行窗口同步（窗口开着才转发；窗口关闭期间事件丢弃即可，
+            # 主页与日志页仍有完整状态）
+            cw = getattr(self, "chain_win", None)
+            if cw is not None:
+                cw.apply_event(ev)
         except Exception:
             pass
 
@@ -1174,6 +1190,17 @@ class MainWindow(QWidget):
         name = summary.get("chain") or ""
         elapsed = int(summary.get("elapsed") or 0)
         self.page_auto.set_running(False)
+        # 链执行窗口收尾（窗口可能已被用户关掉）
+        cw = getattr(self, "chain_win", None)
+        if cw is not None:
+            try:
+                cw.set_running(False)
+                cw.status_lbl.setText(
+                    {"done": "完成", "cancelled": "已停止"}.get(
+                        status, "有失败") + " · 用时 %02d:%02d"
+                    % (elapsed // 60, elapsed % 60))
+            except Exception:
+                pass
         if status == "done":
             msg = "链「%s」完成，用时 %02d:%02d" % (name, elapsed // 60, elapsed % 60)
             self.page_auto.set_status(msg + "。日志：automation_logs/")
@@ -1268,9 +1295,17 @@ class MainWindow(QWidget):
     def _queue_settings(self) -> dict:
         return dict(qe.queue_cfg(self.cfg)["settings"])
 
+    def _start_queue_from_page(self) -> None:
+        """队列页「执行队列」：带上页面当前选中的标签筛选（空 = 全部）。"""
+        self.start_queue(False, filter_tag_id=self.page_queue.current_filter_tag_id())
+
     def start_queue(self, cli_mode: bool = False, tag_ids=None,
-                    trigger: str = "manual") -> bool:
-        """开始一轮队列执行（手动）：打开执行窗口并启动 QueueWorker。"""
+                    trigger: str = "manual", filter_tag_id: str = "") -> bool:
+        """开始一轮队列执行（手动）：打开执行窗口并启动 QueueWorker。
+
+        filter_tag_id：界面「全部标签」下拉当前选中的标签 id（空 = 不筛选，
+        跑全部可执行任务）；CLI 的 tag_ids 参数优先。
+        """
         if self._queue_running or (self.queue_worker is not None and self.queue_worker.isRunning()):
             self.toast.show_text("队列正在运行中", ok=False)
             return False
@@ -1280,11 +1315,31 @@ class MainWindow(QWidget):
                 self._on_nav("queue")
             self.toast.show_text("还没有任务，先在「队列执行」页添加", ok=False)
             return False
-        entries, skipped = qe.build_execution_plan(self.cfg, tag_ids=tag_ids)
-        self._queue_last_skipped = skipped
+        want = list(tag_ids or [])
+        if not want and filter_tag_id:
+            want = [filter_tag_id]
+        entries, skipped = qe.build_execution_plan(self.cfg, tag_ids=want or None)
+        if not want:
+            self._queue_last_skipped = skipped
+        else:
+            # 按标签筛选时：被标签排除的不算「跳过」提示，界面只显示执行项
+            self._queue_last_skipped = [s for s in skipped
+                                        if s.get("reason") != "不满足标签筛选"]
+        # 标签筛选提示（执行窗口标题下也可见）
+        if want:
+            names = "、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签"
+            if not entries:
+                self.page_queue.set_status("按标签「%s」筛选后没有可执行任务" % names)
+                self._on_nav("queue")
+                self.toast.show_text("按标签「%s」没有可执行任务（已选标签的任务本周期都已完成或不可执行）"
+                                     % names, ok=False)
+                return False
+            self.toast.show_text("按标签「%s」执行：%d 项" % (names, len(entries)))
         self._ensure_queue_window()
         self.page_queue.set_running(True)
         self.page_queue.set_status(
+            ("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
+            if want else
             "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
         self.queue_win.begin_run(entries, "", trigger)
         self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
@@ -1300,15 +1355,113 @@ class MainWindow(QWidget):
             self.queue_win.stop_requested.connect(self.stop_queue)
             self.queue_win.closed.connect(self._on_queue_window_closed)
         self.queue_win.refresh_theme()
-        self.queue_win.show()
+        # showNormal + raise_ + activateWindow 三连在 Windows 上仍可能只闪任务栏
+        # （非活动窗口不允许抢焦点），这里先 showNormal 顶到前台，再延迟一拍补一次
+        # requestActivate，保证点「执行队列」后执行小窗一定弹到眼前。
+        self.queue_win.showNormal()
         self.queue_win.raise_()
         self.queue_win.activateWindow()
+        QTimer.singleShot(120, self._focus_queue_window)
+
+    def _focus_queue_window(self) -> None:
+        w = getattr(self, "queue_win", None)
+        if w is not None and not w.isHidden():
+            w.raise_()
+            w.activateWindow()
+            try:
+                w.requestActivate()
+            except Exception:
+                pass
 
     def _on_queue_window_closed(self) -> None:
         w = self.queue_win
         self.queue_win = None
         if w is not None:
             w.deleteLater()
+
+    # ---------- 链执行窗口 ----------
+    def _ensure_chain_window(self) -> None:
+        if self.chain_win is None:
+            self.chain_win = ChainExecWindow(self.cfg)
+            self.chain_win.stop_requested.connect(self.stop_automation)
+        self.chain_win.refresh_theme()
+        # 与队列执行窗口同款三连 + 延迟补激活：保证一定弹到眼前
+        self.chain_win.showNormal()
+        self.chain_win.raise_()
+        self.chain_win.activateWindow()
+        QTimer.singleShot(120, self._focus_chain_window)
+
+    def _focus_chain_window(self) -> None:
+        w = getattr(self, "chain_win", None)
+        if w is not None and not w.isHidden():
+            w.raise_()
+            w.activateWindow()
+            try:
+                w.requestActivate()
+            except Exception:
+                pass
+
+    def _close_chain_window(self) -> None:
+        w = self.chain_win
+        self.chain_win = None
+        if w is not None:
+            try:
+                w._running = False
+                w.close()
+            except Exception:
+                pass
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+
+    # ---------- 链编排大窗 ----------
+    def _ensure_editor_window(self) -> None:
+        if self.auto_worker is not None and self.auto_worker.isRunning():
+            return
+        if self.editor_win is None:
+            self.editor_win = ChainEditorWindow(self.cfg)
+            self.editor_win.config_changed.connect(self._on_editor_config_changed)
+            self.editor_win.run_from_requested.connect(self._on_editor_run_from)
+        self.editor_win.refresh_theme()
+        self.editor_win.showNormal()
+        self.editor_win.raise_()
+        self.editor_win.activateWindow()
+        QTimer.singleShot(120, self._focus_editor_window)
+
+    def _focus_editor_window(self) -> None:
+        w = getattr(self, "editor_win", None)
+        if w is not None and not w.isHidden():
+            w.raise_()
+            w.activateWindow()
+            try:
+                w.requestActivate()
+            except Exception:
+                pass
+
+    def _on_editor_config_changed(self) -> None:
+        """编排大窗保存后：链配置已在 editor 内落盘，这里只需刷新主页。"""
+        self.page_auto.reload()
+
+    def _on_editor_run_from(self, index: int) -> None:
+        """编排大窗里点某步的 ▶：关窗并从该步开始跑。"""
+        w = self.editor_win
+        if w is not None:
+            w.hide()
+        self.start_automation(False, start_index=index)
+
+    def _close_editor_window(self) -> None:
+        w = self.editor_win
+        self.editor_win = None
+        if w is not None:
+            try:
+                w.close()
+            except Exception:
+                pass
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
 
     def stop_queue(self) -> None:
         w = self.queue_worker
@@ -1548,6 +1701,19 @@ class MainWindow(QWidget):
                 try:
                     qw._running = False
                     qw.close()
+                except Exception:
+                    pass
+            cw = getattr(self, "chain_win", None)
+            if cw is not None:
+                try:
+                    cw._running = False
+                    cw.close()
+                except Exception:
+                    pass
+            ew = getattr(self, "editor_win", None)
+            if ew is not None:
+                try:
+                    ew.close()
                 except Exception:
                     pass
         finally:

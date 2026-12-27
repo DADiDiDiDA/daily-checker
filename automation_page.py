@@ -1994,13 +1994,16 @@ class _ProgImportDialog(ThemedDialog):
 
 
 class AutomationPage(QWidget):
-    """脚本链编排页（程序库、运行日志已拆分为独立页面）。"""
+    """脚本链页（v1.10.10 精简）：步骤编排挪进独立大窗，本页留运行控制与概览。
+
+    程序库、运行日志已拆分为独立页面；步骤编排点「打开编排器」进大窗操作。
+    """
 
     config_changed = Signal()
     run_requested = Signal()
     resume_requested = Signal()
     stop_requested = Signal()
-    run_from_requested = Signal(int)   # 从第 N 步（0 基）开始运行
+    open_editor_requested = Signal()   # 打开链编排大窗
     toast_msg = Signal(str)
     open_logs_requested = Signal()
 
@@ -2008,7 +2011,6 @@ class AutomationPage(QWidget):
         super().__init__(parent)
         self.cfg = cfg
         self._current_index = 0
-        self._cards: list[StepCard] = []
         self._running = False
         self._btn_resume_wanted = False
         self._build_ui()
@@ -2020,7 +2022,7 @@ class AutomationPage(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(12)
 
-        # 顶栏：链操作与运行控制（程序库、运行日志已拆为独立页面）
+        # 顶栏：运行控制（编排在大窗进行）
         ico = QLabel(GLYPH["rocket"])
         ico.setFont(glyph_font(13))
         ico.setFixedSize(34, 34)
@@ -2036,26 +2038,12 @@ class AutomationPage(QWidget):
         title_col.setSpacing(2)
         title_col.addWidget(_label("脚本链", 16, "text", bold=True))
         title_col.addWidget(_label(
-            "按顺序编排自动化步骤，支持拖拽排序、断点续跑与定时触发；程序库与运行日志在左侧二级菜单。",
+            "步骤编排请在下方点「打开编排器」；支持拖拽排序、断点续跑与定时触发。",
             11, "text_muted", wrap=True))
         head_row.addLayout(title_col, 1)
-        self.btn_chain_settings = _btn("本链设置", ghost=True)
-        self.btn_chain_settings.clicked.connect(self._open_chain_settings)
-        head_row.addWidget(self.btn_chain_settings)
-        self.btn_sched = _btn("定时与完成后动作", ghost=True)
-        self.btn_sched.clicked.connect(self._open_sched)
-        head_row.addWidget(self.btn_sched)
-        self.btn_resume = _btn("从断点继续", ghost=True)
-        self.btn_resume.clicked.connect(self.resume_requested.emit)
-        self.btn_resume.setVisible(False)
-        head_row.addWidget(self.btn_resume)
-        self.btn_run = _btn("▶  运行", primary=True)
-        self.btn_run.clicked.connect(self.run_requested.emit)
-        head_row.addWidget(self.btn_run)
-        self.btn_stop = _btn("■  停止", danger=True)
-        self.btn_stop.clicked.connect(self.stop_requested.emit)
-        self.btn_stop.setVisible(False)
-        head_row.addWidget(self.btn_stop)
+        self.btn_editor = _btn("打开编排器", primary=True)
+        self.btn_editor.clicked.connect(self.open_editor_requested.emit)
+        head_row.addWidget(self.btn_editor)
         root.addLayout(head_row)
 
         body = QHBoxLayout()
@@ -2064,9 +2052,9 @@ class AutomationPage(QWidget):
         self._build_chains_ui(body)
         root.addLayout(body, 1)
 
-    # ---------- 结构：脚本链编排 ----------
+    # ---------- 结构：链列表 + 当前链概览 ----------
     def _build_chains_ui(self, outer: QHBoxLayout) -> None:
-        # 左：链列表分组卡（加宽，容纳 01~04 等长链名与接力标记）
+        # 左：链列表分组卡
         left_card = _SectionCard("脚本链", "rocket", parent=None, pad=14)
         left_card.setFixedWidth(276)
         self.chain_count_badge = _Badge("0 条", "accent")
@@ -2094,7 +2082,7 @@ class AutomationPage(QWidget):
         left_card.lay.addLayout(brow)
         outer.addWidget(left_card)
 
-        # 右：当前链概览 + 大卡片步骤时间轴
+        # 右：当前链概览（紧凑；步骤明细在编排大窗里看）
         right_w = QWidget()
         rl = QVBoxLayout(right_w)
         rl.setContentsMargins(0, 0, 0, 0)
@@ -2107,7 +2095,14 @@ class AutomationPage(QWidget):
         irow.addWidget(self.title_lbl, 1)
         self.summary_lbl = _Badge("", "text_dim")
         irow.addWidget(self.summary_lbl)
+        self.btn_chain_settings = _btn("本链设置", ghost=True)
+        self.btn_chain_settings.clicked.connect(self._open_chain_settings)
+        irow.addWidget(self.btn_chain_settings)
+        self.btn_sched = _btn("定时与完成后动作", ghost=True)
+        self.btn_sched.clicked.connect(self._open_sched)
+        irow.addWidget(self.btn_sched)
         info_card.lay.addLayout(irow)
+
         srow = QHBoxLayout()
         srow.setSpacing(8)
         self.status_dot = QLabel("●")
@@ -2117,30 +2112,33 @@ class AutomationPage(QWidget):
         srow.addWidget(self.status_dot)
         self.status_lbl = _label("", 11, "text_muted", wrap=True)
         srow.addWidget(self.status_lbl, 1)
+        self.btn_resume = _btn("从断点继续", ghost=True)
+        self.btn_resume.clicked.connect(self.resume_requested.emit)
+        self.btn_resume.setVisible(False)
+        srow.addWidget(self.btn_resume)
+        self.btn_run = _btn("▶  运行", primary=True)
+        self.btn_run.clicked.connect(self.run_requested.emit)
+        srow.addWidget(self.btn_run)
+        self.btn_stop = _btn("■  停止", danger=True)
+        self.btn_stop.clicked.connect(self.stop_requested.emit)
+        self.btn_stop.setVisible(False)
+        srow.addWidget(self.btn_stop)
         info_card.lay.addLayout(srow)
+
         self.relay_lbl = _label("", 11, "text_dim", wrap=True)
         self.relay_lbl.setProperty("_fg_key", "text_dim")
         info_card.lay.addWidget(self.relay_lbl)
-        rl.addWidget(info_card)
 
-        steps_card = _SectionCard("步骤编排", "apps", "按住左侧 ⋮⋮ 拖拽调整顺序", pad=16)
-        self.steps_holder = QWidget()
-        self.steps_lay = QVBoxLayout(self.steps_holder)
-        self.steps_lay.setContentsMargins(0, 0, 0, 0)
-        self.steps_lay.setSpacing(10)
-        self.steps_scroll = self._wrap_scroll(self.steps_holder)
-        steps_card.lay.addWidget(self.steps_scroll, 1)
-        foot = QHBoxLayout()
-        foot.setSpacing(8)
-        self.btn_add_step = _btn("＋ 添加步骤", primary=True, height=38)
-        self.btn_add_step.clicked.connect(self._add_step)
-        foot.addWidget(self.btn_add_step)
-        foot.addStretch(1)
-        self.btn_view_logs = _btn("查看运行日志", ghost=True, height=36)
-        self.btn_view_logs.clicked.connect(self.open_logs_requested.emit)
-        foot.addWidget(self.btn_view_logs)
-        steps_card.lay.addLayout(foot)
-        rl.addWidget(steps_card, 1)
+        # 步骤速览（只读摘要，一行一步；编辑进编排器）
+        self.steps_summary = QPlainTextEdit()
+        self.steps_summary.setReadOnly(True)
+        self.steps_summary.setProperty("_auto_ui", "log_box")
+        _restyle_log_box(self.steps_summary)
+        sf = QFont("Microsoft YaHei UI")
+        sf.setPixelSize(11)
+        self.steps_summary.setFont(sf)
+        info_card.lay.addWidget(self.steps_summary, 1)
+        rl.addWidget(info_card, 1)
 
         outer.addWidget(right_w, 1)
 
@@ -2172,7 +2170,7 @@ class AutomationPage(QWidget):
 
     # ---------- 刷新 ----------
     def reload(self) -> None:
-        """重建左侧链列表与右侧步骤卡片（保存 / 切换 / 运行中状态变化时调用）。"""
+        """重建左侧链列表与右侧概览（保存 / 切换 / 运行中状态变化时调用）。"""
         chains = self.chains()
         if chains:
             self._current_index = max(0, min(self._current_index, len(chains) - 1))
@@ -2197,29 +2195,19 @@ class AutomationPage(QWidget):
             self.chain_lay.addWidget(row)
         self.chain_lay.addStretch(1)
 
-        # 右侧步骤列表
+        # 右侧概览（紧凑速览；无编辑卡片）
         c = self.current_chain()
-        while self.steps_lay.count():
-            item = self.steps_lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.deleteLater()
-        self._cards = []
-        self._btn_resume_wanted = False
         if c is None:
             self.title_lbl.setText("还没有脚本链")
             self.status_lbl.setText("")
             self.relay_lbl.setText("")
-            self.status_dot.setProperty("_fg_key", "text_muted")
-            tint(self.status_dot, THEME.p.text_muted)
+            self.steps_summary.setPlainText("")
+            self.steps_summary.setVisible(False)
             self.summary_lbl.setText("")
             self.summary_lbl.setVisible(False)
-            self.steps_lay.addWidget(_EmptyState(
-                "rocket", "创建第一条脚本链",
-                "把多个自动化程序按顺序串起来，支持断点续跑、定时触发与完成后通知。",
-                action_text="＋ 新建链", action_cb=self._add_chain))
-            self.steps_lay.addStretch(1)
+            self.status_dot.setProperty("_fg_key", "text_muted")
+            tint(self.status_dot, THEME.p.text_muted)
+            self._btn_resume_wanted = False
             self._sync_buttons()
             return
         self.title_lbl.setText(str(c.get("name") or "未命名链"))
@@ -2227,33 +2215,6 @@ class AutomationPage(QWidget):
                                % (chain_relay.pre_action_desc(c),
                                   chain_relay.post_action_desc(c)))
         steps = c.get("steps") or []
-        if not steps:
-            self.steps_lay.addWidget(_EmptyState(
-                "add", "这条链还没有步骤",
-                "按顺序把要依次运行的自动化程序、脚本或等待时间加进来。",
-                action_text="＋ 添加第一步", action_cb=self._add_step))
-        else:
-            same_chain = st.get("chain") == c.get("name")
-            step_states = (st.get("step_states")
-                           if same_chain and isinstance(st.get("step_states"), list) else [])
-            for i, d in enumerate(steps):
-                ss = (step_states[i]
-                      if i < len(step_states) and isinstance(step_states[i], dict) else {})
-                card = StepCard(
-                    i, automation.ScriptStep.from_dict(d), len(steps),
-                    run_status=str(ss.get("status") or ""),
-                    run_detail=str(ss.get("detail") or ""),
-                    drag_cb=lambda idx=i: self._start_step_drag(idx))
-                card.edited.connect(self._edit_step)
-                card.removed.connect(self._remove_step)
-                card.moved.connect(self._move_step)
-                card.toggled.connect(self._toggle_step)
-                card.dropped.connect(self._drop_step)
-                card.run_from.connect(self._run_from_step)
-                self.steps_lay.addWidget(card)
-                self._cards.append(card)
-        self.steps_lay.addStretch(1)
-
         n_enabled = sum(1 for d in steps if isinstance(d, dict) and d.get("enabled", True))
         if steps:
             self.summary_lbl.setText("共 %d 步 · 启用 %d 步" % (len(steps), n_enabled))
@@ -2262,24 +2223,71 @@ class AutomationPage(QWidget):
             self.summary_lbl.setText("")
             self.summary_lbl.setVisible(False)
 
+        # 只读步骤速览：一行一步（编号 + 名称 + 判定/等待摘要）
+        lines = []
+        for i, d in enumerate(steps):
+            s = automation.ScriptStep.from_dict(d)
+            mark = "→" if s.enabled else "×"
+            lines.append("%02d %s %s" % (i + 1, mark, self._step_summary(s)))
+        self.steps_summary.setPlainText(
+            "\n".join(lines) if lines else
+            "这条链还没有步骤；点「打开编排器」添加第一步。")
+        self.steps_summary.setVisible(True)
+
+        same_chain = st.get("chain") == c.get("name")
+        step_states = (st.get("step_states")
+                       if same_chain and isinstance(st.get("step_states"), list) else [])
+        n_done = sum(1 for ss in step_states[:len(steps)]
+                     if isinstance(ss, dict)
+                     and ss.get("status") in ("done", "timeout", "skipped"))
+        running_now = any(isinstance(ss, dict) and ss.get("status") == "running"
+                          for ss in step_states[:len(steps)])
+
         pending = (c.get("name") == pending_chain and pending_idx >= 0
                    and pending_idx < len(steps))
         self._btn_resume_wanted = bool(pending) and not self._running
         if self._running:
             self.status_dot.setProperty("_fg_key", "accent")
             tint(self.status_dot, THEME.p.accent)
+            if running_now:
+                cur = next((i for i, ss in enumerate(step_states[:len(steps)])
+                            if isinstance(ss, dict) and ss.get("status") == "running"), None)
+                if cur is not None:
+                    s = automation.ScriptStep.from_dict(steps[cur])
+                    self.status_lbl.setText(
+                        "正在运行第 %d 步「%s」…（已完成 %d/%d）"
+                        % (cur + 1, s.name or "?", n_done, len(steps)))
+                else:
+                    self.status_lbl.setText("正在运行…")
+            else:
+                self.status_lbl.setText("正在运行…")
         elif pending:
             self.status_dot.setProperty("_fg_key", "warning")
             tint(self.status_dot, THEME.p.warning)
             self.status_lbl.setText(
-                "上次运行在步骤 %d「%s」处中断，可点「从断点继续」跳过已完成的步骤。"
+                "上次运行在步骤 %d「%s」处中断（已完成 %d/%d），可点「从断点继续」。"
                 % (pending_idx + 1,
-                   automation.ScriptStep.from_dict(steps[pending_idx]).name or "?"))
+                   automation.ScriptStep.from_dict(steps[pending_idx]).name or "?",
+                   n_done, len(steps)))
         else:
             self.status_dot.setProperty("_fg_key", "success")
             tint(self.status_dot, THEME.p.success)
-            self.status_lbl.setText("就绪：点「运行」按顺序执行这条链，每一步都会写入日志。")
+            self.status_lbl.setText(
+                "就绪：点「运行」按顺序执行这条链；执行窗口会实时显示每步状态。")
         self._sync_buttons()
+
+    @staticmethod
+    def _step_summary(s: automation.ScriptStep) -> str:
+        """速览行摘要：名称 + 判定/等待 + 超时/停用标记。"""
+        name = s.name or ("等待" if s.is_wait() else os.path.basename(s.path) or "（未命名）")
+        if s.is_wait():
+            body = automation.wait_step_desc(s)
+        else:
+            body = "判定：" + s.finish_desc()
+            if s.timeout_minutes > 0:
+                body += " · 超时 %s" % automation.timeout_desc(s.timeout_minutes)
+        tag = "" if s.enabled else " · 已停用"
+        return "%s — %s%s" % (name, body, tag)
 
     def _sync_buttons(self) -> None:
         has_chain = bool(self.chains())
@@ -2289,12 +2297,10 @@ class AutomationPage(QWidget):
         self.btn_chain_settings.setEnabled(has_chain and not self._running)
         self.btn_stop.setVisible(self._running)
         self.btn_resume.setVisible(self._btn_resume_wanted)
-        self.btn_add_step.setEnabled(has_chain and not self._running)
         self.btn_add_chain.setEnabled(not self._running)
         self.btn_rename_chain.setEnabled(has_chain and not self._running)
         self.btn_del_chain.setEnabled(has_chain and len(self.chains()) > 1 and not self._running)
-        for card in self._cards:
-            card.setEnabled(not self._running)
+        self.btn_editor.setEnabled(not self._running)
 
     def _select_chain(self, index: int) -> None:
         if self._running:
@@ -2368,123 +2374,21 @@ class AutomationPage(QWidget):
             self.save()
             self.reload()
 
-    # ---------- 步骤管理 ----------
-    def _add_step(self) -> None:
-        c = self.current_chain()
-        if c is None:
-            return
-        dlg = StepDialog(self.window())
-        if dlg.exec():
-            c.setdefault("steps", []).append(dlg.step.to_dict())
-            self.save()
-            self.reload()
-
-    def _edit_step(self, idx: int) -> None:
-        c = self.current_chain()
-        if not c:
-            return
-        steps = c.setdefault("steps", [])
-        if not (0 <= idx < len(steps)):
-            return
-        dlg = StepDialog(self.window(), automation.ScriptStep.from_dict(steps[idx]))
-        if dlg.exec():
-            steps[idx] = dlg.step.to_dict()
-            self.save()
-            self.reload()
-
-    def _remove_step(self, idx: int) -> None:
-        c = self.current_chain()
-        if not c:
-            return
-        steps = c.setdefault("steps", [])
-        if 0 <= idx < len(steps):
-            steps.pop(idx)
-            self.save()
-            self.reload()
-
-    def _move_step(self, idx: int, delta: int) -> None:
-        c = self.current_chain()
-        if not c:
-            return
-        steps = c.setdefault("steps", [])
-        j = idx + delta
-        if 0 <= idx < len(steps) and 0 <= j < len(steps):
-            steps[idx], steps[j] = steps[j], steps[idx]
-            self.save()
-            self.reload()
-
-    def _run_from_step(self, idx: int) -> None:
-        """从指定步骤开始运行（跳过前面步骤；运行中忽略）。"""
-        if self._running:
-            return
-        c = self.current_chain()
-        steps = (c or {}).get("steps") or []
-        if not c or not (0 <= idx < len(steps)):
-            return
-        self.run_from_requested.emit(idx)
-
-    def _toggle_step(self, idx: int, on: bool) -> None:
-        c = self.current_chain()
-        if not c:
-            return
-        steps = c.setdefault("steps", [])
-        if 0 <= idx < len(steps):
-            steps[idx]["enabled"] = bool(on)
-            self.save()
-            self.reload()
-
-    # ---------- 拖拽排序 ----------
-    def _start_step_drag(self, idx: int) -> None:
-        """从步骤手柄发起内部拖拽；MIME 携带源步骤序号。"""
-        if self._running or not (0 <= idx < len(self._cards)):
-            return
-        drag = QDrag(self._cards[idx])
-        md = QMimeData()
-        md.setText("dc-step:%d" % idx)
-        drag.setMimeData(md)
-        drag.exec(Qt.MoveAction)
-
-    def _drop_step(self, src: int, target: int, before: bool) -> None:
-        if not self._reorder_step(src, target, before):
-            return
-        # 延迟到 QDrag.exec() 返回后再重建卡片，避免拖拽期间销毁源控件
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, self.reload)
-
-    def _reorder_step(self, src: int, target: int, before: bool = True) -> bool:
-        """把 src 步插入到 target 步之前/之后；返回是否发生变化。"""
-        c = self.current_chain()
-        if c is None or self._running:
-            return False
-        steps = c.setdefault("steps", [])
-        n = len(steps)
-        if not (0 <= src < n and 0 <= target < n) or src == target:
-            return False
-        moved = steps.pop(src)
-        t = target if target < src else target - 1
-        insert_at = t if before else t + 1
-        insert_at = max(0, min(len(steps), insert_at))
-        steps.insert(insert_at, moved)
-        self.save()
-        return True
-
     # ---------- 运行时状态 ----------
     def set_running(self, running: bool) -> None:
         self._running = running
         if not running:
             self.reload()
         else:
-            self.btn_resume.setVisible(False)
-            for card in self._cards:
-                card.setEnabled(False)
-            self._sync_buttons()
+            self._btn_resume_wanted = False
+            self.reload()
 
     def set_status(self, text: str) -> None:
         self.status_lbl.setText(text)
 
     def set_step_state(self, index: int, status: str, detail: str = "") -> None:
-        if 0 <= index < len(self._cards):
-            self._cards[index].set_run_state(status, detail)
+        """运行时只读速览：仅把状态反映到状态行（不重建 UI）。"""
+        self.reload()
 
     def refresh_theme(self) -> None:
         _restyle_auto_ui(self)
