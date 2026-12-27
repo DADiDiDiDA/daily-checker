@@ -34,7 +34,7 @@ STATUS_TEXT = {
     "timeout": "超时",
     "skipped": "已跳过",
 }
-KIND_TEXT = {qe.SCHED_FG: "前台", qe.SCHED_BG: "后台"}
+KIND_TEXT = {qe.SCHED_FG: "前台", qe.SCHED_BG: "后台", qe.SCHED_SOLO: "单独运行"}
 RUN_STATUS_TEXT = {"done": "全部完成", "failed": "有失败", "stopped": "已停止",
                    "running": "运行中", "": "—"}
 
@@ -95,7 +95,9 @@ class SlotCard(Card):
         top.addWidget(self.name_lbl, 1)
         kind = entry.get("kind") or qe.SCHED_FG
         top.addWidget(_TagBadge(KIND_TEXT.get(kind, kind),
-                                qe.KIND_SPECIAL if kind == qe.SCHED_FG else qe.KIND_NORMAL))
+                                qe.KIND_SPECIAL if kind == qe.SCHED_FG
+                                else (qe.KIND_EXCLUSIVE if kind == qe.SCHED_SOLO
+                                      else qe.KIND_NORMAL)))
         top.addStretch(1)
         st = entry.get("status") or "running"
         self.status_badge = _EntryStatusBadge(STATUS_TEXT.get(st, st), st)

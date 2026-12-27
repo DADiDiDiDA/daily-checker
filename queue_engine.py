@@ -30,21 +30,25 @@ import core
 
 # ==================== 常量 / 默认值 ====================
 
-KIND_NORMAL = "normal"      # 普通标签 → 后台类
-KIND_SPECIAL = "special"    # 特殊标签 → 前台类
-TAG_KINDS = (KIND_NORMAL, KIND_SPECIAL)
+KIND_NORMAL = "normal"        # 后台类：可并发
+KIND_SPECIAL = "special"      # 前台类：逐个运行（可与 1 个后台配对）
+KIND_EXCLUSIVE = "exclusive"  # 单独运行：独占，运行时不允许任何其他任务
+TAG_KINDS = (KIND_NORMAL, KIND_SPECIAL, KIND_EXCLUSIVE)
 
 SCHED_BG = "bg"
 SCHED_FG = "fg"
+SCHED_SOLO = "solo"
 
 ITEM_TYPES = ("exe", "bat", "py")
 
-BUILTIN_TAG_IDS = ("tag_foreground", "tag_background")
+BUILTIN_TAG_IDS = ("tag_foreground", "tag_background", "tag_solo")
 DEFAULT_TAGS = [
     {"id": "tag_foreground", "name": "前台标签", "kind": KIND_SPECIAL, "builtin": True},
     {"id": "tag_background", "name": "后台标签", "kind": KIND_NORMAL, "builtin": True},
+    {"id": "tag_solo", "name": "单独运行", "kind": KIND_EXCLUSIVE, "builtin": True},
 ]
 DEFAULT_FOREGROUND_TAG = "tag_foreground"
+DEFAULT_SOLO_TAG = "tag_solo"
 
 DEFAULT_SETTINGS = {
     "default_refresh_time": "04:00",
@@ -353,7 +357,7 @@ def find_tag(tags: List[dict], tag_id: str) -> Optional[dict]:
 
 
 def tag_kind_of_ids(tag_ids: List[str], tags: List[dict]) -> str:
-    """返回标签组的类型：""（无标签）/ "normal" / "special"。清洗后不会混。"""
+    """返回标签组的运行状态：""（无标签）/ "normal" / "special" / "exclusive"。"""
     for tid in tag_ids or []:
         t = find_tag(tags, tid)
         if t is not None and t.get("kind") in TAG_KINDS:
@@ -362,7 +366,7 @@ def tag_kind_of_ids(tag_ids: List[str], tags: List[dict]) -> str:
 
 
 def validate_item_tags(tag_ids, tags: List[dict]) -> Tuple[bool, List[str], str]:
-    """校验任务的标签组：丢弃未知 id、去重；普通+特殊混用 → 拒绝。"""
+    """校验任务的标签组：丢弃未知 id、去重；三种运行状态混用 → 拒绝。"""
     known: List[str] = []
     kinds = set()
     for tid in tag_ids or []:
@@ -374,14 +378,18 @@ def validate_item_tags(tag_ids, tags: List[dict]) -> Tuple[bool, List[str], str]
         known.append(tid)
         kinds.add(t.get("kind"))
     if len(kinds) > 1:
-        return False, [], "同一任务不能同时包含普通标签和特殊标签"
+        return False, [], "运行状态不能混选：前台 / 后台 / 单独运行三类互斥"
     return True, known, ""
 
 
 def item_sched_kind(tag_ids: List[str], tags: List[dict]) -> str:
-    """调度归类：普通类型 → 后台；特殊类型 / 无标签 → 前台（保守，逐个跑）。"""
+    """调度归类：后台类 → 后台；单独运行 → 独占；前台类 / 无标签 → 前台（保守）。"""
     k = tag_kind_of_ids(tag_ids, tags)
-    return SCHED_BG if k == KIND_NORMAL else SCHED_FG
+    if k == KIND_NORMAL:
+        return SCHED_BG
+    if k == KIND_EXCLUSIVE:
+        return SCHED_SOLO
+    return SCHED_FG
 
 
 def default_item_tags(tags: List[dict]) -> List[str]:
@@ -693,7 +701,7 @@ def _sanitize_state(st) -> dict:
                 "item_id": str(e.get("item_id") or ""),
                 "name": str(e.get("name") or ""),
                 "path": str(e.get("path") or ""),
-                "kind": e.get("kind") if e.get("kind") in (SCHED_BG, SCHED_FG) else SCHED_FG,
+                "kind": e.get("kind") if e.get("kind") in (SCHED_BG, SCHED_FG, SCHED_SOLO) else SCHED_FG,
                 "status": str(e.get("status") or "pending"),
                 "attempt": max(0, int(_to_number(e.get("attempt", 0), 0))),
                 "started_at": str(e.get("started_at") or ""),
@@ -942,6 +950,16 @@ def simulate_schedule(entries: List[dict], settings: dict,
     while pending or running:
         # —— 复刻 _fill 的启动决策 ——
         while pending and len(running) < concurrency:
+            if any(r["kind"] == SCHED_SOLO for r in running):
+                break   # 单独运行独占：不启动任何其他任务
+            if pending[0].get("kind") == SCHED_SOLO:
+                if running:
+                    break   # 独占轮到队首：等其他全部结束
+                e = pop_kind(SCHED_SOLO)
+                if e is not None:
+                    _sim_start(order, running, e, t, elapsed_of,
+                               "单独运行（独占，结束后才跑其他）")
+                continue
             fg_running = any(r["kind"] == SCHED_FG for r in running)
             bg_running = any(r["kind"] == SCHED_BG for r in running)
             has_fg = has_kind(SCHED_FG)
@@ -1275,6 +1293,17 @@ class QueueRunner:
 
     def _fill(self, now: float) -> None:
         while len(self.running) < self.concurrency and self.pending:
+            # 单独运行独占（v1.10.13）：运行中不启动任何其他任务；
+            # 排到队首（前面的任务都已处理）时等其他全部结束才开始
+            if any(s["entry"].get("kind") == SCHED_SOLO
+                   for s in self.running.values()):
+                break
+            if self.pending and self.pending[0].get("kind") == SCHED_SOLO:
+                if self.running:
+                    break   # 独占轮到队首：等槽位全部清空
+                entry = self._pop_pending(SCHED_SOLO)
+                self._start(entry, now)
+                continue
             fg_running = any(s["entry"].get("kind") == SCHED_FG
                              for s in self.running.values())
             bg_running = any(s["entry"].get("kind") == SCHED_BG
@@ -1313,7 +1342,8 @@ class QueueRunner:
         entry["ended_at"] = ""
         entry["elapsed_sec"] = 0
         entry["detail"] = "运行中（第 %d 次尝试）" % entry["attempt"]
-        kind_txt = "后台" if entry.get("kind") == SCHED_BG else "前台"
+        kind_txt = {"bg": "后台", "solo": "单独运行"}.get(
+            entry.get("kind"), "前台")
         try:
             proc = self._spawn(entry)
         except Exception as e:

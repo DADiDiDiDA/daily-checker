@@ -1735,9 +1735,11 @@ class ProgramRow(Card):
 class _ProgramDialog(ThemedDialog):
     """手动添加 / 编辑程序库条目。"""
 
-    def __init__(self, parent, taken=(), editing: dict | None = None):
+    def __init__(self, parent, taken=(), editing: dict | None = None,
+                 cfg: dict | None = None):
         super().__init__(parent, "编辑程序" if editing else "添加程序", 560)
         self.taken = {str(t) for t in (taken or ()) if t}
+        self.cfg = cfg
         editing = editing or {}
 
         # ---- 组一：基本信息 ----
@@ -1782,16 +1784,33 @@ class _ProgramDialog(ThemedDialog):
                             self.ed_interp)[0])
         base_card.lay.addWidget(self.interp_wrap)
 
-        # 游戏 / 模拟器进程名（v1.10.11）：队列导入时据此自动打前台标签
+        # 游戏进程名（v1.10.13）：游戏实际跑起来的进程；模拟器进程 → 队列导入打后台
+        grow = QHBoxLayout()
+        grow.setSpacing(6)
         self.ed_game_process = _line_edit(
-            "如 MuMuNxDevice.exe、HD-Player.exe（留空 = 不依赖模拟器）",
+            "如 MuMuNxDevice.exe（模拟器）、YuanShen.exe（PC 游戏）；可逗号分隔多个",
             str(editing.get("game_process") or ""))
-        base_card.lay.addWidget(_field(
-            "游戏 / 模拟器进程名（可选）", self.ed_game_process)[0])
+        grow.addWidget(self.ed_game_process, 1)
+        if cfg is not None:
+            self.btn_gp_from_chain = _btn("从链读取", ghost=True)
+            self.btn_gp_from_chain.setFixedHeight(30)
+            self.btn_gp_from_chain.setToolTip(
+                "从脚本链步骤的「游戏进程名」判定字段读取（按路径/名称匹配本程序）")
+            self.btn_gp_from_chain.clicked.connect(self._gp_from_chain)
+            grow.addWidget(self.btn_gp_from_chain)
+        base_card.lay.addWidget(_field("游戏进程名（可选）", grow)[0])
         base_card.lay.addWidget(_label(
-            "填写该程序启动的游戏或模拟器进程名后，「从程序库导入」队列执行时会自动打"
-            "前台（特殊）标签，逐个运行避免并发抢占模拟器；多个进程用逗号分隔。",
-            10, "text_muted", wrap=True))
+            "填游戏实际运行的进程名（模拟器游戏填 MuMuNxDevice.exe 这类模拟器进程，"
+            "PC 游戏填游戏进程）。「从程序库导入」队列执行时按内置模拟器名单自动判定"
+            "运行状态：模拟器进程 → 后台可并发；其余或未填 → 前台逐个运行。"
+            "点「从链读取」可自动从脚本链步骤里读取。", 10, "text_muted", wrap=True))
+        # 编辑已有条目且未填时，自动从链预填一次
+        if cfg is not None and editing and \
+                not str(editing.get("game_process") or "").strip():
+            inferred = automation.infer_game_processes(cfg).get(
+                str(editing.get("name") or "").strip(), "")
+            if inferred:
+                self.ed_game_process.setText(inferred)
         self.body.addWidget(base_card)
 
         # ---- 组二：启动参数 ----
@@ -1851,6 +1870,24 @@ class _ProgramDialog(ThemedDialog):
         auto = automation.detect_args_for(path)
         if auto and not self.ed_args.text().strip():
             self.ed_args.setText(auto)
+
+    def _gp_from_chain(self) -> None:
+        """从脚本链读取本程序的游戏进程名（按名称匹配，v1.10.13）。"""
+        if self.cfg is None:
+            return
+        gp = automation.infer_game_processes(self.cfg).get(
+            self.ed_name.text().strip(), "")
+        if gp:
+            self.ed_game_process.setText(gp)
+            self.lbl_err.setProperty("_fg_key", "text_muted")
+            tint(self.lbl_err, THEME.p.text_muted)
+            self.lbl_err.setText("已从脚本链读取游戏进程名：%s" % gp)
+        else:
+            self.lbl_err.setProperty("_fg_key", "danger")
+            tint(self.lbl_err, THEME.p.danger)
+            self.lbl_err.setText(
+                "脚本链里没有匹配「%s」且填了「游戏进程名」的步骤；"
+                "请手动填写，或先在链步骤里补上" % self.ed_name.text().strip())
 
     def _sync_py_btn(self) -> None:
         """路径是 Python 脚本时显示「✎ 编辑」（v1.10.11）。"""

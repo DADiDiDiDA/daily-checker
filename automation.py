@@ -372,6 +372,60 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
     return True
 
 
+# 内置模拟器进程特征（v1.10.13）：游戏进程名匹配任意片段 → 模拟器类 → 后台
+EMULATOR_PROC_PATTERNS = (
+    "mumu", "nemu", "nxdevice",          # MuMu
+    "ldplayer", "dnplayer", "ldbox",     # 雷电
+    "nox",                                # 夜神
+    "bluestacks", "hd-player", "hdplayer",  # BlueStacks
+    "memu", "memuheadless",               # 逍遥
+    "txgameassistant", "aow_exe", "gameassist",  # 腾讯手游助手
+    "emulator", "leidian", "xiaoyao", "wangyi",  # 通用词与中文拼音
+)
+
+
+def is_emulator_process(game_process: str) -> bool:
+    """判断游戏进程名是否为模拟器类（内置名单子串匹配，大小写不敏感）。"""
+    low = str(game_process or "").strip().lower()
+    if not low:
+        return False
+    return any(pat in low for pat in EMULATOR_PROC_PATTERNS)
+
+
+def infer_game_processes(cfg: dict) -> dict[str, str]:
+    """从脚本链推断各程序的游戏进程名（v1.10.13）。
+
+    链步骤的「游戏进程名」判定字段（game_process_name，可逗号分隔多个）：
+    程序步骤启用且填了该字段 → 记为该程序的游戏进程；按 路径 → 名称 匹配
+    程序库条目，同名程序取先出现的链。返回 {程序名: 游戏进程名}。
+    """
+    progs = get_programs(cfg)
+    by_path: dict[str, str] = {}
+    for p in progs:
+        low = str(p.get("path") or "").strip().lower()
+        if low:
+            by_path.setdefault(os.path.normcase(low), p["name"])
+    out: dict[str, str] = {}
+    for c in automation_cfg(cfg).get("chains") or []:
+        if not isinstance(c, dict):
+            continue
+        for s in (c.get("steps") or []):
+            if not isinstance(s, dict) or not s.get("enabled", True):
+                continue
+            if s.get("type") == "wait":
+                continue
+            gp = str(s.get("game_process_name") or "").strip()
+            if not gp:
+                continue
+            name = str(s.get("name") or "").strip()
+            low = os.path.normcase(str(s.get("path") or "").strip().lower())
+            prog_name = by_path.get(low) or next(
+                (p["name"] for p in progs if p["name"] == name), "")
+            if prog_name and prog_name not in out:
+                out[prog_name] = gp
+    return out
+
+
 def sync_program_from_queue(cfg: dict, name: str, path: str, args: str,
                             type_: str) -> bool:
     """队列任务改动写回程序库（v1.10.12 双向同步）：

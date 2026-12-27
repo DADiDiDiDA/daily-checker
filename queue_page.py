@@ -120,7 +120,7 @@ def _line_edit(placeholder: str = "", text: str = "") -> QLineEdit:
 
 
 class _TagBadge(QLabel):
-    """标签小徽标：特殊（前台类）用强调色，普通（后台类）用中性色。"""
+    """运行状态徽标：前台=强调色，后台=中性色，单独运行=警示色。"""
 
     def __init__(self, text: str, kind: str, parent=None):
         super().__init__(text, parent)
@@ -132,6 +132,9 @@ class _TagBadge(QLabel):
         p = THEME.p
         if kind == qe.KIND_SPECIAL:
             scoped(self, f"background:{rgba(p.accent,0.16)};color:{p.accent};"
+                         f"border-radius:8px;padding:0 8px;")
+        elif kind == qe.KIND_EXCLUSIVE:
+            scoped(self, f"background:{rgba(p.warning,0.18)};color:{p.warning};"
                          f"border-radius:8px;padding:0 8px;")
         else:
             scoped(self, f"background:{rgba(p.text,0.08)};color:{p.text_dim};"
@@ -272,17 +275,19 @@ class QueueItemDialog(ThemedDialog):
         mrow.addStretch(1)
         self.body.addLayout(mrow)
 
-        self.body.addWidget(_label("标签（普通与特殊不能混选；不选按前台处理）", 11, "text_muted"))
+        self.body.addWidget(_label("运行状态（前台 / 后台 / 单独运行，三类不混选；"
+                                   "不选按前台处理）", 11, "text_muted"))
         tag_wrap = QWidget()
         tl = QVBoxLayout(tag_wrap)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(6)
         self._tag_btns: dict = {}
-        for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL):
+        kind_names = {qe.KIND_SPECIAL: "前台", qe.KIND_NORMAL: "后台",
+                      qe.KIND_EXCLUSIVE: "单独运行"}
+        for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL, qe.KIND_EXCLUSIVE):
             row = QHBoxLayout()
             row.setSpacing(6)
-            row.addWidget(_label("前台类" if kind == qe.KIND_SPECIAL else "后台类",
-                                 11, "text_muted"))
+            row.addWidget(_label(kind_names[kind], 11, "text_muted"))
             for t in self.tags:
                 if t.get("kind") != kind:
                     continue
@@ -412,11 +417,14 @@ class QueueItemDialog(ThemedDialog):
     def _sync_tag_state(self) -> None:
         sel = self.selected_tags()
         if not sel:
-            self.lbl_tag_state.setText("当前未选标签（按前台处理，逐个运行）")
+            self.lbl_tag_state.setText("当前未选（按前台处理，逐个运行）")
             return
         kind = qe.tag_kind_of_ids(sel, self.tags)
-        self.lbl_tag_state.setText(
-            "当前已选：%s" % ("前台类（特殊标签）" if kind == qe.KIND_SPECIAL else "后台类（普通标签）"))
+        desc = {qe.KIND_SPECIAL: "前台（逐个运行，可与 1 个后台配对）",
+                qe.KIND_NORMAL: "后台（可并发）",
+                qe.KIND_EXCLUSIVE: "单独运行（独占：等其他全部结束才开始，"
+                                   "运行期间不启动任何任务）"}.get(kind, "")
+        self.lbl_tag_state.setText("当前运行状态：%s" % desc)
 
     def _pick(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -539,7 +547,7 @@ class _ProgPickDialog(ThemedDialog):
 
 
 class _ProgImportQueueDialog(ThemedDialog):
-    """从程序库批量导入队列任务：勾选后按 game_process 自动打前后台标签。"""
+    """从程序库批量导入队列任务：按游戏进程自动判定运行状态（模拟器→后台）。"""
 
     def __init__(self, parent, cfg: dict):
         super().__init__(parent, "从程序库导入任务", 560)
@@ -557,10 +565,13 @@ class _ProgImportQueueDialog(ThemedDialog):
         rows = self._rows
         # v1.10.12：从链里推断各程序的每日刷新时刻（周期任务 / 更新除外）
         self._refresh_map = automation.infer_refresh_times(cfg)
+        # v1.10.13：游戏进程 = 手填值优先，没填自动从链步骤的「游戏进程名」读取
+        self._gp_map = automation.infer_game_processes(cfg)
         self.body.addWidget(_label(
             "勾选要导入的程序：任务会引用程序库条目（路径/参数实时同步）。"
-            "填了「游戏 / 模拟器进程名」的程序视为模拟器类，默认打后台（普通）标签"
-            "可并发；其余默认打前台（特殊）标签逐个运行。", 11, "text_muted", wrap=True))
+            "运行状态按「游戏进程名」自动判定——匹配内置模拟器名单（MuMu / 雷电 / "
+            "夜神 / BlueStacks / 逍遥等）→ 后台可并发；其余游戏进程或未填 → 前台"
+            "逐个运行。程序库没填的自动从脚本链读取。", 11, "text_muted", wrap=True))
         # 全选 / 全不选（v1.10.12）
         sel_row = QHBoxLayout()
         sel_row.setSpacing(8)
@@ -586,9 +597,14 @@ class _ProgImportQueueDialog(ThemedDialog):
             rl = QHBoxLayout(row)
             rl.setContentsMargins(12, 8, 12, 8)
             rl.setSpacing(8)
-            gp = str(p.get("game_process") or "").strip()
+            gp = self._gp_of(p)
             rt = self._refresh_map.get(p["name"], "")
-            badge_txt = ("后台 · 模拟器（%s）" % gp) if gp else "前台 · 逐个运行"
+            if gp and automation.is_emulator_process(gp):
+                badge_txt = "后台 · 模拟器（%s）" % gp
+            elif gp:
+                badge_txt = "前台 · 游戏进程（%s）" % gp
+            else:
+                badge_txt = "前台 · 未识别到游戏进程"
             if rt:
                 badge_txt += " · 刷新 %s" % rt
             info = _label("%s   ·   %s" % (p["name"], badge_txt), 12,
@@ -633,13 +649,19 @@ class _ProgImportQueueDialog(ThemedDialog):
         """返回勾选导入的程序条目列表。"""
         return [self._rows[i][0] for i in sw_idx(self._checks)]
 
-    def planned_item(self, p: dict) -> dict:
-        """把程序条目转成 add_item 数据（含自动标签与推断的刷新时间）。"""
+    def _gp_of(self, p: dict) -> str:
+        """程序的游戏进程：手填值优先，没填自动从脚本链读取（v1.10.13）。"""
         gp = str(p.get("game_process") or "").strip()
+        return gp or self._gp_map.get(p["name"], "")
+
+    def planned_item(self, p: dict) -> dict:
+        """把程序条目转成 add_item 数据（含自动运行状态与推断的刷新时间）。"""
+        gp = self._gp_of(p)
         fg = qe.DEFAULT_FOREGROUND_TAG
         bg = qe.BUILTIN_TAG_IDS[1] if len(qe.BUILTIN_TAG_IDS) > 1 else ""
-        # v1.10.12：模拟器类（填了游戏/模拟器进程名）→ 后台可并发；其余 → 前台
-        tags = [bg] if (gp and bg) else [fg]
+        # v1.10.13：游戏进程匹配内置模拟器名单 → 后台可并发；其余 → 前台
+        tags = [bg] if (gp and automation.is_emulator_process(gp) and bg) \
+            else [fg]
         return {
             "name": p["name"],
             "path": p["path"],
@@ -705,7 +727,8 @@ class _PlanPreviewDialog(ThemedDialog):
         v.addWidget(_label("预计总用时约 %d 分 %d 秒（顺序如下）" % (h, m),
                            13, "text", bold=True))
         for o in order:
-            kind_txt = "前台" if o["kind"] == qe.SCHED_FG else "后台"
+            kind_txt = {"fg": "前台", "bg": "后台", "solo": "单独运行"}.get(
+                o["kind"], "前台")
             row = _label(
                 "%02d. [%s] %s — %d:%02d 启动，约 %d:%02d 完成 · %s"
                 % (o["seq"], kind_txt, o["name"],
@@ -734,6 +757,12 @@ class _PlanPreviewDialog(ThemedDialog):
 
 # ============================================================ 标签管理对话框
 
+_KIND_TXT = {qe.KIND_NORMAL: "后台", qe.KIND_SPECIAL: "前台",
+             qe.KIND_EXCLUSIVE: "单独运行"}
+_KIND_NEXT = {qe.KIND_NORMAL: qe.KIND_SPECIAL,
+              qe.KIND_SPECIAL: qe.KIND_EXCLUSIVE,
+              qe.KIND_EXCLUSIVE: qe.KIND_NORMAL}
+
 class TagManagerDialog(ThemedDialog):
     """标签管理：内置锁死，自定义可改名/改类型/删除；变更立即写盘并 emit changed。"""
 
@@ -743,8 +772,9 @@ class TagManagerDialog(ThemedDialog):
         super().__init__(parent, "标签管理", 580)
         self.cfg = cfg
         self.body.addWidget(_label(
-            "内置标签名称/类型锁定、不可删除；系统按类型识别（普通 = 后台类，特殊 = 前台类），"
-            "不靠名字。同一任务不能同时含普通标签和特殊标签；删除自定义标签会自动从任务上移除。",
+            "内置标签名称/运行状态锁定、不可删除；系统按运行状态识别（后台 = 可并发，"
+            "前台 = 逐个运行，单独运行 = 独占），不靠名字。同一任务的运行状态三类互斥；"
+            "删除自定义标签会自动从任务上移除。",
             11, "text_muted", wrap=True))
 
         self.list_holder = QWidget()
@@ -765,8 +795,9 @@ class TagManagerDialog(ThemedDialog):
         self.ed_new = _line_edit("新标签名称")
         arow.addWidget(self.ed_new, 1)
         self.combo_kind = ThemedCombo(
-            [(qe.KIND_NORMAL, "普通（后台类）"), (qe.KIND_SPECIAL, "特殊（前台类）")],
-            qe.KIND_NORMAL, 150)
+            [(qe.KIND_NORMAL, "后台（可并发）"), (qe.KIND_SPECIAL, "前台（逐个运行）"),
+             (qe.KIND_EXCLUSIVE, "单独运行（独占）")],
+            qe.KIND_NORMAL, 170)
         arow.addWidget(self.combo_kind)
         btn_add = _btn("添加", primary=True)
         btn_add.clicked.connect(self._add)
@@ -802,14 +833,14 @@ class TagManagerDialog(ThemedDialog):
             rl.setContentsMargins(10, 5, 8, 5)
             rl.setSpacing(6)
             rl.addWidget(_label(t["name"], 12, "text", bold=not t.get("builtin")))
-            rl.addWidget(_TagBadge("前台类" if t.get("kind") == qe.KIND_SPECIAL else "后台类",
+            rl.addWidget(_TagBadge(_KIND_TXT.get(t.get("kind"), "前台"),
                                    t.get("kind")))
             if t.get("builtin"):
                 rl.addWidget(_label("内置 · 锁定", 10, "text_muted"))
             rl.addStretch(1)
             if not t.get("builtin"):
                 b_ren = _small_btn("改名")
-                b_kind = _small_btn("改为%s类" % ("后台" if t.get("kind") == qe.KIND_SPECIAL else "前台"))
+                b_kind = _small_btn("改为%s" % _KIND_NEXT.get(t.get("kind"), "后台"))
                 b_del = _small_btn("删除", danger=True)
                 b_ren.clicked.connect(lambda _=False, tid=t["id"]: self._rename(tid))
                 b_kind.clicked.connect(lambda _=False, tid=t["id"]: self._change_kind(tid))

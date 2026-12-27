@@ -187,7 +187,7 @@ class ProgramsPage(QWidget):
 
     def _prog_add(self) -> None:
         taken = [p["name"] for p in automation.get_programs(self.cfg)]
-        dlg = _ProgramDialog(self.window(), taken=taken)
+        dlg = _ProgramDialog(self.window(), taken=taken, cfg=self.cfg)
         if dlg.exec():
             prog = dlg.value()
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
@@ -203,7 +203,8 @@ class ProgramsPage(QWidget):
         if not cur:
             return
         taken = [p["name"] for p in automation.get_programs(self.cfg) if p["name"] != name]
-        dlg = _ProgramDialog(self.window(), taken=taken, editing=cur)
+        dlg = _ProgramDialog(self.window(), taken=taken, editing=cur,
+                             cfg=self.cfg)
         if dlg.exec():
             prog = dlg.value()
             if prog["name"] != name:
