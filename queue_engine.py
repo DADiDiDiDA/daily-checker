@@ -1953,33 +1953,76 @@ class QueueRunner:
             except Exception:
                 pass
 
+    def _close_task_script(self, slot: dict) -> None:
+        """任务结束后关闭本次启动的脚本进程树（v1.10.21）。
+
+        只针对本次启动的 PID 及其子孙，避免误杀并发运行的其他同名脚本实例；
+        若脚本已自行退出则不重复处理。
+        """
+        pid = int(getattr(slot.get("proc"), "pid", 0) or 0)
+        if pid <= 0:
+            return
+        try:
+            proc_alive = (slot["proc"].poll() is None)
+        except Exception:
+            proc_alive = True
+        snap = _process_snapshot()
+        alive = {p for p, _pp, _e in snap}
+        if not proc_alive and pid not in alive:
+            return
+        tree = _pids_with_descendants([pid]) if pid in alive else {pid}
+        try:
+            self._kill(pid)
+        except Exception:
+            pass
+        left = {p for p, _pp, _e in _process_snapshot()} & tree
+        name = str(slot["entry"].get("name") or "")
+        if left:
+            log.write("任务「%s」关闭脚本进程树后仍有残留 PID：%s"
+                      % (name, ",".join(str(p) for p in sorted(left))), "WARN")
+        else:
+            log.write("任务「%s」已关闭脚本进程（PID=%s）" % (name, pid))
+
     def _close_task_game(self, entry: dict) -> None:
         """任务结束（任何情况：完成/失败/超时/停止/重跑前）后关闭游戏（v1.10.19）。
 
         - 非模拟器的游戏进程名（PC 游戏，如 YuanShen.exe）：按进程名结束；
         - 模拟器进程名（MuMuNxDevice.exe 这类多开共用同名，按名杀会连坐所有
           设备）：读 M9A 实例配置的 EmulatorMultiInstanceNumber（多开号）→
-          MuMuManager control --vmindex N shutdown 精确关闭对应设备。
+          MuMuManager control --vmindex N shutdown 精确关闭对应设备，并用
+          info --vmindex N 核验确实停止（v1.10.21：失败重试并记录日志）。
         """
         names = self._finish_game_names(entry)
         if not names:
             return
         pc = [n for n in names if not _is_emulator_proc_name(n)]
         emu = [n for n in names if _is_emulator_proc_name(n)]
+        name = str(entry.get("name") or "")
         if pc:
             try:
-                kill_game_names(pc)
+                killed = kill_game_names(pc)
             except Exception:
-                pass
+                killed = []
+            if killed:
+                log.write("任务「%s」已关闭游戏进程：%s" % (name, ",".join(killed)))
         if emu:
             try:
                 import automation
                 target = automation.mumu_close_target(
                     str(entry.get("path") or ""), str(entry.get("args") or ""))
                 if target:
-                    automation.shutdown_mumu_device(target[0], target[1])
-            except Exception:
-                pass
+                    ok = automation.shutdown_mumu_device(target[0], target[1])
+                    if ok:
+                        log.write("任务「%s」已关闭 MuMu 设备：多开号 %d"
+                                  % (name, target[1]))
+                    else:
+                        log.write("任务「%s」关闭 MuMu 设备失败：多开号 %d，请手动检查"
+                                  % (name, target[1]), "WARN")
+                else:
+                    log.write("任务「%s」未找到 MuMuManager，无法关闭模拟器设备"
+                              % name, "WARN")
+            except Exception as e:
+                log.write("任务「%s」关闭 MuMu 设备异常：%s" % (name, e), "WARN")
 
     def _judge_finish(self, slot: dict, rc, elapsed: float) -> Tuple[str, str]:
         """按结束判定口径判断任务是否该结束（与脚本链 _run_step 的判定一致）。
@@ -2050,6 +2093,7 @@ class QueueRunner:
         entry["ended_at"] = format_time(now)
         entry["elapsed_sec"] = elapsed
         now_txt = format_time(now)
+        self._close_task_script(slot)
         self._close_task_game(entry)
         if timeout:
             detail = "超时（%g 分钟），已强杀进程树" % slot["timeout_min"]
@@ -2112,10 +2156,7 @@ class QueueRunner:
         now_txt = format_time(now)
         for iid, slot in list(self.running.items()):
             entry = slot["entry"]
-            try:
-                self._kill(getattr(slot["proc"], "pid", 0))
-            except Exception:
-                pass
+            self._close_task_script(slot)
             try:
                 slot["proc"].wait(timeout=2)
             except Exception:

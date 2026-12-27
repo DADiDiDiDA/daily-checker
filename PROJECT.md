@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.20"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.21"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -713,3 +713,10 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **文案与脚本**：超时日志/返回值改用 `timeout_desc(step.timeout_minutes)`（「3 秒」不再显示「0 分钟」）；部署脚本 `config/automation_scripts/关闭.py` 的 `taskkill` 改为 `stdout/stderr=DEVNULL` + `CREATE_NO_WINDOW`，消除 UTF-8 环境按 GBK 解码 taskkill 输出产生的 `UnicodeDecodeError` 线程堆栈。
 - **排查结论**：v1.10.8 部署后 08:33 恢复运行仍在第 3~5 步秒判完成、第 6 步返回码 5，复现确认是当时用于测试的实例由接口沙箱环境拉起，沙箱会拦截/终止其后续子进程（同样环境下 Python 子进程均以返回码 5 秒退）；改用计划任务（干净环境）启动同一实例后，Python / cmd / 记事本均正常工作。本版把这类秒退显式判失败，避免静默跳过步骤；01 链断点已回退到「前两步完成、其余待运行」，可从第 3 步继续，部署配置已清除诊断链（仅保留 01~04）。
 - **验证**：`_test/verify_dc_v19109.py` 37 项全过；`_test/verify_dc_v19108.py` 的 `script_closed` 返回码断言更新为「跑过之后非 0 仍完成 / 秒退非 0 判启动失败」，152 项全过；全套 16 套回归通过。
+
+## v1.10.21 补记：队列结束收尾补全 + 队列执行页紧凑样张
+
+- **队列结束清理缺口**：v1.10.19 的 `_complete` 只调 `_close_task_game`，不结束脚本进程（仅超时/用户停止才 `_kill` 进程树）；4 个 PC 端 MFA 去掉 `--quit-after-run` 后脚本常驻。v1.10.21 新增 `QueueRunner._close_task_script(slot)`：按 `slot["proc"].poll()` 与系统进程快照判断存活，只强杀本次启动的 PID 及其子孙（`_pids_with_descendants`），不误杀并发的同名脚本实例；残留写 WARN，成功写「已关闭脚本进程（PID=…）」。`_complete` 与 `_stop` 统一先关脚本再关游戏，`_stop` 不再单独 `_kill`（避免重复杀）。
+- **MuMu 设备关停核验**：`automation.mumu_device_state(manager, index)` 调 `MuMuManager info --vmindex N` 解析 JSON（`is_process_started` / `is_android_started` / `name`）；`shutdown_mumu_device()` 改为 `control --vmindex N shutdown` 后轮询状态确认停止，未停稳重试一次；`_close_task_game()` 记录「已关闭 MuMu 设备：多开号 N」/ 失败 WARN / 找不到管理器 WARN，不再静默吞异常。
+- **队列页 UI 样张**：`queue_page.py` 新增 `_compact_btn()`（28px 高工具栏按钮，保留「从程序库导入」「预览执行」等原有文案以兼容语义）；`QueueItemCard` 从 5 行压到 2 行（可执行）/ 3 行（不可执行），主行含序号/名称/标签/状态与原因/操作按钮/开关，次行左路径（`ElideLabel`）+ 右排期运行记录（一行，tooltip 完整），仅不可执行时显示第三行原因；`QueuePage` 移除常驻静态说明行（移入 `summary_lbl` tooltip），`status_lbl` 由 `set_status()` 按需显示。此页作为全应用统一重做的风格基准，其余页面待用户确认后铺开。
+- **验证**：`_test/verify_dc_v19121.py` 21 项全过；`verify_dc_v190_queue_window.py` / `verify_dc_v190_scheduler.py` 在假 proc 场景下仍要求 `_stop` 触发 `_kill`，`_close_task_script` 因此兼容 `proc.poll() is None` 但快照暂不可见的情形；`verify_dc_v19108.py` 适配 4 个 PC MFA 的 `-i "日常任务"` 参数；`verify_dc_v191.py` 适配卡片信息合并单行；全套 27 套回归通过。

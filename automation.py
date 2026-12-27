@@ -2308,16 +2308,50 @@ def mumu_close_target(path: str, args: str = "", default_index: int = 0):
     return (mgr, idx)
 
 
-def shutdown_mumu_device(manager: str, index: int, timeout: float = 20.0) -> bool:
-    """关掉指定多开号的 MuMu 设备：MuMuManager control --vmindex <index> shutdown。"""
+def mumu_device_state(manager: str, index: int):
+    """查询指定 MuMu 多开号运行状态：返回 info JSON dict；失败返回 None。"""
     try:
-        r = subprocess.run([manager, "control", "--vmindex", str(index), "shutdown"],
+        r = subprocess.run([manager, "info", "--vmindex", str(index)],
                            creationflags=CREATE_NO_WINDOW,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=timeout)
-        return r.returncode == 0
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=8)
+        if r.returncode != 0:
+            return None
+        d = json.loads((r.stdout or b"").decode("utf-8", "replace"))
+        return d if isinstance(d, dict) else None
     except Exception:
-        return False
+        return None
+
+
+def shutdown_mumu_device(manager: str, index: int, timeout: float = 20.0) -> bool:
+    """关掉指定多开号的 MuMu 设备并核验确实停止（v1.10.21）。
+
+    MuMuManager control --vmindex <index> shutdown → info --vmindex <index>
+    轮询 is_process_started / is_android_started；未停稳则重试一次。
+    """
+    ok = False
+    for attempt in range(2):
+        try:
+            r = subprocess.run([manager, "control", "--vmindex", str(index), "shutdown"],
+                               creationflags=CREATE_NO_WINDOW,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=timeout)
+            ok = (r.returncode == 0)
+        except Exception:
+            ok = False
+        deadline = time.time() + (float(timeout) if attempt == 0 else 6.0)
+        while time.time() < deadline:
+            st = mumu_device_state(manager, index)
+            if st is None:
+                if ok:
+                    return True
+                break
+            if not st.get("is_process_started") and not st.get("is_android_started"):
+                return True
+            time.sleep(0.5)
+        if attempt == 0:
+            time.sleep(0.5)
+    return False
 
 
 def main(argv: list[str]) -> int:

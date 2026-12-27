@@ -66,6 +66,33 @@ def _btn(text: str, primary: bool = False, ghost: bool = False,
     return b
 
 
+def _compact_btn(text: str, primary: bool = False, ghost: bool = False,
+                 danger: bool = False) -> QPushButton:
+    """队列页工具栏紧凑按钮：28px 高、短文案，降低顶部拥挤与空白。"""
+    b = _btn(text, primary=primary, ghost=ghost, danger=danger)
+    b.setFixedHeight(28)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(12)
+    f.setWeight(QFont.Medium)
+    b.setFont(f)
+    p = THEME.p
+    if primary:
+        b.setStyleSheet(f"QPushButton{{background:{p.accent};color:#FFFFFF;border:none;"
+                        f"border-radius:7px;padding:0 12px;font-weight:600;}}"
+                        f"QPushButton:hover{{background:{rgba(p.accent,0.85)};}}"
+                        f"QPushButton:disabled{{background:{rgba(p.text,0.18)};color:{rgba(p.text,0.55)};}}")
+    elif danger:
+        b.setStyleSheet(f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
+                        f"border-radius:7px;padding:0 11px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
+    elif ghost:
+        b.setStyleSheet(f"QPushButton{{background:transparent;color:{p.text};"
+                        f"border:1px solid {rgba(p.border,0.22)};border-radius:7px;padding:0 10px;}}"
+                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}"
+                        f"QPushButton:disabled{{color:{rgba(p.text,0.45)};}}")
+    return b
+
+
 def _small_btn(text: str, danger: bool = False) -> QPushButton:
     b = QPushButton(text)
     b.setCursor(Qt.PointingHandCursor)
@@ -1016,17 +1043,17 @@ class QueueItemCard(Card):
         self.item = item
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(15, 11, 15, 11)
-        body.setSpacing(6)
+        body.setContentsMargins(11, 7, 11, 7)
+        body.setSpacing(3)
         self.lay.addLayout(body)
 
         iid = item.get("id") or ""
         top = QHBoxLayout()
-        top.setSpacing(6)
-        idx_lbl = _label("%02d" % (index + 1), 13, "accent", bold=True)
-        idx_lbl.setFixedWidth(24)
+        top.setSpacing(5)
+        idx_lbl = _label("%02d" % (index + 1), 12, "accent", bold=True)
+        idx_lbl.setFixedWidth(22)
         top.addWidget(idx_lbl)
-        top.addWidget(_label(item.get("name") or "未命名任务", 13, "text", bold=True))
+        top.addWidget(_label(item.get("name") or "未命名任务", 12, "text", bold=True))
         prog_ref = str(item.get("program") or "").strip()
         if prog_ref:
             ref_badge = _TagBadge("库·%s" % prog_ref, "ref")
@@ -1039,6 +1066,9 @@ class QueueItemCard(Card):
                 top.addWidget(_TagBadge(t["name"], t.get("kind")))
         if not tag_ids:
             top.addWidget(_TagBadge("无标签 · 按前台", qe.KIND_SPECIAL))
+        if executable:
+            top.addWidget(_StatusBadge("可执行", True))
+            top.addWidget(_label(reason, 10, "text_dim"))
         top.addStretch(1)
 
         btn_up = _mini_btn(GLYPH["chevron_up"], "上移")
@@ -1060,36 +1090,41 @@ class QueueItemCard(Card):
         self.sw.toggled.connect(lambda on: self.toggled.emit(iid, on))
         body.addLayout(top)
 
+        # 次行：命令（左）+ 排期与运行记录（右），单行省略、完整内容进 tooltip
         path = item.get("path") or ""
         cmd_txt = path + ((" " + item.get("args")) if item.get("args") else "")
+        mid = QHBoxLayout()
+        mid.setSpacing(8)
         path_lbl = ElideLabel(cmd_txt)
         f = QFont("Consolas")
-        f.setPixelSize(11)
+        f.setPixelSize(10)
         path_lbl.setFont(f)
         path_lbl.setToolTip(cmd_txt)
         path_lbl.setProperty("_fg_key", "text_dim")
         tint(path_lbl, THEME.p.text_dim)
-        body.addWidget(path_lbl)
+        mid.addWidget(path_lbl, 1)
 
         settings = settings or {}
         rt = qe.item_refresh_time(item, settings)
-        rt_txt = "%s%s" % (rt, "（单独覆盖）" if item.get("refresh_time") else "（全局默认）")
         tmo = qe.item_timeout_min(item, settings)
-        tmo_txt = "%g 分钟%s" % (tmo, "（单独覆盖）" if item.get("timeout_min") else "（全局默认）")
-        # 拆成两行：一行排期参数、一行运行记录，避免十个字段挤成一条难扫读的长句
-        body.addWidget(_label("刷新 %s · 超时 %s" % (rt_txt, tmo_txt),
-                              11, "text_muted", wrap=True))
-        body.addWidget(_label("上次成功 %s · 上次失败 %s · 失败 %d 次" % (
-            st.get("last_success") or "从未成功",
-            st.get("last_failure") or "—",
-            int(st.get("fail_count") or 0)), 11, "text_muted", wrap=True))
+        meta = ("刷新 %s · 超时 %g 分 · 上次成功 %s · 上次失败 %s · 失败 %d 次"
+                % (rt, tmo,
+                   st.get("last_success") or "从未成功",
+                   st.get("last_failure") or "—",
+                   int(st.get("fail_count") or 0)))
+        meta_lbl = _label(meta, 10, "text_muted")
+        meta_lbl.setToolTip(meta)
+        meta_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        mid.addWidget(meta_lbl)
+        body.addLayout(mid)
 
-        srow = QHBoxLayout()
-        srow.setSpacing(8)
-        srow.addWidget(_StatusBadge("可执行" if executable else "不可执行", executable))
-        srow.addWidget(_label(reason, 11, "text_dim" if executable else "text_muted",
-                              wrap=True), 1)
-        body.addLayout(srow)
+        # 不可执行时才占第三行：状态原因一眼可见，可执行卡片保持两行紧凑
+        if not executable:
+            srow = QHBoxLayout()
+            srow.setSpacing(6)
+            srow.addWidget(_StatusBadge("不可执行", False))
+            srow.addWidget(_label(reason, 10, "text_muted", wrap=True), 1)
+            body.addLayout(srow)
 
 
 # ============================================================ 队列页
@@ -1115,51 +1150,53 @@ class QueuePage(QWidget):
     # ---------- 结构 ----------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 8, 0, 0)
-        outer.setSpacing(8)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(5)
 
         self._bar = QHBoxLayout()
-        self._bar.setSpacing(8)
-        self.summary_lbl = _label("", 12, "text_dim")
+        self._bar.setSpacing(5)
+        self.summary_lbl = _label("", 12, "text_dim", bold=True)
         self._bar.addWidget(self.summary_lbl)
         self._bar.addStretch(1)
-        self.combo_filter = ThemedCombo([("", "全部标签")], "", 140)
+        self.combo_filter = ThemedCombo([("", "全部标签")], "", 120)
         self.combo_filter.changed.connect(self._on_filter_changed)
         self._bar.addWidget(self.combo_filter)
-        self.btn_add = _btn("＋ 添加任务", ghost=True)
+        self.btn_add = _compact_btn("＋ 添加", ghost=True)
         self.btn_add.clicked.connect(self._add_item)
         self._bar.addWidget(self.btn_add)
-        self.btn_import_prog = _btn("从程序库导入", ghost=True)
+        self.btn_import_prog = _compact_btn("从程序库导入", ghost=True)
         self.btn_import_prog.setToolTip("把「自动化 → 程序库」里的程序批量加入队列；"
                                         "填了模拟器进程名的自动打前台标签")
         self.btn_import_prog.clicked.connect(self._import_from_programs)
         self._bar.addWidget(self.btn_import_prog)
-        self.btn_preview = _btn("预览执行", ghost=True)
+        self.btn_preview = _compact_btn("预览执行", ghost=True)
         self.btn_preview.setToolTip("按真实调度规则模拟执行顺序：谁先谁后、谁和谁并发、预计用时")
         self.btn_preview.clicked.connect(self._open_preview)
         self._bar.addWidget(self.btn_preview)
-        self.btn_tags = _btn("标签管理", ghost=True)
+        self.btn_tags = _compact_btn("标签", ghost=True)
         self.btn_tags.clicked.connect(self._open_tags)
         self._bar.addWidget(self.btn_tags)
-        self.btn_settings = _btn("全局设置", ghost=True)
+        self.btn_settings = _compact_btn("设置", ghost=True)
         self.btn_settings.clicked.connect(self._open_settings)
         self._bar.addWidget(self.btn_settings)
-        self.btn_run = _btn("▶ 执行队列", primary=True)
+        self.btn_run = _compact_btn("▶ 执行", primary=True)
         self.btn_run.clicked.connect(self.run_requested.emit)
         self._bar.addWidget(self.btn_run)
-        self.btn_stop = _btn("■ 停止", danger=True)
+        self.btn_stop = _compact_btn("■ 停止", danger=True)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         self._bar.addWidget(self.btn_stop)
         outer.addLayout(self._bar)
 
-        self.status_lbl = _label("", 12, "text_muted", wrap=True)
+        # 状态行仅在有运行/筛选提示时显示，平时收起避免常驻空白
+        self.status_lbl = _label("", 11, "text_muted")
+        self.status_lbl.setVisible(False)
         outer.addWidget(self.status_lbl)
 
         self.list_holder = QWidget()
         self.list_lay = QVBoxLayout(self.list_holder)
         self.list_lay.setContentsMargins(0, 0, 2, 0)
-        self.list_lay.setSpacing(8)
+        self.list_lay.setSpacing(5)
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.NoFrame)
@@ -1176,7 +1213,7 @@ class QueuePage(QWidget):
             self._filter_tag_id = ""
         old = self.combo_filter
         idx = self._bar.indexOf(old)
-        new = ThemedCombo(items, self._filter_tag_id, 140)
+        new = ThemedCombo(items, self._filter_tag_id, 120)
         new.changed.connect(self._on_filter_changed)
         self._bar.removeWidget(old)
         old.deleteLater()
@@ -1230,10 +1267,9 @@ class QueuePage(QWidget):
             self._cards.append(card)
         self.list_lay.addStretch(1)
         self.summary_lbl.setText("共 %d 项 · 可执行 %d 项" % (len(items), n_exec))
-        if not self._running:
-            self.status_lbl.setText(
-                "可执行判定：首次运行 / 已过最近刷新点；本周期内执行过（成功或失败都算）"
-                "则到刷新点前不再执行。点「预览执行」可模拟真实调度顺序。")
+        self.summary_lbl.setToolTip(
+            "可执行判定：首次运行 / 已过最近刷新点；本周期内执行过（成功或失败都算）"
+            "则到刷新点前不再执行。点「预览」可模拟真实调度顺序。")
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
@@ -1263,6 +1299,7 @@ class QueuePage(QWidget):
 
     def set_status(self, text: str) -> None:
         self.status_lbl.setText(text)
+        self.status_lbl.setVisible(bool(text))
 
     # ---------- 筛选 ----------
     def _on_filter_changed(self, key: str) -> None:
@@ -1351,7 +1388,7 @@ class QueuePage(QWidget):
             msg = "已从程序库导入 %d 个任务（引用条目，路径参数实时同步）" % n
             if skip:
                 msg += "；%d 个导入失败（%s）" % (len(skip), "；".join(skip[:3]))
-            self.status_lbl.setText(msg)
+            self.set_status(msg)
 
     def _open_preview(self) -> None:
         _PlanPreviewDialog(self.window(), self.cfg,
