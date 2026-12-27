@@ -939,6 +939,11 @@ class GlobalSettingsDialog(ThemedDialog):
         self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
                                           0, 10, 1, " 次", 116)
         _row("失败自动重跑上限", self.spin_retries, "每次执行会话内")
+        self.spin_retry_delay = NumberStepper(
+            int(s.get("retry_delay_sec") if s.get("retry_delay_sec") is not None else 30),
+            0, 600, 5, " 秒", 116)
+        _row("重跑前等待", self.spin_retry_delay,
+             "失败后先等多久再二次启动（0 = 立即重跑）")
         self.spin_conc = NumberStepper(int(s.get("concurrency") or 2),
                                        1, 2, 1, " 个", 116)
         _row("并发上限", self.spin_conc, "默认 2（预留可配）")
@@ -965,6 +970,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["default_timeout_min"] = int(self.spin_timeout.value())
         s["bg_delay_sec"] = int(self.spin_delay.value())
         s["max_retries"] = int(self.spin_retries.value())
+        s["retry_delay_sec"] = int(self.spin_retry_delay.value())
         s["concurrency"] = int(self.spin_conc.value())
         s["show_completed"] = bool(self.sw_show.isChecked())
         super().accept()

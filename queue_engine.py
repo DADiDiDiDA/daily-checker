@@ -55,6 +55,7 @@ DEFAULT_SETTINGS = {
     "default_timeout_min": 30,
     "bg_delay_sec": 3,
     "max_retries": 1,
+    "retry_delay_sec": 30,
     "concurrency": 2,
     "show_completed": False,
 }
@@ -326,6 +327,11 @@ def sanitize_queue(q: dict) -> bool:
     mr = _to_number(raw_s.get("max_retries"), 1)
     if mr >= 0:
         s_out["max_retries"] = int(mr)
+    rds = _to_number(raw_s.get("retry_delay_sec"), 30)
+    if rds >= 0:
+        s_out["retry_delay_sec"] = int(min(3600, rds))
+    else:
+        s_out["retry_delay_sec"] = 30
     cc = _to_number(raw_s.get("concurrency"), 2)
     s_out["concurrency"] = max(1, min(2, int(cc) if cc else 2))
     s_out["show_completed"] = bool(raw_s.get("show_completed", False))
@@ -1113,6 +1119,9 @@ log = _QueueLogger()
 # ==================== 调度器 ====================
 
 CREATE_NO_WINDOW = 0x08000000
+SW_MINIMIZE = 6                  # ShowWindow：最小化
+SW_SHOWMINNOACTIVE = 7           # STARTUPINFO.wShowWindow：最小化且不激活
+STARTF_USESHOWWINDOW = 0x00000001
 
 
 def split_args(text) -> List[str]:
@@ -1148,10 +1157,126 @@ def kill_tree(pid: int) -> None:
         pass
 
 
+def _pids_with_descendants(root_pids) -> set:
+    """root_pids 及其所有子孙进程 pid 集合（v1.10.16，任务快照；失败只返回自身）。"""
+    roots = {int(p) for p in (root_pids or []) if p}
+    if not roots or os.name != "nt":
+        return roots
+    out = set(roots)
+    try:
+        import ctypes
+        TH32CS_SNAPPROCESS = 0x2
+
+        class PE32(ctypes.Structure):
+            _fields_ = [("dwSize", ctypes.c_ulong),
+                        ("cntUsage", ctypes.c_ulong),
+                        ("th32ProcessID", ctypes.c_ulong),
+                        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                        ("th32ModuleID", ctypes.c_ulong),
+                        ("cntThreads", ctypes.c_ulong),
+                        ("th32ParentProcessID", ctypes.c_ulong),
+                        ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", ctypes.c_ulong),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap:
+            return out
+        pairs = []
+        try:
+            pe = PE32()
+            pe.dwSize = ctypes.sizeof(PE32)
+            ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+            while ok:
+                pairs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID)))
+                ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
+        changed = True
+        while changed:
+            changed = False
+            for pid, ppid in pairs:
+                if ppid in out and pid not in out:
+                    out.add(pid)
+                    changed = True
+    except Exception:
+        pass
+    return out
+
+
+def _enum_windows_of_pids(pids) -> list:
+    """枚举属于给定 pid 集合的顶层窗口句柄（v1.10.16）。"""
+    out = []
+    if not pids or os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        found = []
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids:
+                found.append(hwnd)
+            return True
+
+        user32.EnumWindows(EnumProc(_cb), 0)
+        out = found
+    except Exception:
+        pass
+    return out
+
+
+def _window_state(hwnd) -> Tuple[bool, bool]:
+    """(是否可见, 是否已最小化)。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        return bool(user32.IsWindowVisible(hwnd)), bool(user32.IsIconic(hwnd))
+    except Exception:
+        return False, True
+
+
+def _minimize_window(hwnd) -> None:
+    try:
+        import ctypes
+        ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE)
+    except Exception:
+        pass
+
+
+def minimize_bg_windows(root_pids, skip=None) -> list:
+    """把 root_pids（含子孙进程）的可见顶层窗口最小化（v1.10.16）。
+
+    用于后台标签任务不抢前台焦点（后台程序弹窗/主窗口盖住前台程序会导致前台
+    识别失败）。skip 里的句柄不再处理；返回本次调用过最小化的句柄列表。
+    """
+    pids = _pids_with_descendants(root_pids)
+    if not pids or os.name != "nt":
+        return []
+    skip = set(skip or ())
+    hit = []
+    for hwnd in _enum_windows_of_pids(pids):
+        if hwnd in skip:
+            continue
+        visible, iconic = _window_state(hwnd)
+        if not visible or iconic:
+            continue
+        _minimize_window(hwnd)
+        hit.append(hwnd)
+    return hit
+
+
 def _default_spawn(entry: dict):
     """启动任务进程（返回 Popen 风格对象：有 pid / poll() / wait()）。
 
-    不隐藏窗口：任务程序弹自己的独立窗口。
+    不隐藏窗口：任务程序弹自己的独立窗口。后台任务在「本轮存在前台任务」时
+    带 STARTUPINFO 最小化提示（v1.10.16：SW_SHOWMINNOACTIVE，不抢前台焦点）。
     """
     path = os.path.expandvars(os.path.expanduser(str(entry.get("path") or "")))
     if not path:
@@ -1176,7 +1301,24 @@ def _default_spawn(entry: dict):
     if not (wd and os.path.isdir(wd)):
         d = os.path.dirname(path)
         wd = d if d and os.path.isdir(d) else ""
-    return subprocess.Popen(cmd, cwd=wd or None)
+    si = None
+    if entry.get("startup_minimized") and os.name == "nt":
+        try:
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= STARTF_USESHOWWINDOW
+            si.wShowWindow = SW_SHOWMINNOACTIVE
+        except Exception:
+            si = None
+    return subprocess.Popen(cmd, cwd=wd or None, startupinfo=si)
+
+
+def _retry_ready(e: dict, now: float) -> bool:
+    """任务是否到点可启动（v1.10.16：失败重跑先等 retry_delay_sec，等待期不计
+    入可启动待跑，不会被调度提前拉起）。"""
+    try:
+        return float(e.get("retry_after") or 0) <= now
+    except (TypeError, ValueError):
+        return True
 
 
 class QueueRunner:
@@ -1192,7 +1334,8 @@ class QueueRunner:
       - 单独运行独占：运行中不启动任何任务，排到队首且槽位清空才开始；
       - 退出码 0 = 成功；非 0 / 超时强杀 / 启动失败 = 失败；
       - 失败在本次会话内最多自动重跑 max_retries 次（默认 1），追加队尾；
-        成功归零 fail_count；超上限标失败待处理；
+        重跑前先等待 retry_delay_sec 秒（默认 30，v1.10.16：失败后等一段时间
+        再二次启动，不立刻反复请求启动）；成功归零 fail_count；超上限标失败待处理；
       - 停止：运行中被强杀记失败（写 last_failure、fail_count+1、不重跑）；
         未执行的在本次列表记 failed，不写持久失败字段。
     """
@@ -1221,10 +1364,15 @@ class QueueRunner:
         self.concurrency = max(1, min(2, int(_to_number(self.settings.get("concurrency"), 2))))
         self.bg_delay = max(0.0, float(_to_number(self.settings.get("bg_delay_sec"), 3)))
         self.max_retries = max(0, int(_to_number(self.settings.get("max_retries"), 1)))
+        self.retry_delay = max(0.0, float(_to_number(
+            self.settings.get("retry_delay_sec"),
+            DEFAULT_SETTINGS["retry_delay_sec"])))
         self.pending: List[dict] = []
         self.running: Dict[str, dict] = {}
         self.gate_until = 0.0
         self._gate_armed = False
+        self._bg_min_done: set = set()      # 已最小化过的后台窗口句柄（防重复）
+        self._guard_ts = 0.0
         self.state = default_state()
         self.last_run = None
         self.status = "running"
@@ -1246,12 +1394,16 @@ class QueueRunner:
     def _entry_ev(self, entry: dict) -> None:
         self._event(kind="entry", run_id=self.run_id, entry=dict(entry))
 
-    def _has_pending(self, kind: str) -> bool:
-        return any(e.get("kind") == kind for e in self.pending)
+    def _has_pending(self, kind: str, now: Optional[float] = None) -> bool:
+        """是否存在「到点可启动」的某类待跑任务（重跑等待中的不计）。"""
+        now = time.time() if now is None else now
+        return any(e.get("kind") == kind and _retry_ready(e, now)
+                   for e in self.pending)
 
-    def _pop_pending(self, kind: str) -> Optional[dict]:
+    def _pop_pending(self, kind: str, now: Optional[float] = None) -> Optional[dict]:
+        now = time.time() if now is None else now
         for i, e in enumerate(self.pending):
-            if e.get("kind") == kind:
+            if e.get("kind") == kind and _retry_ready(e, now):
                 return self.pending.pop(i)
         return None
 
@@ -1264,6 +1416,8 @@ class QueueRunner:
         self.running = {}
         self.gate_until = 0.0
         self._gate_armed = False
+        self._bg_min_done = set()
+        self._guard_ts = 0.0
         self.status = "running"
         self.last_run = {
             "run_id": self.run_id, "trigger": self.trigger,
@@ -1293,6 +1447,7 @@ class QueueRunner:
             now = time.time()
             self._reap(now)
             self._fill(now)
+            self._guard_bg_windows(now)
             if not self.pending and not self.running:
                 break
             self.cancel.wait(self.tick_sec)
@@ -1342,17 +1497,17 @@ class QueueRunner:
                    for s in self.running.values()):
                 break
             if self.pending[0].get("kind") == SCHED_SOLO:
-                if self.running:
-                    break   # 独占轮到队首：等槽位全部清空
-                entry = self._pop_pending(SCHED_SOLO)
+                if self.running or not _retry_ready(self.pending[0], now):
+                    break   # 独占轮到队首：等槽位全部清空 / 重跑等待到点
+                entry = self._pop_pending(SCHED_SOLO, now)
                 self._start(entry, now)
                 continue
             fg_running = any(s["entry"].get("kind") == SCHED_FG
                              for s in self.running.values())
             bg_running = any(s["entry"].get("kind") == SCHED_BG
                              for s in self.running.values())
-            has_fg = self._has_pending(SCHED_FG)
-            has_bg = self._has_pending(SCHED_BG)
+            has_fg = self._has_pending(SCHED_FG, now)
+            has_bg = self._has_pending(SCHED_BG, now)
             if not has_fg:
                 self._gate_armed = False
             # 1) 后台优先：没有后台在跑时先起后台；有前台在跑则等前台结束
@@ -1360,7 +1515,7 @@ class QueueRunner:
             if has_bg and not bg_running:
                 if fg_running:
                     break
-                entry = self._pop_pending(SCHED_BG)
+                entry = self._pop_pending(SCHED_BG, now)
                 self._start(entry, now)
                 if has_fg and not self._gate_armed:
                     self.gate_until = now + self.bg_delay
@@ -1370,7 +1525,7 @@ class QueueRunner:
             if has_fg and not fg_running:
                 if now < self.gate_until:
                     break
-                entry = self._pop_pending(SCHED_FG)
+                entry = self._pop_pending(SCHED_FG, now)
                 self._start(entry, now)
                 self._gate_armed = False
                 continue
@@ -1381,6 +1536,7 @@ class QueueRunner:
                                  if s["entry"].get("kind") == SCHED_BG}
                 hit = next((e for e in self.pending
                             if e.get("kind") == SCHED_BG
+                            and _retry_ready(e, now)
                             and entry_game_key(e) not in running_games), None)
                 if hit is None:
                     break          # 剩的都是同游戏后台：等它结束
@@ -1389,12 +1545,46 @@ class QueueRunner:
                 continue
             break
 
+    def _guard_bg_windows(self, now: float) -> None:
+        """后台窗口守卫（v1.10.16）：本轮还有前台任务（运行中/待跑）时，把运行中
+        后台任务（含子孙进程）的可见顶层窗口最小化，避免后台程序窗口/弹窗抢走
+        前台焦点导致前台识别失败。约 0.5 秒检查一次；无前台任务时不做。"""
+        if os.name != "nt":
+            return
+        fg_active = any(s["entry"].get("kind") == SCHED_FG
+                        for s in self.running.values()) or any(
+            e.get("kind") == SCHED_FG for e in self.pending)
+        if not fg_active:
+            return
+        bg_pids = [getattr(s["proc"], "pid", 0)
+                   for s in self.running.values()
+                   if s["entry"].get("kind") == SCHED_BG]
+        if not bg_pids:
+            return
+        if now - self._guard_ts < 0.5:
+            return
+        self._guard_ts = now
+        try:
+            hit = minimize_bg_windows(bg_pids, skip=self._bg_min_done)
+        except Exception:
+            return
+        for h in hit:
+            self._bg_min_done.add(h)
+
     def _start(self, entry: dict, now: float) -> None:
         entry["attempt"] = int(entry.get("attempt", 0)) + 1
         entry["status"] = "running"
         entry["started_at"] = format_time(now)
         entry["ended_at"] = ""
         entry["elapsed_sec"] = 0
+        entry["retry_after"] = 0
+        # v1.10.16：本轮还有前台任务（运行中/待跑）时，后台任务带最小化启动提示，
+        # 由窗口守卫兜底最小化，避免后台程序窗口抢走前台焦点
+        has_fg_run = any(s["entry"].get("kind") == SCHED_FG
+                         for s in self.running.values())
+        has_fg_pend = any(e.get("kind") == SCHED_FG for e in self.pending)
+        entry["startup_minimized"] = bool(
+            entry.get("kind") == SCHED_BG and (has_fg_run or has_fg_pend))
         entry["detail"] = "运行中（第 %d 次尝试）" % entry["attempt"]
         kind_txt = {"bg": "后台", "solo": "单独运行"}.get(
             entry.get("kind"), "前台")
@@ -1453,10 +1643,19 @@ class QueueRunner:
         retries_used = max(0, int(entry.get("attempt", 0)) - 1)
         if retries_used < self.max_retries:
             entry["status"] = "pending"
-            entry["detail"] = "%s · 已排队重跑（第 %d 次重跑）" % (detail, retries_used + 1)
+            wait = int(round(self.retry_delay))
+            entry["retry_after"] = time.time() + self.retry_delay
+            if wait > 0:
+                entry["detail"] = "%s · 已排队重跑（第 %d 次重跑，等待 %d 秒后启动）" % (
+                    detail, retries_used + 1, wait)
+            else:
+                entry["detail"] = "%s · 已排队重跑（第 %d 次重跑）" % (
+                    detail, retries_used + 1)
             self.pending.append(entry)          # 尾部重排
-            log.write("任务「%s」%s，追加到队尾重跑（第 %d/%d 次重跑）"
-                      % (entry["name"], detail, retries_used + 1, self.max_retries), "WARN")
+            log.write("任务「%s」%s，%s重跑（第 %d/%d 次重跑）"
+                      % (entry["name"], detail,
+                         ("等待 %d 秒后" % wait) if wait > 0 else "立即",
+                         retries_used + 1, self.max_retries), "WARN")
             self._entry_ev(entry)
         else:
             entry["status"] = status
