@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.18"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.19"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -264,6 +264,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - v1.10.16 失败重跑前等待 + 后台窗口不抢前台的验证：`_test/verify_dc_v19116.py` 26 项全过——`retry_delay_sec` 默认 30/清洗（负数回落、超大钳 3600、旧配置补齐）、失败重跑先等待（第二次启动间隔 >=0.26s、detail 注明等待、后台重跑同样等待、等待 0 立即重跑、等待期内其他任务照常跑）、`_default_spawn` STARTUPINFO（最小化不激活 / 无提示不传）、`startup_minimized` 仅后台+有前台任务、`minimize_bg_windows` 过滤（不可见/已最小化/已跳过不碰、空 pid）、运行期守卫接线（有前台任务传后台 pid / 纯后台不调用）、全局设置「重跑前等待」写回；全套 22 套回归通过。
 - v1.10.17 后台就绪门控 + 队列优先级 + 检查未完成补跑的验证：`_test/verify_dc_v19117.py` 43 项全过——`bg_ready_timeout_sec` 默认/清洗、`parse_proc_names`、plan 条目带 game_process、真实进程探测、门控（游戏进程 0.6s 后出现才起前台 / 一直不出现到上限放行并写日志 / 无游戏进程只看 bg_delay / 已在运行过最小延迟即起 / 后台秒退不卡）；优先级（最近未运行(从未最前) > 较早运行 > 今日运行 > 检查失败；检查失败覆盖今日运行；不传 check_states 回落运行记录分档）；补跑一次（失败+检查未完成放行且 priority=2、st 传入不改标记、非检查失败仍跳过、落盘 extra_retry_date 且当天不再放行、已完成不补跑、补跑失败不重跑 detail 不再重试）；app 两处传 check_states + QueuePage 注入 provider + 预览显示优先级；全套 23 套回归通过。
 - v1.10.18 solo 沉底修复 + 前台游戏强制前台的验证：`_test/verify_dc_v19118.py` 17 项全过——优先级排序 solo 固定沉底（事故现场顺序 tier 全 2 时 solo 仍排最后、tier0 的 solo 同样沉底、多个 solo 内部保序）；真实 QueueRunner 复现（后台起后门控到点即起前台不再被 solo 挡、前台确实执行、solo 最后启动、5 项全完成）；强制前台低层（空名单/不存在进程名返回 [] 不抛异常、前台被占但无目标窗口不动作）与运行期接线（只传前台任务 game_process，不传后台、不调用最小化）；`queue_engine` 无最小化残留；`verify_dc_v19116.py` 改写为 v1.10.18 语义（24 项）；全套 24 套回归通过。
+- v1.10.19 结束判定统一 + 结束关游戏/按多开号关模拟器 + 检查页 OR 关键字的验证：`_test/verify_dc_v19119.py` 36 项全过——FINISH_CHOICES 无 exit / 默认 script_closed / from_dict 与 migrate_finish_v11019、队列 finish_mode 默认与清洗、QueueRunner 三种结束判定（script_closed rc0/秒退 rc3 失败/跑过不求码；game_closed 游戏退出即完成、无游戏名退化；game_or_script_closed；超时仍 timeout）+ 完成/失败/超时都关游戏 + 模拟器按多开号 MuMuManager 关闭（不按名 kill）+ 真实 M9A 配置读多开号（1999=1、第七史诗=0、桌面端无）+ 检查页 r_maa OR 关键字与迁移 / `_search_in_files` 支持 `|` + 全局设置 UI；旧测试适配新口径；全套 25 套回归通过。
 
 ## 9. 已知边界与未验证项
 
@@ -693,7 +694,7 @@ python app.py --check            # 命令行跑一轮，不发通知
 
 ## v1.10.8 补记：游戏进程判定、超时继续、重试与 cmd 启动
 
-- **根因与修复**：01 链 01:17 失败是引擎只按启动器进程退出判定（迁移时 `finish` 统一成 `exit`），MFAA 任务结束后 `MFAAvalonia.exe` 仍驻留，被 17 分钟上限判失败。现 `ScriptStep` 新增 `game_process_name` / `script_process_name` / `kill_script_after_done` / `kill_game_after_done` / `use_cmd` / `retry_count` / `retry_delay_seconds`；`FINISH_CHOICES = ("exit","script_closed","game_closed","game_or_script_closed","window","log","fixed")`，`FINISH_HINT` 为弹窗提示。`GAME_DWELL_SECONDS=5` 让游戏关闭判定需先观测到运行且至少驻留 5 秒，防残留进程误判。
+- **根因与修复**：01 链 01:17 失败是引擎只按启动器进程退出判定（迁移时 `finish` 统一成 `exit`），MFAA 任务结束后 `MFAAvalonia.exe` 仍驻留，被 17 分钟上限判失败。现 `ScriptStep` 新增 `game_process_name` / `script_process_name` / `kill_script_after_done` / `kill_game_after_done` / `use_cmd` / `retry_count` / `retry_delay_seconds`；`FINISH_CHOICES = ("script_closed","game_closed","game_or_script_closed","window","log","fixed")`（v1.10.19 删除 exit；`migrate_finish_v11019` 把旧 exit/pid → script_closed，from_dict 非法值回退 script_closed），`FINISH_HINT` 为弹窗提示。`GAME_DWELL_SECONDS=5` 让游戏关闭判定需先观测到运行且至少驻留 5 秒，防残留进程误判。
 - **进程工具**：`process_table()`（Toolhelp32 快照 pid/ppid/exe）、`_descendant_pids()`、`_safe_pids()`（剔除本进程与祖先进程）、`_running_names()`、`kill_by_names()`（按 pid `taskkill /F /T`，不误杀引擎宿主）；`ChainRunner._script_alive()` 用「启动进程存活或其后代中出现脚本进程名」判断，适配 OneDragon 启动器 → python 子进程、MFAA 常驻等情况；`_kill_script()` 同理只杀进程树/后代，避免误杀常驻 `DailyChecker.exe`。
 - **超时语义**：`_run_step()` 返回 `(ok, detail, timed_out)`；超时走 `_cleanup_all()` 后返回 `(True, "超时（X 分钟）已强制结束并继续", True)`，`run()` 落盘状态 `timeout` 并继续后续步骤；`resume_index()` 把 `done/timeout/skipped` 视为已处理。取消时 `_cleanup_all()` 清理脚本与游戏并保留 `pending` 断点。
 - **步骤间隔与重试**：`automation_cfg` 新增 `step_delay_seconds`（默认 10，`step_delay_seconds(cfg)` 夹取 0..600），`AutomationWorker` 透传给 `ChainRunner(step_delay=...)`；`run()` 每步完成后可被停止地等待间隔。失败重试包裹在 `run()` 的步骤循环里（`_run_step` 失败且未取消才重试）。

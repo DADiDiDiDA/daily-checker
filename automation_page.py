@@ -873,7 +873,7 @@ class StepDialog(ThemedDialog):
         frow.setContentsMargins(0, 0, 0, 0)
         frow.setSpacing(8)
         self.combo_finish = ThemedCombo(
-            [("exit", "程序退出（返回码 0）"), ("script_closed", "脚本进程退出"),
+            [("script_closed", "脚本进程退出"),
              ("game_closed", "游戏进程退出"),
              ("game_or_script_closed", "游戏或脚本退出"),
              ("window", "窗口关闭"), ("log", "日志标记"),
@@ -1011,11 +1011,11 @@ class StepDialog(ThemedDialog):
         self.spin_fixed.setVisible(show and f == "fixed")
         self.window_lbl.setVisible(show and f == "window")
         self.ed_window.setVisible(show and f == "window")
-        self.proc_lbl.setVisible(show and f == "exit")
-        self.ed_proc.setVisible(show and f == "exit")
+        self.proc_lbl.setVisible(False)
+        self.ed_proc.setVisible(False)
         self.game_lbl.setVisible(show and f in automation.GAME_FINISH)
         self.ed_game.setVisible(show and f in automation.GAME_FINISH)
-        script_show = show and f in ("exit", "script_closed") + automation.GAME_FINISH
+        script_show = show and f in ("script_closed",) + automation.GAME_FINISH
         self.script_lbl.setVisible(script_show)
         self.ed_script.setVisible(script_show)
 

@@ -374,6 +374,18 @@ class MainWindow(QWidget):
                           % (_n_gp, _n_tag))
             except Exception as _e:
                 print("[migrate] v1.10.14 failed: %r" % (_e,))
+        # v1.10.19 迁移：M9A 检查关键字补自动模式成功标记（停止前状态：SUCCEEDED）；
+        # 脚本链删除「程序退出（返回码 0）」结束判定（exit/pid → script_closed）
+        try:
+            _mig19 = False
+            if core.migrate_check_rules_v11019(self.cfg):
+                _mig19 = True
+            if automation.migrate_finish_v11019(self.cfg):
+                _mig19 = True
+            if _mig19:
+                core.save_config(self.cfg)
+        except Exception as _e:
+            print("[migrate] v1.10.19 failed: %r" % (_e,))
         # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
         core.cleanup_runtime()
 

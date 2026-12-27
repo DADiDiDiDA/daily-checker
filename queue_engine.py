@@ -59,7 +59,18 @@ DEFAULT_SETTINGS = {
     "retry_delay_sec": 30,
     "concurrency": 2,
     "show_completed": False,
+    # v1.10.19 任务结束判定（与脚本链一致）：script_closed=脚本进程退出 /
+    # game_closed=游戏退出 / game_or_script_closed=游戏或脚本进程退出
+    "finish_mode": "script_closed",
 }
+FINISH_MODES = ("script_closed", "game_closed", "game_or_script_closed")
+FINISH_MODE_TEXT = {"script_closed": "脚本进程退出",
+                    "game_closed": "游戏退出",
+                    "game_or_script_closed": "游戏或脚本进程退出"}
+# 结束判定常量（与 automation.py 同值）
+SCRIPT_CONFIRM_SECONDS = 0.3      # 脚本至少存活过该秒数才算真的跑起来过
+STARTUP_FAIL_SECONDS = 1.5        # 存活不足该秒且返回码非 0、无残留 → 启动失败
+GAME_DWELL_SECONDS = 5.0          # 游戏/脚本关闭判定：至少运行过该秒数后才认已关闭
 
 STATE_VERSION = 1
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -341,6 +352,8 @@ def sanitize_queue(q: dict) -> bool:
     cc = _to_number(raw_s.get("concurrency"), 2)
     s_out["concurrency"] = max(1, min(2, int(cc) if cc else 2))
     s_out["show_completed"] = bool(raw_s.get("show_completed", False))
+    fm = str(raw_s.get("finish_mode") or "").strip().lower()
+    s_out["finish_mode"] = fm if fm in FINISH_MODES else "script_closed"
     if s_out != raw_s:
         changed = True
     q["settings"] = s_out
@@ -1343,6 +1356,28 @@ def _any_process_running(names) -> bool:
     return bool(want & _running_process_names())
 
 
+def _is_emulator_proc_name(name: str) -> bool:
+    """游戏进程名是否属于模拟器（多开共用同名，不能按名字关闭/判定退出）。"""
+    try:
+        import automation
+        return bool(automation.is_emulator_process(name))
+    except Exception:
+        low = str(name or "").lower()
+        return any(k in low for k in (
+            "mumu", "nemu", "nxdevice", "ldplayer", "dnplayer", "ldbox", "nox",
+            "bluestacks", "hd-player", "hdplayer", "memu", "txgameassistant",
+            "aow_exe", "emulator", "leidian", "xiaoyao"))
+
+
+def kill_game_names(names) -> list:
+    """按进程名强制结束游戏进程（v1.10.19 任务结束后关闭游戏用）。"""
+    try:
+        import automation
+        return list(automation.kill_by_names(names) or [])
+    except Exception:
+        return []
+
+
 def _top_windows() -> list:
     """当前所有可见的顶层无 owner 窗口：[(hwnd, pid)]（v1.10.18 强制前台用）。"""
     out = []
@@ -1570,6 +1605,8 @@ class QueueRunner:
         self.bg_ready_timeout = max(0.0, float(_to_number(
             self.settings.get("bg_ready_timeout_sec"),
             DEFAULT_SETTINGS["bg_ready_timeout_sec"])))
+        fm = str(self.settings.get("finish_mode") or "script_closed").strip().lower()
+        self.finish_mode = fm if fm in FINISH_MODES else "script_closed"
         self.pending: List[dict] = []
         self.running: Dict[str, dict] = {}
         self.gate_until = 0.0
@@ -1656,6 +1693,7 @@ class QueueRunner:
                 stopped = True
                 break
             now = time.time()
+            self._track_games()
             self._reap(now)
             self._fill(now)
             self._guard_fg_windows(now)
@@ -1676,19 +1714,28 @@ class QueueRunner:
                 rc = proc.poll()
             except Exception:
                 rc = -1
-            if rc is not None:
-                self._complete(slot, now, rc=rc)
+            if rc is not None and slot.get("proc_rc") is None:
+                slot["proc_rc"] = rc
+            elapsed = now - slot["started_at"]
+            if elapsed >= slot["timeout_sec"]:
+                if rc is None:
+                    try:
+                        self._kill(getattr(proc, "pid", 0))
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                    try:
+                        rc = proc.poll()
+                    except Exception:
+                        rc = None
+                self._complete(slot, now, rc=rc, timeout=True)
                 continue
-            if now - slot["started_at"] >= slot["timeout_sec"]:
-                try:
-                    self._kill(getattr(proc, "pid", 0))
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
-                self._complete(slot, now, rc=None, timeout=True)
+            act, detail = self._judge_finish(slot, rc, elapsed)
+            if act in ("done", "fail"):
+                self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
 
     def _fill(self, now: float) -> None:
         """调度决策（v1.10.15 规则）。
@@ -1847,35 +1894,152 @@ class QueueRunner:
         self.running[entry["item_id"]] = {
             "entry": entry, "proc": proc, "started_at": now,
             "timeout_sec": max(0.05, timeout_min * 60.0), "timeout_min": timeout_min,
+            "game_names": parse_proc_names(entry.get("game_process")),
+            "game_seen": False,
+            "script_seen": False,
+            "proc_rc": None,
         }
         log.write("启动任务「%s」（%s，第 %d 次尝试）PID=%s"
                   % (entry["name"], kind_txt, entry["attempt"], pid))
         self._entry_ev(entry)
         self._save()
 
-    def _complete(self, slot: dict, now: float, rc=None, timeout: bool = False) -> None:
+    def _finish_game_names(self, entry: dict) -> list:
+        """任务条目的「游戏进程」名（结束判定 / 结束后关闭游戏用，与脚本链一致）。"""
+        return parse_proc_names(entry.get("game_process"))
+
+    def _track_games(self) -> None:
+        """运行期间标记「游戏/脚本出现过」（结束判定用，同脚本链 seen_game / seen_script）。"""
+        for slot in self.running.values():
+            names = slot.get("game_names") or []
+            if names and not slot.get("game_seen"):
+                try:
+                    if _any_process_running(names):
+                        slot["game_seen"] = True
+                except Exception:
+                    pass
+            try:
+                if (slot.get("proc_rc") is None
+                        and (time.time() - slot["started_at"]) >= SCRIPT_CONFIRM_SECONDS):
+                    slot["script_seen"] = True
+            except Exception:
+                pass
+
+    def _close_task_game(self, entry: dict) -> None:
+        """任务结束（任何情况：完成/失败/超时/停止/重跑前）后关闭游戏（v1.10.19）。
+
+        - 非模拟器的游戏进程名（PC 游戏，如 YuanShen.exe）：按进程名结束；
+        - 模拟器进程名（MuMuNxDevice.exe 这类多开共用同名，按名杀会连坐所有
+          设备）：读 M9A 实例配置的 EmulatorMultiInstanceNumber（多开号）→
+          MuMuManager control --vmindex N shutdown 精确关闭对应设备。
+        """
+        names = self._finish_game_names(entry)
+        if not names:
+            return
+        pc = [n for n in names if not _is_emulator_proc_name(n)]
+        emu = [n for n in names if _is_emulator_proc_name(n)]
+        if pc:
+            try:
+                kill_game_names(pc)
+            except Exception:
+                pass
+        if emu:
+            try:
+                import automation
+                target = automation.mumu_target_for_program(
+                    str(entry.get("path") or ""), str(entry.get("args") or ""))
+                if target:
+                    automation.shutdown_mumu_device(target[0], target[1])
+            except Exception:
+                pass
+
+    def _judge_finish(self, slot: dict, rc, elapsed: float) -> Tuple[str, str]:
+        """按结束判定口径判断任务是否该结束（与脚本链 _run_step 的判定一致）。
+
+        返回 ("run"|"done"|"fail", 说明)。三种口径：
+          script_closed           脚本/任务进程退出即完成（秒退且返回码非 0 → 失败）；
+          game_closed             盯游戏进程：运行中→退出即完成（至少运行过 5 秒）；
+          game_or_script_closed   两者任一满足即完成（脚本虽秒退但游戏起来过也算完成）。
+        未填游戏进程名时 game_closed / game_or_script_closed 退化为 script_closed。
+        """
+        entry = slot["entry"]
+        names = slot.get("game_names") or []
+        proc_rc = slot.get("proc_rc")
+        script_alive = (rc is None)
+        game_running = False
+        if names:
+            try:
+                game_running = bool(_any_process_running(names))
+            except Exception:
+                game_running = False
+            if game_running:
+                slot["game_seen"] = True
+        if script_alive and elapsed >= SCRIPT_CONFIRM_SECONDS:
+            slot["script_seen"] = True
+        seen_game = bool(slot.get("game_seen"))
+        fm = self.finish_mode
+        if fm in ("game_closed", "game_or_script_closed") and not names:
+            fm = "script_closed"
+
+        def _script_result() -> Tuple[str, str]:
+            if script_alive or proc_rc is None:
+                return "run", ""
+            if proc_rc != 0 and elapsed < STARTUP_FAIL_SECONDS:
+                return "fail", "启动后立即退出（返回码 %s）" % proc_rc
+            if proc_rc != 0:
+                return "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
+            return "done", "脚本进程已退出，判定完成"
+
+        if fm == "script_closed":
+            return _script_result() if not script_alive else ("run", "")
+        gp_txt = str(entry.get("game_process") or "").strip()
+        if fm == "game_closed":
+            if seen_game and not game_running and elapsed >= GAME_DWELL_SECONDS:
+                return "done", "游戏进程已退出（%s），判定完成" % gp_txt
+            if not game_running and not script_alive:
+                if proc_rc not in (None, 0) and elapsed < STARTUP_FAIL_SECONDS:
+                    return "fail", "启动后立即退出（返回码 %s）" % proc_rc
+                if not seen_game and elapsed >= GAME_DWELL_SECONDS:
+                    return "done", "未发现游戏进程 %s 且脚本已退出，判定完成" % gp_txt
+            return "run", ""
+        # game_or_script_closed
+        if names and seen_game and not game_running and elapsed >= GAME_DWELL_SECONDS:
+            return "done", "游戏进程已退出（%s），判定完成" % gp_txt
+        if not script_alive:
+            act, txt = _script_result()
+            if act == "fail":
+                if game_running or seen_game:
+                    return "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
+                return "fail", txt
+            return act, txt
+        return "run", ""
+
+    def _complete(self, slot: dict, now: float, rc=None, timeout: bool = False,
+                  ok: Optional[bool] = None, detail: str = "") -> None:
         entry = slot["entry"]
         self.running.pop(entry["item_id"], None)
         elapsed = max(0, int(now - slot["started_at"]))
         entry["ended_at"] = format_time(now)
         entry["elapsed_sec"] = elapsed
         now_txt = format_time(now)
+        self._close_task_game(entry)
         if timeout:
             detail = "超时（%g 分钟），已强杀进程树" % slot["timeout_min"]
             log.write("任务「%s」超时（%g 分钟），已强杀进程树"
                       % (entry["name"], slot["timeout_min"]), "ERROR")
             self._on_failure(entry, now_txt, "timeout", detail)
             return
-        if rc == 0:
+        if ok:
             entry["status"] = "done"
-            entry["detail"] = "退出码 0"
+            entry["detail"] = detail or "完成"
             set_item_state(self.state, entry["item_id"], last_success=now_txt,
                            fail_count=0, last_status="done")
-            log.write("任务「%s」完成：退出码 0，用时 %d 秒" % (entry["name"], elapsed))
+            log.write("任务「%s」完成：%s，用时 %d 秒"
+                      % (entry["name"], entry["detail"], elapsed))
             self._entry_ev(entry)
             self._save()
             return
-        detail = "退出码 %s" % (rc if rc is not None else "?")
+        detail = detail or ("退出码 %s" % (rc if rc is not None else "?"))
         log.write("任务「%s」失败：%s" % (entry["name"], detail), "ERROR")
         self._on_failure(entry, now_txt, "failed", detail)
 
@@ -1932,6 +2096,7 @@ class QueueRunner:
             entry["elapsed_sec"] = max(0, int(now - slot["started_at"]))
             entry["status"] = "failed"
             entry["detail"] = "用户停止（强杀进程树）"
+            self._close_task_game(entry)
             cur = item_state(self.state, iid)
             set_item_state(self.state, iid, last_failure=now_txt,
                            fail_count=int(cur.get("fail_count", 0)) + 1,

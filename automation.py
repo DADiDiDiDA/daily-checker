@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 import chain_relay
 import core
@@ -41,10 +42,9 @@ STARTUP_FAIL_SECONDS = 1.5    # 启动进程实际存活不足该秒且返回码
 STEP_DELAY_DEFAULT = 10      # 参考 ScriptChainer：每步结束后等 10 秒再开下一步
 STEP_DELAY_MAX = 600
 
-FINISH_CHOICES = ("exit", "script_closed", "game_closed",
+FINISH_CHOICES = ("script_closed", "game_closed",
                   "game_or_script_closed", "window", "log", "fixed")
 FINISH_HINT = {
-    "exit": "程序进程退出且返回码为 0 才算完成；返回码非 0 判失败（可设置失败重试）。",
     "script_closed": "脚本/程序进程退出即算完成，不看返回码；适合跑完自己退出的程序。",
     "game_closed": "盯「游戏进程名」：游戏进程从运行变为退出即完成（如启动游戏更新）。",
     "game_or_script_closed": "同时盯「游戏进程名」与脚本进程，任意一方退出即完成；"
@@ -71,7 +71,6 @@ def timeout_desc(minutes: float) -> str:
         return "%d 秒" % sec
     return "%d 分 %d 秒" % (sec // 60, sec % 60)
 FINISH_DESC = {
-    "exit": "程序退出（返回码 0）",
     "script_closed": "脚本进程退出",
     "game_closed": "游戏进程退出",
     "game_or_script_closed": "游戏或脚本进程退出",
@@ -153,7 +152,7 @@ class ScriptStep:
     args: str = ""
     workdir: str = ""            # 空 = 取程序所在目录
     interpreter: str = ""        # python 类型用；空则 PATH 里的 python.exe
-    finish: str = "exit"         # exit | script_closed | game_closed | game_or_script_closed | window | log | fixed
+    finish: str = "script_closed"  # script_closed | game_closed | game_or_script_closed | window | log | fixed
     window_keyword: str = ""     # window 判定：窗口标题关键词
     process_name: str = ""       # exit 判定的补充：按进程名跟踪（快捷方式启动时用）
     game_process_name: str = ""  # 游戏进程名（逗号分隔），游戏关闭判定 / 完成后关闭游戏
@@ -221,9 +220,9 @@ class ScriptStep:
         if st.type not in TYPE_CHOICES:
             st.type = "exe"
         if st.finish == "pid":
-            st.finish = "exit"
+            st.finish = "script_closed"
         if st.finish not in FINISH_CHOICES:
-            st.finish = "exit"
+            st.finish = "script_closed"
         return st
 
     def is_wait(self) -> bool:
@@ -603,33 +602,55 @@ def importable_games(cfg: dict) -> list[GameInfo]:
     return out
 
 
+# 辅助 exe：崩溃上报 / 更新器 / 安装卸载等，不是自动化主程序（v1.10.19）
+_AUX_EXE_HINTS = (
+    "crashpad", "crashhandler", "crashreport", "crash_reporter",
+    "updater", "unins", "uninstall", "vcredist", "installer", "createdump",
+)
+# 已知自动化主程序名片段（优先于体积最大）
+_MAIN_EXE_HINTS = ("mfaa", "m9a", "maa", "bettergi", "march7th", "onedragon")
+
+
 def probe_main_exe(folder: str) -> str:
-    """从自动化程序目录里猜主 exe：优先目录同名 exe，其次体积最大的顶层 exe。"""
+    """从自动化程序目录里猜主 exe：先排除辅助 exe（crashpad / updater 等），
+    优先目录同名或已知自动化主程序名，其次体积最大的顶层 exe。
+
+    v1.10.19 修复：MFAALangrisser 目录里 necrashpad_handler.exe（859KB）比
+    MFAAvalonia.exe（277KB）大，旧逻辑按「体积最大」把启动路径选成了 crashpad
+    辅助程序，启动即退出码 1。
+    """
     folder = (folder or "").strip()
     if not folder or not os.path.isdir(folder):
         return ""
     try:
+        fname = os.path.basename(folder.rstrip("\\/")).lower()
         same_name = ""
         best = ("", 0)
+        fallback = ("", 0)     # 全是辅助 exe 时的兜底
         for n in os.listdir(folder):
-            if not n.lower().endswith(".exe"):
+            low = n.lower()
+            if not low.endswith(".exe"):
                 continue
             p = os.path.join(folder, n)
             if not os.path.isfile(p):
                 continue
-            stem = os.path.splitext(n)[0].lower()
-            if not same_name and (stem == os.path.basename(folder.rstrip("\\/")).lower()
-                                  or "maa" in stem):
-                same_name = p
+            stem = low[:-4]
             try:
                 size = os.path.getsize(p)
             except OSError:
                 size = 0
+            if size > fallback[1]:
+                fallback = (p, size)
+            if any(h in stem for h in _AUX_EXE_HINTS):
+                continue
+            if not same_name and (stem == fname
+                                  or any(h in stem for h in _MAIN_EXE_HINTS)):
+                same_name = p
             if size > best[1]:
                 best = (p, size)
         if same_name:
             return same_name
-        return best[0]
+        return best[0] or fallback[0]
     except OSError:
         return ""
 
@@ -1915,26 +1936,6 @@ class ChainRunner:
                     if act == "done":
                         log.write("%s %s" % (label, txt))
                         break
-            else:  # exit（旧模式：返回码非 0 视为失败）
-                if names:
-                    running = _running_names(names)
-                    if running:
-                        seen_proc = True
-                    elif seen_proc:
-                        log.write("%s 目标进程已退出，判定完成" % label)
-                        break
-                    elif not grace_warned and time.time() - t0 > PROC_APPEAR_GRACE:
-                        grace_warned = True
-                        log.write("%s 等待 %d 秒仍未发现进程 %s，继续等待（超时设置可兜底）"
-                                  % (label, PROC_APPEAR_GRACE, ", ".join(names)), "WARN")
-                elif proc is not None and proc.poll() is not None:
-                    rc = proc.returncode
-                    log.write("%s 进程退出，返回码 %d" % (label, rc))
-                    if rc == 0:
-                        break
-                    self._cleanup(step, proc)
-                    return False, "返回码 %d（非 0 视为失败）" % rc, False
-
             elapsed = time.time() - t0
             if timeout > 0 and elapsed > timeout:
                 log.write("%s 超过时限 %s，强制结束本步并继续下一步"
@@ -2087,6 +2088,103 @@ def _find_chain(cfg: dict, name: str) -> dict | None:
         if isinstance(c, dict) and (c.get("name") == name or not name):
             return c
     return None
+
+
+# ==================== 结束判定 / M9A 多开号关闭（v1.10.19） ====================
+
+def migrate_finish_v11019(cfg: dict) -> int:
+    """旧 finish=exit / pid → script_closed。
+
+    v1.10.19 删除脚本链的「程序退出（返回码 0）」结束判定（只看结束方式，
+    与不看返回码的 script_closed 重复且会误判秒退）；旧数据的 exit/pid 迁移为
+    script_closed。返回迁移的步骤数。
+    """
+    a = cfg.get("automation")
+    if not isinstance(a, dict):
+        return 0
+    n = 0
+    for ch in (a.get("chains") or []):
+        if not isinstance(ch, dict):
+            continue
+        for st in (ch.get("steps") or []):
+            if isinstance(st, dict) and st.get("finish") in ("exit", "pid"):
+                st["finish"] = "script_closed"
+                n += 1
+    return n
+
+
+def m9a_instance_config(path: str, args: str = "") -> Optional[dict]:
+    """读 M9A / MFAAvalonia 程序目录的实例配置（config/instances/*.json）。
+
+    按启动参数里的实例名（-i / --instance）匹配 InstanceName；没给或匹配不上
+    时取第一个实例。非 M9A 目录 / 读不到返回 None。
+    """
+    folder = os.path.dirname(str(path or "").strip())
+    inst_dir = os.path.join(folder, "config", "instances")
+    if not inst_dir or not os.path.isdir(inst_dir):
+        return None
+    inst_name = ""
+    arg_s = str(args or "")
+    m = re.search(r'(?:^|\s)(?:-i|--instance)\s+"([^"]+)"', arg_s)
+    if m:
+        inst_name = m.group(1).strip()
+    else:
+        m = re.search(r'(?:^|\s)(?:-i|--instance)\s+(\S+)', arg_s)
+        if m:
+            inst_name = m.group(1).strip()
+    files = sorted(n for n in os.listdir(inst_dir)
+                   if n.lower().endswith(".json") and ".bak" not in n.lower())
+    first = None
+    for n in files:
+        try:
+            d = json.load(open(os.path.join(inst_dir, n), encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if first is None:
+            first = d
+        if inst_name and str(d.get("InstanceName") or "").strip() == inst_name:
+            return d
+    return first
+
+
+def mumu_target_for_program(path: str, args: str = ""):
+    """按 M9A 实例配置定位该程序使用的 MuMu 设备：(MuMuManager.exe, 多开号) | None。
+
+    多开号取实例配置里的 EmulatorMultiInstanceNumber（0=设备1，1=设备2…）；
+    MuMuManager.exe 取同 AdbPath 目录下的同名程序。
+    """
+    inst = m9a_instance_config(path, args)
+    if not inst:
+        return None
+    try:
+        idx = int(inst.get("EmulatorMultiInstanceNumber"))
+    except (TypeError, ValueError):
+        return None
+    adb = str(inst.get("AdbPath") or "").strip()
+    if not adb:
+        ad = inst.get("AdbDevice")
+        if isinstance(ad, dict):
+            adb = str(ad.get("AdbPath") or "").strip()
+    if not adb:
+        return None
+    mgr = os.path.join(os.path.dirname(adb), "MuMuManager.exe")
+    if not os.path.isfile(mgr):
+        return None
+    return (mgr, idx)
+
+
+def shutdown_mumu_device(manager: str, index: int, timeout: float = 20.0) -> bool:
+    """关掉指定多开号的 MuMu 设备：MuMuManager control --vmindex <index> shutdown。"""
+    try:
+        r = subprocess.run([manager, "control", "--vmindex", str(index), "shutdown"],
+                           creationflags=CREATE_NO_WINDOW,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout)
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def main(argv: list[str]) -> int:

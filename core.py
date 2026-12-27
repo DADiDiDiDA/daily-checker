@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.18"
+APP_VERSION = "1.10.19"
 
 # ==================== 监控配置 ====================
 
@@ -253,10 +253,13 @@ BUILTIN_RULES: List[Dict] = [
      "methods": ["keyword"], "keyword": "所有任务都已完成",
      "file_target": "", "ext": "",
      "note": "Maa_bbb 收尾日志"},
-    {"id": "r_maa", "name": "通用 · 任务已全部完成",
-     "methods": ["keyword"], "keyword": "任务已全部完成",
+    {"id": "r_maa", "name": "通用 · 任务完成（M9A / MAA）",
+     "methods": ["keyword"],
+     "keyword": "任务已全部完成|停止前状态：SUCCEEDED",
      "file_target": "", "ext": "",
-     "note": "M9A / MAA / MFAA 系列脚本通用的完成日志（有无感叹号都命中），1999 与十几款游戏共用这一条"},
+     "note": "M9A / MAA / MFAA 系列脚本通用的完成标记（多个关键字用 | 分隔，任一命中即可）："
+             "手动运行时写「任务已全部完成」；队列自动运行（--autostart）成功时写"
+             "「停止前状态：SUCCEEDED」（失败写 FAILED / NOT_STARTED 不会命中）"},
     {"id": "r_endfield", "name": "终末地 · MXU_KILLPROC",
      "methods": ["keyword"], "keyword": "MXU_KILLPROC",
      "file_target": "", "ext": "",
@@ -2158,6 +2161,27 @@ def _manual_raw(cfg: dict) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def migrate_check_rules_v11019(cfg: dict) -> bool:
+    """v1.10.19 一次性迁移：r_maa 完成关键字补充队列自动模式的成功标记。
+
+    M9A 手动运行成功写「任务已全部完成！」，队列 --autostart 自动运行成功只写
+    「停止前状态：SUCCEEDED」——旧关键字会把自动跑完的判成未完成。仅在关键字
+    仍是旧默认值时升级，用户自定义过的不动。返回是否改动。
+    """
+    ck = cfg.get("check")
+    if not isinstance(ck, dict):
+        return False
+    changed = False
+    for r in (ck.get("rules") or []):
+        if not isinstance(r, dict) or r.get("id") != "r_maa":
+            continue
+        kw = str(r.get("keyword") or "").strip()
+        if kw == "任务已全部完成":
+            r["keyword"] = "任务已全部完成|停止前状态：SUCCEEDED"
+            changed = True
+    return changed
+
+
 def migrate_manual_states(cfg: dict) -> None:
     """旧格式（游戏名 → 状态字符串）升级为带日期的 dict；无日期视为今天打的。"""
     raw = _manual_raw(cfg)
@@ -2617,7 +2641,10 @@ class Engine:
             return False, 0, f"自动化程序日志文件夹不存在：{folder}"
         # 空关键字必须拒绝："" in 任意字符串恒为真，会让「未绑定规则」的游戏只要
         # 目录里有文件就被误判成「日常完成」
-        if not (target or "").strip():
+        # v1.10.19：多个关键字用 | 分隔（任一命中即算完成）——M9A 手动运行写
+        # 「任务已全部完成」而队列自动运行成功只写「停止前状态：SUCCEEDED」
+        kws = [k.strip() for k in str(target or "").split("|") if k.strip()]
+        if not kws:
             return False, 0, "未设置完成关键字"
         if method == "log_today":
             names = cls._files_of(folder, ext, today_only=True, base_time=base_time)
@@ -2630,7 +2657,7 @@ class Engine:
                 path = os.path.join(folder, name)
                 try:
                     scanned += 1
-                    if _file_contains(path, target):
+                    if any(_file_contains(path, kw) for kw in kws):
                         return True, scanned, ""
                 except Exception:
                     continue

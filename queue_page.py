@@ -958,6 +958,17 @@ class GlobalSettingsDialog(ThemedDialog):
         self.spin_conc = NumberStepper(int(s.get("concurrency") or 2),
                                        1, 2, 1, " 个", 116)
         _row("并发上限", self.spin_conc, "默认 2（预留可配）")
+        self.combo_finish_mode = ThemedCombo(
+            [(k, qe.FINISH_MODE_TEXT[k]) for k in qe.FINISH_MODES],
+            s.get("finish_mode", "script_closed"), 176)
+        _row("结束判定", self.combo_finish_mode, "任务何时算结束（同脚本链）")
+        self.body.addWidget(_label(
+            "结束判定与脚本链一致：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
+            "启动后秒退且返回码非 0 判失败）；游戏退出 = 盯游戏进程，程序运行时"
+            "游戏进程退出即算结束（至少运行 5 秒）；游戏或脚本进程退出 = 任一满足"
+            "即结束。任务结束（完成/失败/超时/停止）后都会关闭该任务对应的游戏或"
+            "模拟器（模拟器按 M9A 配置的多开号精确关闭）。",
+            10, "text_muted", wrap=True))
 
         srow = QHBoxLayout()
         srow.setSpacing(10)
@@ -984,6 +995,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["max_retries"] = int(self.spin_retries.value())
         s["retry_delay_sec"] = int(self.spin_retry_delay.value())
         s["concurrency"] = int(self.spin_conc.value())
+        s["finish_mode"] = self.combo_finish_mode.value()
         s["show_completed"] = bool(self.sw_show.isChecked())
         super().accept()
 
