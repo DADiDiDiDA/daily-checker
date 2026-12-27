@@ -286,8 +286,9 @@ class QueueItemDialog(ThemedDialog):
         self._tag_btns: dict = {}
         kind_names = {qe.KIND_SPECIAL: "前台", qe.KIND_NORMAL: "后台",
                       qe.KIND_EXCLUSIVE: "单独运行"}
-        kind_tips = {qe.KIND_SPECIAL: "前台：逐个运行，可与 1 个后台配对",
-                     qe.KIND_NORMAL: "后台：可并发",
+        kind_tips = {qe.KIND_SPECIAL: "前台：后台启动后逐个运行；结束立刻接下一个前台",
+                     qe.KIND_NORMAL: "后台：优先启动；结束后等前台结束再起下一个；"
+                                       "无前台时不同游戏可并发",
                      qe.KIND_EXCLUSIVE: "单独运行：独占，等其他任务全部结束才开始"}
         for kind in (qe.KIND_SPECIAL, qe.KIND_NORMAL, qe.KIND_EXCLUSIVE):
             for t in self.tags:
@@ -422,8 +423,9 @@ class QueueItemDialog(ThemedDialog):
             self.lbl_tag_state.setText("当前未选（按前台处理，逐个运行）")
             return
         kind = qe.tag_kind_of_ids(sel, self.tags)
-        desc = {qe.KIND_SPECIAL: "前台（逐个运行，可与 1 个后台配对）",
-                qe.KIND_NORMAL: "后台（可并发）",
+        desc = {qe.KIND_SPECIAL: "前台（后台起来后逐个运行，结束立刻接下一个）",
+                qe.KIND_NORMAL: "后台（优先启动；结束等前台结束再起下一个；"
+                               "无前台时不同游戏可并发）",
                 qe.KIND_EXCLUSIVE: "单独运行（独占：等其他全部结束才开始，"
                                    "运行期间不启动任何任务）"}.get(kind, "")
         self.lbl_tag_state.setText("当前运行状态：%s" % desc)
@@ -708,7 +710,8 @@ class _PlanPreviewDialog(ThemedDialog):
         total = max([o["start_sec"] + o["est_sec"] for o in order], default=0.0)
 
         self.body.addWidget(_label(
-            "按真实调度规则模拟（并发上限 %d、后台先起 %d 秒后配对前台、前台逐个）；"
+            "按真实调度规则模拟（并发上限 %d、后台优先启动 %d 秒后配前台、前台结束接下一个、"
+            "后台结束等前台结束再起下一个、无前台时不同游戏后台可并发）；"
             "用时按上次运行估算，没有记录的任务按超时上限估算。"
             % (max(1, min(2, int(settings.get("concurrency") or 2))),
                max(0, int(settings.get("bg_delay_sec")
@@ -774,8 +777,9 @@ class TagManagerDialog(ThemedDialog):
         super().__init__(parent, "标签管理", 580)
         self.cfg = cfg
         self.body.addWidget(_label(
-            "内置标签名称/运行状态锁定、不可删除；系统按运行状态识别（后台 = 可并发，"
-            "前台 = 逐个运行，单独运行 = 独占），不靠名字。同一任务的运行状态三类互斥；"
+            "内置标签名称/运行状态锁定、不可删除；系统按运行状态识别（后台 = 优先启动、"
+            "无前台时不同游戏可并发，前台 = 逐个运行，单独运行 = 独占），不靠名字。"
+            "同一任务的运行状态三类互斥；"
             "删除自定义标签会自动从任务上移除。",
             11, "text_muted", wrap=True))
 
@@ -797,7 +801,8 @@ class TagManagerDialog(ThemedDialog):
         self.ed_new = _line_edit("新标签名称")
         arow.addWidget(self.ed_new, 1)
         self.combo_kind = ThemedCombo(
-            [(qe.KIND_NORMAL, "后台（可并发）"), (qe.KIND_SPECIAL, "前台（逐个运行）"),
+            [(qe.KIND_NORMAL, "后台（优先启动 / 不同游戏可并发）"),
+             (qe.KIND_SPECIAL, "前台（逐个运行）"),
              (qe.KIND_EXCLUSIVE, "单独运行（独占）")],
             qe.KIND_NORMAL, 170)
         arow.addWidget(self.combo_kind)
@@ -930,7 +935,7 @@ class GlobalSettingsDialog(ThemedDialog):
         _row("默认超时时间", self.spin_timeout, "单任务留空/0 时使用")
         self.spin_delay = NumberStepper(int(s.get("bg_delay_sec") or 0),
                                         0, 60, 1, " 秒", 116)
-        _row("后台启动后延迟", self.spin_delay, "后台进程启动后等多久再起前台")
+        _row("后台启动后延迟", self.spin_delay, "后台进程起成功后等多久再起前台")
         self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
                                           0, 10, 1, " 次", 116)
         _row("失败自动重跑上限", self.spin_retries, "每次执行会话内")
@@ -1173,7 +1178,8 @@ class QueuePage(QWidget):
         if not items:
             self.list_lay.addWidget(_label(
                 "还没有任务。点「添加任务」把要自动执行的程序加进来：新任务默认打「前台标签」"
-                "（逐个运行）；打「后台标签」的任务优先与前台任务配对并发（并发上限 2）。",
+                "（后台启动后逐个运行、结束立刻接下一个）；打「后台标签」的任务优先启动，"
+                "结束后等前台结束再起下一个，无前台时不同游戏的后台可并发（上限 2）。",
                 12, "text_muted", wrap=True))
         for i, it in enumerate(items):
             iid = it.get("id") or ""

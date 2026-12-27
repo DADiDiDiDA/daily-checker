@@ -909,6 +909,18 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
 
 # ==================== 智能编排预览（v1.10.11） ====================
 
+def entry_game_key(e: dict) -> str:
+    """任务「对应的游戏」标识（v1.10.15，后台并发判定用）。
+
+    优先关联的程序库条目名（program），未关联取任务名（name）；小写去空白。
+    同名的两个后台任务视为同一游戏 → 一次只跑 1 个；不同游戏可并发。
+    """
+    p = str((e or {}).get("program") or "").strip()
+    if p:
+        return p.lower()
+    return str((e or {}).get("name") or "").strip().lower()
+
+
 def simulate_schedule(entries: List[dict], settings: dict,
                       elapsed_of=None) -> List[dict]:
     """按 QueueRunner._fill 的真实调度规则模拟启动顺序（离散事件推演）。
@@ -916,7 +928,8 @@ def simulate_schedule(entries: List[dict], settings: dict,
     entries：build_execution_plan 产出的可执行项（保持手动顺序）；
     elapsed_of(entry) -> float：该任务的预估运行秒数（默认用 timeout 上限）；
     返回启动序列：[{seq, name, kind, start_sec, est_sec, note}]，start_sec 为相对
-    队列启动的时刻（秒）；前台配对门控（后台先起、延迟 bg_delay_sec 再起前台）与
+    队列启动的时刻（秒）；前台配对门控（后台先起、延迟 bg_delay_sec 再起前台）、
+    后台结束等前台结束再起下一个后台、无前台时同游戏后台串行/不同游戏并发、
     并发上限都与实际执行一致。
     """
     settings = settings or {}
@@ -948,7 +961,7 @@ def simulate_schedule(entries: List[dict], settings: dict,
         return any(e.get("kind") == kind for e in pending)
 
     while pending or running:
-        # —— 复刻 _fill 的启动决策 ——
+        # —— 复刻 _fill 的启动决策（v1.10.15 规则，与真实执行保持一致）——
         while pending and len(running) < concurrency:
             if any(r["kind"] == SCHED_SOLO for r in running):
                 break   # 单独运行独占：不启动任何其他任务
@@ -966,29 +979,44 @@ def simulate_schedule(entries: List[dict], settings: dict,
             has_bg = has_kind(SCHED_BG)
             if not has_fg:
                 gate_armed = False
-            if has_fg and not fg_running and t < gate_until:
-                break
+            # 1) 后台优先：没有后台在跑时先起后台；有前台在跑则等前台结束
+            if has_bg and not bg_running:
+                if fg_running:
+                    break
+                e = pop_kind(SCHED_BG)
+                if e is not None:
+                    note = ("后台先起；%d 秒后起前台配对" % bg_delay
+                            if (has_fg and not gate_armed) else "后台补位")
+                    _sim_start(order, running, e, t, elapsed_of, note)
+                    if has_fg and not gate_armed:
+                        gate_until = t + bg_delay
+                        gate_armed = True
+                    continue
+            # 2) 前台：过了门控才起；前台结束立刻接下一个
             if has_fg and not fg_running:
-                if has_bg and not bg_running:
-                    e = pop_kind(SCHED_BG)
-                    if e is not None:
-                        note = "后台先起；%d 秒后起前台配对" % bg_delay if not gate_armed \
-                            else "后台补位"
-                        _sim_start(order, running, e, t, elapsed_of, note)
-                        if not gate_armed:
-                            gate_until = t + bg_delay
-                            gate_armed = True
-                        continue
+                if t < gate_until:
+                    break
                 e = pop_kind(SCHED_FG)
                 if e is not None:
                     _sim_start(order, running, e, t, elapsed_of,
                                "前台（同时最多 1 个）")
                     gate_armed = False
                 continue
-            if has_bg:
-                e = pop_kind(SCHED_BG)
-                if e is not None:
-                    _sim_start(order, running, e, t, elapsed_of, "后台并发")
+            # 3) 前台已全部处理完：后台按对应游戏判定并发
+            if has_bg and not has_fg and not fg_running:
+                running_games = {r.get("game") for r in running
+                                 if r["kind"] == SCHED_BG}
+                e = None
+                for cand in pending:
+                    if (cand.get("kind") == SCHED_BG
+                            and entry_game_key(cand) not in running_games):
+                        e = cand
+                        break
+                if e is None:
+                    break
+                pending.remove(e)
+                _sim_start(order, running, e, t, elapsed_of,
+                           "后台并发（不同游戏）" if running else "后台")
                 continue
             break
         # —— 推进时间：取最近的「预计完成」或「前台门控解除」事件点 ——
@@ -1022,6 +1050,7 @@ def _sim_start(order: List[dict], running: List[dict], entry: dict,
     })
     running.append({"kind": entry.get("kind") or SCHED_BG,
                     "name": entry.get("name") or "",
+                    "game": entry_game_key(entry),
                     "finish_at": now + est})
 
 
@@ -1153,10 +1182,14 @@ def _default_spawn(entry: dict):
 class QueueRunner:
     """跑一次执行列表（entries 来自 build_execution_plan）。同步执行，GUI 侧放 QThread。
 
-    调度规则（需求 v1.1）：
+    调度规则（v1.10.15）：
       - 并发上限 settings.concurrency（默认 2，钳 1..2）；同一时刻最多 1 个前台；
-      - 有前台待跑时优先 1 后台 + 1 前台：先起后台，延迟 bg_delay_sec 后再起前台；
-      - 无前台时两后台可并发；纯前台逐个跑；只剩 1 个单独跑；
+      - 后台优先：有待跑后台先起后台，延迟 bg_delay_sec 后再起前台配对；
+      - 前台结束立刻接下一个前台（与仍在跑的后台配对）；后台结束时若前台还在跑，
+        要等这个前台结束才起下一个后台（下一个后台起来后再按延迟配前台）；
+      - 无前台待跑/在跑时：后台按「对应的游戏」（关联程序库条目名，否则任务名）
+        判定并发——同一游戏一次只跑 1 个（等它结束）、不同游戏可并发；
+      - 单独运行独占：运行中不启动任何任务，排到队首且槽位清空才开始；
       - 退出码 0 = 成功；非 0 / 超时强杀 / 启动失败 = 失败；
       - 失败在本次会话内最多自动重跑 max_retries 次（默认 1），追加队尾；
         成功归零 fail_count；超上限标失败待处理；
@@ -1292,13 +1325,23 @@ class QueueRunner:
                 self._complete(slot, now, rc=None, timeout=True)
 
     def _fill(self, now: float) -> None:
+        """调度决策（v1.10.15 规则）。
+
+        1. 单独运行独占：运行中不启动任何任务；排到队首（前面任务都已处理）时
+           等其他全部结束才开始。
+        2. 后台优先：有待跑后台且没有后台在跑时先起后台（当前有前台在跑则
+           不启动——后台结束要等前台任务结束后才起下一个后台），并给前台
+           武装 bg_delay 门控。
+        3. 前台：门控到点后起前台（无后台待跑时立刻起）；前台结束时若有待跑
+           前台立刻接上（与仍在跑的后台配对）。
+        4. 无前台待跑/在跑：后台按「对应游戏」判定并发——同一游戏一次只跑
+           1 个，不同游戏可并发（受 concurrency 上限约束）。
+        """
         while len(self.running) < self.concurrency and self.pending:
-            # 单独运行独占（v1.10.13）：运行中不启动任何其他任务；
-            # 排到队首（前面的任务都已处理）时等其他全部结束才开始
             if any(s["entry"].get("kind") == SCHED_SOLO
                    for s in self.running.values()):
                 break
-            if self.pending and self.pending[0].get("kind") == SCHED_SOLO:
+            if self.pending[0].get("kind") == SCHED_SOLO:
                 if self.running:
                     break   # 独占轮到队首：等槽位全部清空
                 entry = self._pop_pending(SCHED_SOLO)
@@ -1312,26 +1355,37 @@ class QueueRunner:
             has_bg = self._has_pending(SCHED_BG)
             if not has_fg:
                 self._gate_armed = False
-            # 1) 前台门控未到：等待，不拿后台占槽（优先 1 后台 + 1 前台配对）
-            if has_fg and not fg_running and now < self.gate_until:
-                break
-            # 2) 有前台待跑且无前台在跑
+            # 1) 后台优先：没有后台在跑时先起后台；有前台在跑则等前台结束
+            #    （v1.10.15：后台结束后等前台结束才起下一个后台）
+            if has_bg and not bg_running:
+                if fg_running:
+                    break
+                entry = self._pop_pending(SCHED_BG)
+                self._start(entry, now)
+                if has_fg and not self._gate_armed:
+                    self.gate_until = now + self.bg_delay
+                    self._gate_armed = True
+                continue
+            # 2) 前台：后台先起且过了 bg_delay 门控才起；前台结束立刻接下一个
             if has_fg and not fg_running:
-                if has_bg and not bg_running:
-                    entry = self._pop_pending(SCHED_BG)
-                    self._start(entry, now)
-                    if not self._gate_armed:
-                        self.gate_until = now + self.bg_delay
-                        self._gate_armed = True
-                    continue
+                if now < self.gate_until:
+                    break
                 entry = self._pop_pending(SCHED_FG)
                 self._start(entry, now)
                 self._gate_armed = False
                 continue
-            # 3) 无前台可起（前台在跑 / 没有前台待跑）→ 起后台
-            if has_bg:
-                entry = self._pop_pending(SCHED_BG)
-                self._start(entry, now)
+            # 3) 前台已全部处理完：后台按游戏判定并发（同游戏串行，不同游戏并发）
+            if has_bg and not has_fg and not fg_running:
+                running_games = {entry_game_key(s["entry"])
+                                 for s in self.running.values()
+                                 if s["entry"].get("kind") == SCHED_BG}
+                hit = next((e for e in self.pending
+                            if e.get("kind") == SCHED_BG
+                            and entry_game_key(e) not in running_games), None)
+                if hit is None:
+                    break          # 剩的都是同游戏后台：等它结束
+                self.pending.remove(hit)
+                self._start(hit, now)
                 continue
             break
 
