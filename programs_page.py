@@ -192,7 +192,8 @@ class ProgramsPage(QWidget):
             prog = dlg.value()
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
                                       prog["args"], prog["type"],
-                                      prog.get("interpreter", ""))
+                                      prog.get("interpreter", ""),
+                                      prog.get("game_process", ""))
             self.save()
             self.reload()
 
@@ -207,9 +208,13 @@ class ProgramsPage(QWidget):
             prog = dlg.value()
             if prog["name"] != name:
                 automation.delete_program(self.cfg, name)
+                # 队列任务引用的是程序名（v1.10.11）：改名级联同步
+                import queue_engine as _qe
+                _qe.rename_program_ref(self.cfg, name, prog["name"])
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
                                       prog["args"], prog["type"],
-                                      prog.get("interpreter", ""))
+                                      prog.get("interpreter", ""),
+                                      prog.get("game_process", ""))
             self.save()
             self.reload()
 
@@ -221,9 +226,14 @@ class ProgramsPage(QWidget):
                 and str(s.get("post_path") or "").strip()
                 and (s.get("post_name") or "") == name
                 and str(s.get("post_type") or "none") != "none"]
+        import queue_engine as _qe
+        q_refs = _qe.items_referencing_program(self.cfg, name)
         msg = "确定删除程序「%s」？" % name
         if used:
             msg += "\n%d 个步骤的「步骤完成后执行程序」正在引用它（引用将变成空，保存步骤时需重新选择）。" % len(used)
+        if q_refs:
+            msg += ("\n%d 个队列任务正在引用它：任务将显示「程序库中不存在」，"
+                    "可在队列里编辑该任务解除关联或改填手动路径。" % len(q_refs))
         dlg = _ConfirmDialog(self.window(), "删除程序", msg)
         if not dlg.exec():
             return
@@ -244,10 +254,16 @@ class ProgramsPage(QWidget):
         if not dlg.exec():
             return
         n = 0
+        progs = {p["name"]: p for p in automation.get_programs(self.cfg)}
         for it in dlg.selected():
             args = automation.detect_args_for(it["path"])
-            if automation.upsert_program(self.cfg, it["name"], it["path"],
-                                         args, automation.type_of_path(it["path"])):
+            old = progs.get(it["name"])
+            # 重复导入不覆盖用户已填的游戏进程名 / 解释器
+            if automation.upsert_program(
+                    self.cfg, it["name"], it["path"],
+                    args, automation.type_of_path(it["path"]),
+                    (old or {}).get("interpreter", ""),
+                    (old or {}).get("game_process", "")):
                 n += 1
         self.save()
         self.reload()

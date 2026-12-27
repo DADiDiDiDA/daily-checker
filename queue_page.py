@@ -21,6 +21,7 @@ from widgets import (Card, Chip, ElideLabel, NumberStepper, ThemedCombo, ToggleS
 from pages import ThemedDialog, retint_subtree
 
 import core
+import automation
 import queue_engine as qe
 
 
@@ -214,11 +215,29 @@ class QueueItemDialog(ThemedDialog):
         prow.setSpacing(6)
         self.ed_path = _line_edit("exe / bat / py（暂不支持 .lnk）", it.get("path", ""))
         prow.addWidget(self.ed_path, 1)
+        self.btn_link_prog = _btn("从程序库选择", ghost=True)
+        self.btn_link_prog.clicked.connect(self._pick_program)
+        prow.addWidget(self.btn_link_prog)
+        self.btn_edit_py = _btn("✎ 编辑", ghost=True)
+        self.btn_edit_py.setToolTip("在内置编辑器中打开并修改这个 Python 脚本")
+        self.btn_edit_py.clicked.connect(self._edit_py)
+        prow.addWidget(self.btn_edit_py)
         pick = _btn("浏览…", ghost=True)
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)
         self.body.addLayout(prow)
+
+        # 关联状态行（v1.10.11）：关联程序库条目后 path/参数/类型锁定，以库为准
+        lrow = QHBoxLayout()
+        lrow.setSpacing(8)
+        self.lbl_link = _label("", 11, "accent", wrap=True)
+        lrow.addWidget(self.lbl_link, 1)
+        self.btn_unlink = _btn("解除关联", ghost=True)
+        self.btn_unlink.setFixedHeight(26)
+        self.btn_unlink.clicked.connect(self._unlink_program)
+        lrow.addWidget(self.btn_unlink)
+        self.body.addLayout(lrow)
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
@@ -288,8 +307,79 @@ class QueueItemDialog(ThemedDialog):
 
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
+        # 初始关联状态：编辑已有引用任务时锁定
+        self._linked = str((self.item or {}).get("program") or "").strip()
+        self._apply_link_state()
+        self._sync_py_btn()
+        self.ed_path.textChanged.connect(self._sync_py_btn)
         self._sync_tag_state()
         self.add_footer()
+
+    # ---- 程序库关联（v1.10.11）----
+    def _pick_program(self) -> None:
+        progs = automation.get_programs(self.cfg)
+        if not progs:
+            self._err("程序库还没有条目：先在「自动化 → 程序库」添加程序，"
+                      "或直接浏览选择文件")
+            return
+        dlg = _ProgPickDialog(self, progs)
+        if not dlg.exec():
+            return
+        prog = dlg.selected_prog()
+        if prog is None:
+            return
+        self._linked = prog["name"]
+        self._apply_link_state()
+
+    def _unlink_program(self) -> None:
+        self._linked = ""
+        self._apply_link_state()
+
+    def _apply_link_state(self) -> None:
+        """按关联状态填充 / 锁定字段：关联时以程序库当前值为准。"""
+        if self._linked:
+            prog = automation.get_programs(self.cfg)
+            hit = next((p for p in prog if p["name"] == self._linked), None)
+            if hit is None:
+                self.lbl_link.setText(
+                    "⚠ 程序库中已不存在「%s」，可解除关联后改填手动路径" % self._linked)
+                self.lbl_link.setProperty("_fg_key", "warning")
+                tint(self.lbl_link, THEME.p.warning)
+            else:
+                self.ed_path.setText(hit["path"])
+                self.ed_args.setText(hit["args"])
+                t = {"exe": "exe", "bat": "bat", "python": "py"}.get(
+                    hit["type"], "exe") if hit["type"] != "py" else "py"
+                self.combo_type.set_value(t)
+                self.lbl_link.setText(
+                    "已关联程序库「%s」：路径 / 参数 / 类型锁定，以程序库为准"
+                    "（程序库更新后自动跟随）" % self._linked)
+                self.lbl_link.setProperty("_fg_key", "accent")
+                tint(self.lbl_link, THEME.p.accent)
+            self.ed_path.setEnabled(False)
+            self.ed_args.setEnabled(False)
+            self.combo_type.setEnabled(False)
+            self.btn_link_prog.setVisible(False)
+            self.btn_unlink.setVisible(True)
+        else:
+            self.lbl_link.setText("")
+            self.ed_path.setEnabled(True)
+            self.ed_args.setEnabled(True)
+            self.combo_type.setEnabled(True)
+            self.btn_link_prog.setVisible(True)
+            self.btn_unlink.setVisible(False)
+        self._sync_py_btn()
+
+    # ---- py 编辑入口（v1.10.11）----
+    def _sync_py_btn(self) -> None:
+        low = self.ed_path.text().strip().lower()
+        self.btn_edit_py.setVisible(bool(low) and low.endswith((".py", ".pyw")))
+
+    def _edit_py(self) -> None:
+        path = self.ed_path.text().strip()
+        if path:
+            from py_editor import open_py_editor
+            open_py_editor(path, self.window())
 
     # ---- 标签选择 ----
     def _toggle_tag(self, tid: str) -> None:
@@ -363,8 +453,245 @@ class QueueItemDialog(ThemedDialog):
             "refresh_time": rt,
             "tags": cleaned,
             "enabled": self.sw_enabled.isChecked(),
+            "program": self._linked,
         }
         super().accept()
+
+
+# ============================================================ 程序库选择 / 导入 / 预览（v1.10.11）
+
+def _queue_type_of_prog(prog: dict) -> str:
+    """程序库类型 → 队列项类型映射；.lnk 等不支持的类型返回空。"""
+    t = str(prog.get("type") or "exe")
+    if t == "python":
+        return "py"
+    if t in ("exe", "bat", "py"):
+        return t
+    low = str(prog.get("path") or "").lower()
+    if low.endswith((".py", ".pyw")):
+        return "py"
+    if low.endswith((".bat", ".cmd")):
+        return "bat"
+    return ""
+
+
+def sw_idx(checks: dict) -> list:
+    """勾选开关字典里被打开的索引（保持定义顺序）。"""
+    return [i for i in sorted(checks) if checks[i].isChecked()]
+
+
+class _ProgPickDialog(ThemedDialog):
+    """从程序库选一个程序（关联到队列任务用）。"""
+
+    def __init__(self, parent, progs: list):
+        super().__init__(parent, "从程序库选择", 480)
+        self._progs = list(progs)
+        self._picked: str = ""
+        self.body.addWidget(_label(
+            "选择要关联的程序库条目：路径 / 参数 / 类型将以程序库为准（实时同步）。",
+            11, "text_muted", wrap=True))
+        holder = QWidget()
+        v = QVBoxLayout(holder)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        self._rows = []
+        for p in self._progs:
+            t = _queue_type_of_prog(p)
+            txt = "%s · %s%s" % (p["name"], p["path"],
+                                 "" if t else "（类型不支持，导入需先改路径）")
+            b = QPushButton(txt)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton{{background:{rgba(THEME.p.text,0.06)};color:{THEME.p.text};"
+                f"border:1px solid {rgba(THEME.p.border,0.25)};border-radius:8px;"
+                f"text-align:left;padding:8px 12px;}}"
+                f"QPushButton:hover{{background:{rgba(THEME.p.accent,0.16)};}}")
+            b.setEnabled(bool(t))
+            b.clicked.connect(lambda _=False, name=p["name"]: self._pick(name))
+            v.addWidget(b)
+            self._rows.append(b)
+        from PySide6.QtWidgets import QScrollArea
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setWidget(holder)
+        sc.setMinimumHeight(240)
+        self.body.addWidget(sc, 1)
+        self.add_footer()
+
+    def _pick(self, name: str) -> None:
+        self._picked = name
+        self.accept()
+
+    def selected_prog(self) -> dict | None:
+        return next((p for p in self._progs if p["name"] == self._picked), None)
+
+
+class _ProgImportQueueDialog(ThemedDialog):
+    """从程序库批量导入队列任务：勾选后按 game_process 自动打前后台标签。"""
+
+    def __init__(self, parent, cfg: dict):
+        super().__init__(parent, "从程序库导入任务", 560)
+        self.cfg = cfg
+        q = qe.queue_cfg(cfg)
+        self._tags = q["tags"]
+        progs = automation.get_programs(cfg)
+        imported = {str(it.get("program") or "").strip()
+                    for it in q["items"] if str(it.get("program") or "").strip()}
+        self._rows = []      # (prog, queue_type, already)
+        for p in progs:
+            t = _queue_type_of_prog(p)
+            already = p["name"] in imported
+            self._rows.append((p, t, already))
+        rows = self._rows
+        self.body.addWidget(_label(
+            "勾选要导入的程序：任务会引用程序库条目（路径/参数实时同步）。"
+            "填了「游戏 / 模拟器进程名」的程序自动打前台（特殊）标签逐个运行，"
+            "其余打后台标签可并发。", 11, "text_muted", wrap=True))
+        holder = QWidget()
+        v = QVBoxLayout(holder)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        self._checks: dict[int, ToggleSwitch] = {}
+        if not rows:
+            v.addWidget(_label("程序库还没有条目，先到「自动化 → 程序库」添加。",
+                               12, "text_muted", wrap=True))
+        for i, (p, t, already) in enumerate(rows):
+            row = QFrame()
+            row.setStyleSheet(
+                f"QFrame{{background:{rgba(THEME.p.text,0.05)};"
+                f"border-radius:9px;padding:2px;}}")
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(8)
+            gp = str(p.get("game_process") or "").strip()
+            badge_txt = ("前台 · 模拟器（%s）" % gp) if gp else "后台 · 可并发"
+            info = _label("%s   ·   %s" % (p["name"], badge_txt), 12,
+                          "text", bold=True)
+            rl.addWidget(info, 1)
+            if already:
+                rl.addWidget(_label("已在队列", 11, "text_muted"))
+            elif not t:
+                rl.addWidget(_label("类型不支持", 11, "text_muted"))
+            else:
+                sw = ToggleSwitch(False)
+                sw.toggled.connect(lambda on, r=row: r.setStyleSheet(
+                    f"QFrame{{background:{rgba(THEME.p.accent,0.16)};"
+                    f"border-radius:9px;padding:2px;}}" if on else
+                    f"QFrame{{background:{rgba(THEME.p.text,0.05)};"
+                    f"border-radius:9px;padding:2px;}}"))
+                self._checks[i] = sw
+                rl.addWidget(sw)
+            v.addWidget(row)
+        from PySide6.QtWidgets import QScrollArea
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setWidget(holder)
+        sc.setMinimumHeight(260)
+        self.body.addWidget(sc, 1)
+        self.add_footer()
+
+    def selected(self) -> list:
+        """返回勾选导入的程序条目列表。"""
+        return [self._rows[i][0] for i in sw_idx(self._checks)]
+
+    def planned_item(self, p: dict) -> dict:
+        """把程序条目转成 add_item 数据（含自动标签）。"""
+        gp = str(p.get("game_process") or "").strip()
+        fg = qe.DEFAULT_FOREGROUND_TAG
+        bg = qe.BUILTIN_TAG_IDS[1] if len(qe.BUILTIN_TAG_IDS) > 1 else ""
+        tags = [fg] if gp else ([bg] if bg else [])
+        return {
+            "name": p["name"],
+            "path": p["path"],
+            "type": _queue_type_of_prog(p),
+            "args": p["args"],
+            "workdir": "",
+            "timeout_min": 0,
+            "refresh_time": "",
+            "tags": tags,
+            "enabled": True,
+            "program": p["name"],
+        }
+
+
+class _PlanPreviewDialog(ThemedDialog):
+    """智能编排预览：按真实调度规则模拟执行顺序。"""
+
+    def __init__(self, parent, cfg: dict, filter_tag_id: str = ""):
+        super().__init__(parent, "预览执行（智能编排）", 640)
+        st = qe.load_queue_state()
+        tag_ids = [filter_tag_id] if filter_tag_id else None
+        entries, skipped = qe.build_execution_plan(cfg, st=st, tag_ids=tag_ids)
+        settings = qe.queue_cfg(cfg)["settings"]
+
+        # 预估时长：上次实际运行秒数优先，否则按超时上限
+        last_elapsed = {}
+        lr = (st.get("last_run") or {})
+        for e in (lr.get("entries") or []):
+            if isinstance(e, dict) and e.get("item_id"):
+                last_elapsed[e["item_id"]] = float(e.get("elapsed_sec") or 0)
+
+        def est(e: dict) -> float:
+            prev = last_elapsed.get(e.get("item_id") or "", 0.0)
+            if prev > 0:
+                return prev
+            tmo = float(e.get("timeout_min") or 0) or float(
+                settings.get("default_timeout_min")
+                or qe.DEFAULT_SETTINGS["default_timeout_min"])
+            return max(60.0, tmo * 60.0)
+
+        order = qe.simulate_schedule(entries, settings, est)
+        total = max([o["start_sec"] + o["est_sec"] for o in order], default=0.0)
+
+        self.body.addWidget(_label(
+            "按真实调度规则模拟（并发上限 %d、后台先起 %d 秒后配对前台、前台逐个）；"
+            "用时按上次运行估算，没有记录的任务按超时上限估算。"
+            % (max(1, min(2, int(settings.get("concurrency") or 2))),
+               max(0, int(settings.get("bg_delay_sec")
+                          or qe.DEFAULT_SETTINGS["bg_delay_sec"]))),
+            11, "text_muted", wrap=True))
+
+        card = QFrame()
+        card.setStyleSheet(f"QFrame{{background:{rgba(THEME.p.text,0.05)};"
+                           f"border-radius:10px;}}")
+        v = QVBoxLayout(card)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(7)
+        if not order:
+            v.addWidget(_label("当前没有可执行任务（全部已完成 / 被筛掉）。"
+                               "等刷新点过后再执行，或调整任务。", 12, "text_muted",
+                               wrap=True))
+        h, m = int(total) // 60, int(total) % 60
+        v.addWidget(_label("预计总用时约 %d 分 %d 秒（顺序如下）" % (h, m),
+                           13, "text", bold=True))
+        for o in order:
+            kind_txt = "前台" if o["kind"] == qe.SCHED_FG else "后台"
+            row = _label(
+                "%02d. [%s] %s — %d:%02d 启动，约 %d:%02d 完成 · %s"
+                % (o["seq"], kind_txt, o["name"],
+                   int(o["start_sec"]) // 60, int(o["start_sec"]) % 60,
+                   int(o["est_sec"]) // 60, int(o["est_sec"]) % 60,
+                   o["note"]),
+                11, "text", wrap=True)
+            v.addWidget(row)
+        self.body.addWidget(card)
+
+        if skipped:
+            v2 = QVBoxLayout()
+            v2.setSpacing(4)
+            v2.addWidget(_label("不参与本轮执行：%d 项" % len(skipped),
+                                12, "text_muted", bold=True))
+            for s in skipped[:12]:
+                v2.addWidget(_label("· %s：%s" % (s.get("name") or "未命名",
+                                                  s.get("reason") or ""),
+                                    10, "text_muted", wrap=True))
+            if len(skipped) > 12:
+                v2.addWidget(_label("…其余 %d 项同理" % (len(skipped) - 12),
+                                    10, "text_muted"))
+            self.body.addLayout(v2)
+        self.add_footer()
 
 
 # ============================================================ 标签管理对话框
@@ -594,6 +921,11 @@ class QueueItemCard(Card):
         idx_lbl.setFixedWidth(24)
         top.addWidget(idx_lbl)
         top.addWidget(_label(item.get("name") or "未命名任务", 13, "text", bold=True))
+        prog_ref = str(item.get("program") or "").strip()
+        if prog_ref:
+            ref_badge = _TagBadge("库·%s" % prog_ref, "ref")
+            ref_badge.setToolTip("引用程序库条目：路径 / 参数 / 类型以程序库为准，实时同步")
+            top.addWidget(ref_badge)
         tag_ids = item.get("tags") or []
         for tid in tag_ids:
             t = qe.find_tag(tags, tid)
@@ -690,6 +1022,15 @@ class QueuePage(QWidget):
         self.btn_add = _btn("＋ 添加任务", ghost=True)
         self.btn_add.clicked.connect(self._add_item)
         self._bar.addWidget(self.btn_add)
+        self.btn_import_prog = _btn("从程序库导入", ghost=True)
+        self.btn_import_prog.setToolTip("把「自动化 → 程序库」里的程序批量加入队列；"
+                                        "填了模拟器进程名的自动打前台标签")
+        self.btn_import_prog.clicked.connect(self._import_from_programs)
+        self._bar.addWidget(self.btn_import_prog)
+        self.btn_preview = _btn("预览执行", ghost=True)
+        self.btn_preview.setToolTip("按真实调度规则模拟执行顺序：谁先谁后、谁和谁并发、预计用时")
+        self.btn_preview.clicked.connect(self._open_preview)
+        self._bar.addWidget(self.btn_preview)
         self.btn_tags = _btn("标签管理", ghost=True)
         self.btn_tags.clicked.connect(self._open_tags)
         self._bar.addWidget(self.btn_tags)
@@ -782,8 +1123,8 @@ class QueuePage(QWidget):
         self.summary_lbl.setText("共 %d 项 · 可执行 %d 项" % (len(items), n_exec))
         if not self._running:
             self.status_lbl.setText(
-                "可执行判定：首次运行 / 上次成功早于最近刷新点 / 上次失败待重跑；"
-                "本周期已完成则跳过。执行顺序 = 下面的手动顺序。")
+                "可执行判定：首次运行 / 已过最近刷新点；本周期内执行过（成功或失败都算）"
+                "则到刷新点前不再执行。点「预览执行」可模拟真实调度顺序。")
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
@@ -791,7 +1132,9 @@ class QueuePage(QWidget):
         self.btn_run.setVisible(not self._running)
         self.btn_run.setEnabled(has_items)
         self.btn_stop.setVisible(self._running)
-        for b in (self.btn_add, self.btn_tags, self.btn_settings):
+        self.btn_preview.setEnabled(not self._running)
+        for b in (self.btn_add, self.btn_tags, self.btn_settings,
+                  self.btn_import_prog):
             b.setEnabled(not self._running)
         self.combo_filter.setEnabled(not self._running)
         for c in self._cards:
@@ -876,6 +1219,34 @@ class QueuePage(QWidget):
         dlg.changed.connect(self._on_tags_changed)
         dlg.exec()
         self.reload()
+
+    # ---------- 程序库导入 / 预览（v1.10.11） ----------
+    def _import_from_programs(self) -> None:
+        dlg = _ProgImportQueueDialog(self.window(), self.cfg)
+        if not dlg.exec():
+            return
+        picked = dlg.selected()
+        if not picked:
+            return
+        n, skip = 0, []
+        for p in picked:
+            data = dlg.planned_item(p)
+            ok, res = qe.add_item(self.cfg, data)
+            if ok:
+                n += 1
+            else:
+                skip.append("%s：%s" % (p["name"], res))
+        self.save()
+        self.reload()
+        if n:
+            msg = "已从程序库导入 %d 个任务（引用条目，路径参数实时同步）" % n
+            if skip:
+                msg += "；%d 个导入失败（%s）" % (len(skip), "；".join(skip[:3]))
+            self.status_lbl.setText(msg)
+
+    def _open_preview(self) -> None:
+        _PlanPreviewDialog(self.window(), self.cfg,
+                           self._filter_tag_id).exec()
 
     def _on_tags_changed(self) -> None:
         self.config_changed.emit()

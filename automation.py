@@ -316,7 +316,11 @@ def get_chain(cfg: dict, name: str) -> dict | None:
 # ---------------------------------------------------------------- 程序库（v1.10.0）
 
 def _prog_norm(d: dict) -> dict:
-    """程序库条目规范化：name 必填非空，type 合法化，字符串全部 strip。"""
+    """程序库条目规范化：name 必填非空，type 合法化，字符串全部 strip。
+
+    game_process（v1.10.11）：该程序启动的游戏 / 模拟器进程名（如 MuMuNxDevice.exe），
+    用户手动填写；非空时导入队列执行会自动打前台（特殊）标签逐个运行，避免并发抢占模拟器。
+    """
     name = str(d.get("name") or "").strip()
     path = str(d.get("path") or "").strip()
     t = str(d.get("type") or "exe").strip()
@@ -324,7 +328,8 @@ def _prog_norm(d: dict) -> dict:
         t = "exe"
     return {"name": name, "path": path, "args": str(d.get("args") or "").strip(),
             "type": t,
-            "interpreter": str(d.get("interpreter") or "").strip()}
+            "interpreter": str(d.get("interpreter") or "").strip(),
+            "game_process": str(d.get("game_process") or "").strip()}
 
 
 def get_programs(cfg: dict) -> list[dict]:
@@ -349,7 +354,8 @@ def get_programs(cfg: dict) -> list[dict]:
 
 
 def upsert_program(cfg: dict, name: str, path: str, args: str = "",
-                   type_: str = "exe", interpreter: str = "") -> bool:
+                   type_: str = "exe", interpreter: str = "",
+                   game_process: str = "") -> bool:
     """添加/覆盖一个程序（按名称唯一）；name/path 为空返回 False。"""
     name = str(name or "").strip()
     path = str(path or "").strip()
@@ -360,7 +366,8 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
     progs = [d for d in progs if not (isinstance(d, dict)
                                       and str(d.get("name") or "").strip() == name)]
     progs.append(_prog_norm({"name": name, "path": path, "args": args,
-                             "type": type_, "interpreter": interpreter}))
+                             "type": type_, "interpreter": interpreter,
+                             "game_process": game_process}))
     a["programs"] = progs
     return True
 

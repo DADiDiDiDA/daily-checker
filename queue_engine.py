@@ -299,6 +299,8 @@ def sanitize_queue(q: dict) -> bool:
             "args": args, "workdir": workdir, "timeout_min": timeout_min,
             "refresh_time": refresh_time, "tags": cleaned_tags,
             "enabled": enabled,
+            "program": (str(raw.get("program") or "").strip()
+                        if isinstance(raw.get("program"), str) else ""),
         })
     q["items"] = items_out
 
@@ -494,7 +496,12 @@ def tag_names_of_ids(tag_ids, tags: List[dict]) -> List[str]:
 # ==================== 队列项 CRUD ====================
 
 def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, str]:
-    """校验并规范化 add/update 的字段（不含 id）。"""
+    """校验并规范化 add/update 的字段（不含 id）。
+
+    program（v1.10.11）：引用的程序库条目名（空 = 独立手动任务）。引用任务执行时
+    path/args/type/interpreter 以程序库当前值为准（实时同步），本条目上的字段仅作
+    展示快照。
+    """
     data = data or {}
     path = str(data.get("path") or "").strip()
     if not path:
@@ -520,6 +527,7 @@ def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, st
         "timeout_min": _norm_timeout(data.get("timeout_min", 0)),
         "refresh_time": rt, "tags": cleaned,
         "enabled": bool(data.get("enabled", True)),
+        "program": str(data.get("program") or "").strip(),
     }, ""
 
 
@@ -564,6 +572,63 @@ def delete_item(cfg: dict, item_id: str) -> Tuple[bool, str]:
         return False, "任务不存在"
     remove_item_state(item_id)
     return True, ""
+
+
+# ==================== 程序库引用（v1.10.11） ====================
+
+def resolve_program_ref(cfg: dict, program_name: str) -> Optional[dict]:
+    """按名称在程序库里解析条目（轻量实现，不 import automation 保持引擎分层）。
+
+    同名条目与 automation.get_programs 一致：保留最后一个。返回
+    {name,path,args,type,interpreter,game_process}；找不到返回 None。
+    """
+    a = cfg.get("automation")
+    if not isinstance(a, dict):
+        return None
+    raw = a.get("programs")
+    if not isinstance(raw, list):
+        return None
+    want = str(program_name or "").strip()
+    hit: Optional[dict] = None
+    for d in raw:
+        if not isinstance(d, dict):
+            continue
+        if str(d.get("name") or "").strip() == want:
+            hit = d
+    if hit is None:
+        return None
+    t = str(hit.get("type") or "exe").strip()
+    if t not in ITEM_TYPES:
+        t = _infer_item_type(str(hit.get("path") or ""))
+    return {
+        "name": str(hit.get("name") or "").strip(),
+        "path": str(hit.get("path") or "").strip(),
+        "args": str(hit.get("args") or "").strip(),
+        "type": t,
+        "interpreter": str(hit.get("interpreter") or "").strip(),
+        "game_process": str(hit.get("game_process") or "").strip(),
+    }
+
+
+def items_referencing_program(cfg: dict, program_name: str) -> List[dict]:
+    """列出引用指定程序库条目的队列任务（供删除程序时提示）。"""
+    want = str(program_name or "").strip()
+    return [it for it in queue_cfg(cfg)["items"]
+            if str(it.get("program") or "").strip() == want]
+
+
+def rename_program_ref(cfg: dict, old: str, new: str) -> int:
+    """程序库改名后级联同步队列任务的引用；返回同步的任务数。"""
+    old = str(old or "").strip()
+    new = str(new or "").strip()
+    if not old or not new or old == new:
+        return 0
+    n = 0
+    for it in queue_cfg(cfg)["items"]:
+        if str(it.get("program") or "").strip() == old:
+            it["program"] = new
+            n += 1
+    return n
 
 
 def move_item(cfg: dict, item_id: str, delta: int) -> bool:
@@ -737,12 +802,14 @@ def judge_executable(item: dict, st: dict, settings: dict,
                      now: Optional[float] = None) -> Tuple[bool, str]:
     """返回 (是否可执行, 原因文案)。
 
-    规则：
+    规则（v1.10.11 起「失败也算执行一次」）：
       - 停用 / 无路径 → 不可执行；
-      - 无上次成功 → 首次运行，可执行；
+      - 无上次成功与上次失败 → 首次运行，可执行；
       - 上次成功 >= 最近刷新点 → 本周期已完成，跳过（优先于失败记录）；
-      - 上次成功 < 刷新点 → 可执行（上次失败待重跑 / 已过刷新点待运行）。
-    fail_count 只作记录，不阻止下次尝试。
+      - 上次失败 >= 刷新点 → 本周期已执行过（失败不再自动重试），跳过；
+        （本轮运行内的自动重跑不受影响——那是同一次执行会话内的内存行为）
+      - 都早于刷新点 → 可执行（已过刷新点待运行）。
+    fail_count 只作记录。
     """
     now = time.time() if now is None else now
     if not item.get("enabled", True):
@@ -753,14 +820,15 @@ def judge_executable(item: dict, st: dict, settings: dict,
     rp = latest_refresh_point(now, item_refresh_time(item, settings))
     rp_txt = time.strftime("%m-%d %H:%M", time.localtime(rp))
     last_success = parse_time((st or {}).get("last_success", ""))
-    if last_success is None:
+    last_failure = parse_time((st or {}).get("last_failure", ""))
+    if last_success is None and last_failure is None:
         return True, "首次运行"
-    if last_success >= rp:
+    if last_success is not None and last_success >= rp:
         return False, "本周期已完成（上次成功 %s，刷新点 %s）" % (
             (st or {}).get("last_success", ""), rp_txt)
-    last_failure = parse_time((st or {}).get("last_failure", ""))
     if last_failure is not None and last_failure >= rp:
-        return True, "上次失败待重跑"
+        return False, "本周期已执行过（上次失败 %s，刷新点 %s）；到刷新点后会自动重试" % (
+            (st or {}).get("last_failure", ""), rp_txt)
     return True, "已过刷新点，待运行"
 
 
@@ -786,7 +854,17 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     for it in q["items"]:
         iid = it.get("id") or ""
         ist = item_state(st, iid)
-        ok, reason = judge_executable(it, ist, settings, now)
+        prog_name = str(it.get("program") or "").strip()
+        prog = resolve_program_ref(cfg, prog_name) if prog_name else None
+        if prog_name and prog is None:
+            skipped.append({"item_id": iid, "name": it.get("name", ""),
+                            "reason": "程序库中不存在「%s」（已被删除或改名），请编辑任务解除关联或改填路径"
+                                      % prog_name, "executable": False})
+            continue
+        ok, reason = judge_executable(
+            {**it, "path": str(it.get("path") or "").strip()
+             or (prog or {}).get("path", "")},
+            ist, settings, now)
         if not ok:
             skipped.append({"item_id": iid, "name": it.get("name", ""),
                             "reason": reason, "executable": False})
@@ -795,16 +873,22 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             skipped.append({"item_id": iid, "name": it.get("name", ""),
                             "reason": "不满足标签筛选", "executable": True})
             continue
+        # 引用任务：path/args/type 以程序库当前值为准（实时同步）
+        e_path = (prog or {}).get("path") or it.get("path") or ""
+        e_args = (prog or {}).get("args") if prog is not None else (it.get("args") or "")
+        e_type = (prog or {}).get("type") if prog is not None else (it.get("type") or "exe")
         entries.append({
             "item_id": iid,
-            "name": it.get("name") or os.path.basename(it.get("path") or "") or "未命名任务",
-            "path": it.get("path") or "",
-            "type": it.get("type") or "exe",
-            "args": it.get("args") or "",
+            "name": it.get("name") or os.path.basename(e_path) or "未命名任务",
+            "path": e_path,
+            "type": e_type or "exe",
+            "args": e_args or "",
+            "interpreter": (prog or {}).get("interpreter", "") if prog is not None else "",
             "workdir": it.get("workdir") or "",
             "timeout_min": item_timeout_min(it, settings),
             "tags": list(it.get("tags") or []),
             "kind": item_sched_kind(it.get("tags") or [], tags),
+            "program": prog_name,
             "status": "pending",
             "attempt": 0,
             "started_at": "",
@@ -813,6 +897,114 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "detail": reason,
         })
     return entries, skipped
+
+
+# ==================== 智能编排预览（v1.10.11） ====================
+
+def simulate_schedule(entries: List[dict], settings: dict,
+                      elapsed_of=None) -> List[dict]:
+    """按 QueueRunner._fill 的真实调度规则模拟启动顺序（离散事件推演）。
+
+    entries：build_execution_plan 产出的可执行项（保持手动顺序）；
+    elapsed_of(entry) -> float：该任务的预估运行秒数（默认用 timeout 上限）；
+    返回启动序列：[{seq, name, kind, start_sec, est_sec, note}]，start_sec 为相对
+    队列启动的时刻（秒）；前台配对门控（后台先起、延迟 bg_delay_sec 再起前台）与
+    并发上限都与实际执行一致。
+    """
+    settings = settings or {}
+    try:
+        _cc = int(_to_number(settings.get("concurrency"), 2) or 2)
+    except (TypeError, ValueError):
+        _cc = 2
+    concurrency = max(1, min(2, _cc))
+    try:
+        _bd = int(_to_number(settings.get("bg_delay_sec"),
+                             DEFAULT_SETTINGS["bg_delay_sec"]) or 0)
+    except (TypeError, ValueError):
+        _bd = DEFAULT_SETTINGS["bg_delay_sec"]
+    bg_delay = max(0, _bd)
+    pending = [dict(e) for e in (entries or [])]
+    running: List[dict] = []          # {kind, name, finish_at}
+    order: List[dict] = []
+    t = 0.0
+    gate_until = 0.0
+    gate_armed = False
+
+    def pop_kind(kind: str) -> Optional[dict]:
+        for i, e in enumerate(pending):
+            if e.get("kind") == kind:
+                return pending.pop(i)
+        return None
+
+    def has_kind(kind: str) -> bool:
+        return any(e.get("kind") == kind for e in pending)
+
+    while pending or running:
+        # —— 复刻 _fill 的启动决策 ——
+        while pending and len(running) < concurrency:
+            fg_running = any(r["kind"] == SCHED_FG for r in running)
+            bg_running = any(r["kind"] == SCHED_BG for r in running)
+            has_fg = has_kind(SCHED_FG)
+            has_bg = has_kind(SCHED_BG)
+            if not has_fg:
+                gate_armed = False
+            if has_fg and not fg_running and t < gate_until:
+                break
+            if has_fg and not fg_running:
+                if has_bg and not bg_running:
+                    e = pop_kind(SCHED_BG)
+                    if e is not None:
+                        note = "后台先起；%d 秒后起前台配对" % bg_delay if not gate_armed \
+                            else "后台补位"
+                        _sim_start(order, running, e, t, elapsed_of, note)
+                        if not gate_armed:
+                            gate_until = t + bg_delay
+                            gate_armed = True
+                        continue
+                e = pop_kind(SCHED_FG)
+                if e is not None:
+                    _sim_start(order, running, e, t, elapsed_of,
+                               "前台（同时最多 1 个）")
+                    gate_armed = False
+                continue
+            if has_bg:
+                e = pop_kind(SCHED_BG)
+                if e is not None:
+                    _sim_start(order, running, e, t, elapsed_of, "后台并发")
+                continue
+            break
+        # —— 推进时间：取最近的「预计完成」或「前台门控解除」事件点 ——
+        if running:
+            cands = [r["finish_at"] for r in running]
+            if (has_kind(SCHED_FG)
+                    and not any(r["kind"] == SCHED_FG for r in running)
+                    and gate_until > t):
+                cands.append(gate_until)
+            t = min(cands)
+            running = [r for r in running if r["finish_at"] > t]
+        elif pending:
+            break   # 决策卡住（不该发生，防御）
+    return order
+
+
+def _sim_start(order: List[dict], running: List[dict], entry: dict,
+               now: float, elapsed_of, note: str) -> None:
+    try:
+        est = max(1.0, float(elapsed_of(entry))) if elapsed_of else max(
+            1.0, float(entry.get("timeout_min") or 0) * 60.0)
+    except (TypeError, ValueError):
+        est = 1.0
+    order.append({
+        "seq": len(order) + 1,
+        "name": str(entry.get("name") or ""),
+        "kind": str(entry.get("kind") or SCHED_BG),
+        "start_sec": round(now, 1),
+        "est_sec": round(est, 1),
+        "note": note,
+    })
+    running.append({"kind": entry.get("kind") or SCHED_BG,
+                    "name": entry.get("name") or "",
+                    "finish_at": now + est})
 
 
 # ==================== 队列日志 ====================
@@ -920,7 +1112,10 @@ def _default_spawn(entry: dict):
     args = split_args(entry.get("args") or "")
     typ = entry.get("type") or "exe"
     if typ == "py":
-        interp = shutil.which("python") or shutil.which("py")
+        # v1.10.11：引用程序库条目时优先用条目上配置的解释器
+        interp = str(entry.get("interpreter") or "").strip()
+        if not interp:
+            interp = shutil.which("python") or shutil.which("py")
         if interp is None and not getattr(sys, "frozen", False):
             interp = sys.executable      # 仅源码模式可用当前解释器；打包后 sys.executable 是主程序自身
         if not interp:

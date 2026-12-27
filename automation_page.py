@@ -782,11 +782,17 @@ class StepDialog(ThemedDialog):
         prow.setSpacing(6)
         self.ed_path = _line_edit("exe / .lnk 快捷方式 / .py / .bat", self.step.path)
         prow.addWidget(self.ed_path, 1)
+        self.btn_edit_py = _btn("✎ 编辑", ghost=True)
+        self.btn_edit_py.setToolTip("在内置编辑器中打开并修改这个 Python 脚本")
+        self.btn_edit_py.clicked.connect(self._edit_py)
+        prow.addWidget(self.btn_edit_py)
         pick = _btn("浏览…", ghost=True)
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)
         rp.addWidget(self.prow_holder)
+        self.ed_path.textChanged.connect(self._sync_py_btn)
+        self._sync_py_btn()
 
         self.args_lbl = _label("启动参数（可选）", 11, "text_muted")
         rp.addWidget(self.args_lbl)
@@ -1099,6 +1105,17 @@ class StepDialog(ThemedDialog):
                 self.combo_type.set_value("python")
             elif low.endswith((".bat", ".cmd")):
                 self.combo_type.set_value("bat")
+
+    def _sync_py_btn(self) -> None:
+        """路径是 Python 脚本时显示「✎ 编辑」（v1.10.11）。"""
+        low = self.ed_path.text().strip().lower()
+        self.btn_edit_py.setVisible(bool(low) and low.endswith((".py", ".pyw")))
+
+    def _edit_py(self) -> None:
+        path = self.ed_path.text().strip()
+        if path:
+            from py_editor import open_py_editor
+            open_py_editor(path, self.window())
 
     def accept(self) -> None:
         is_wait = self.combo_type.value() == "wait"
@@ -1743,6 +1760,10 @@ class _ProgramDialog(ThemedDialog):
         prow = QHBoxLayout()
         prow.setSpacing(6)
         prow.addWidget(self.ed_path, 1)
+        self.btn_edit_py = _btn("✎ 编辑", ghost=True)
+        self.btn_edit_py.setToolTip("在内置编辑器中打开并修改这个 Python 脚本")
+        self.btn_edit_py.clicked.connect(self._edit_py)
+        prow.addWidget(self.btn_edit_py)
         pick = _btn("浏览…", ghost=True)
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
@@ -1760,6 +1781,17 @@ class _ProgramDialog(ThemedDialog):
         iw.addWidget(_field("Python 解释器（留空 = 系统 PATH 里的 python.exe）",
                             self.ed_interp)[0])
         base_card.lay.addWidget(self.interp_wrap)
+
+        # 游戏 / 模拟器进程名（v1.10.11）：队列导入时据此自动打前台标签
+        self.ed_game_process = _line_edit(
+            "如 MuMuNxDevice.exe、HD-Player.exe（留空 = 不依赖模拟器）",
+            str(editing.get("game_process") or ""))
+        base_card.lay.addWidget(_field(
+            "游戏 / 模拟器进程名（可选）", self.ed_game_process)[0])
+        base_card.lay.addWidget(_label(
+            "填写该程序启动的游戏或模拟器进程名后，「从程序库导入」队列执行时会自动打"
+            "前台（特殊）标签，逐个运行避免并发抢占模拟器；多个进程用逗号分隔。",
+            10, "text_muted", wrap=True))
         self.body.addWidget(base_card)
 
         # ---- 组二：启动参数 ----
@@ -1786,6 +1818,8 @@ class _ProgramDialog(ThemedDialog):
         self.add_footer()
         self.combo_type.changed.connect(lambda _k: self._sync_interp())
         self._sync_interp()
+        self.ed_path.textChanged.connect(self._sync_py_btn)
+        self._sync_py_btn()
 
     def _sync_interp(self) -> None:
         self.interp_wrap.setVisible(self.combo_type.value() == "python")
@@ -1818,6 +1852,17 @@ class _ProgramDialog(ThemedDialog):
         if auto and not self.ed_args.text().strip():
             self.ed_args.setText(auto)
 
+    def _sync_py_btn(self) -> None:
+        """路径是 Python 脚本时显示「✎ 编辑」（v1.10.11）。"""
+        low = self.ed_path.text().strip().lower()
+        self.btn_edit_py.setVisible(bool(low) and low.endswith((".py", ".pyw")))
+
+    def _edit_py(self) -> None:
+        path = self.ed_path.text().strip()
+        if path:
+            from py_editor import open_py_editor
+            open_py_editor(path, self.window())
+
     def accept(self) -> None:
         name = self.ed_name.text().strip()
         path = self.ed_path.text().strip()
@@ -1837,7 +1882,8 @@ class _ProgramDialog(ThemedDialog):
                 "path": self.ed_path.text().strip(),
                 "args": self.ed_args.text().strip(),
                 "type": self.combo_type.value(),
-                "interpreter": self.ed_interp.text().strip()}
+                "interpreter": self.ed_interp.text().strip(),
+                "game_process": self.ed_game_process.text().strip()}
 
 
 class _ProgImportDialog(ThemedDialog):

@@ -2447,9 +2447,14 @@ class MainWindow(QWidget):
         exe = automation.probe_main_exe(folder) if folder else ""
         path = exe or (folder or "")
         args = automation.detect_args_for(path)
+        progs = {p["name"]: p for p in automation.get_programs(self.cfg)}
+        old = progs.get(name)
+        # 保留已有的 game_process 标记（用户手动填过的不覆盖）
+        gp = (old or {}).get("game_process", "")
         automation.upsert_program(self.cfg, name, path,
-                                  args, automation.type_of_path(path))
-        if hasattr(self, "page_auto"):
+                                  args, automation.type_of_path(path),
+                                  (old or {}).get("interpreter", ""), gp)
+        if hasattr(self, "page_programs"):
             self.page_programs.reload()
 
     def _sync_item_rule(self, it) -> None:
