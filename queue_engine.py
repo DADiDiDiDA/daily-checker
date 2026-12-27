@@ -54,6 +54,7 @@ DEFAULT_SETTINGS = {
     "default_refresh_time": "04:00",
     "default_timeout_min": 30,
     "bg_delay_sec": 3,
+    "bg_ready_timeout_sec": 60,
     "max_retries": 1,
     "retry_delay_sec": 30,
     "concurrency": 2,
@@ -324,6 +325,11 @@ def sanitize_queue(q: dict) -> bool:
     bgd = _to_number(raw_s.get("bg_delay_sec"), 3)
     if bgd >= 0:
         s_out["bg_delay_sec"] = bgd
+    brt = _to_number(raw_s.get("bg_ready_timeout_sec"), 60)
+    if brt >= 0:
+        s_out["bg_ready_timeout_sec"] = int(min(600, brt))
+    else:
+        s_out["bg_ready_timeout_sec"] = 60
     mr = _to_number(raw_s.get("max_retries"), 1)
     if mr >= 0:
         s_out["max_retries"] = int(mr)
@@ -695,8 +701,10 @@ def _sanitize_state(st) -> dict:
             fc = _to_number(v.get("fail_count", 0), 0)
             fc = max(0, int(fc))
             status = v.get("last_status") if isinstance(v.get("last_status"), str) else ""
+            erd = v.get("extra_retry_date") if isinstance(v.get("extra_retry_date"), str) else ""
             out["items"][k] = {"last_success": ls, "last_failure": lf,
-                               "fail_count": fc, "last_status": status}
+                               "fail_count": fc, "last_status": status,
+                               "extra_retry_date": erd}
     lr = st.get("last_run")
     if isinstance(lr, dict):
         entries = []
@@ -770,12 +778,15 @@ def item_state(st: dict, item_id: str) -> dict:
     """取某任务的运行状态（缺省值补齐）。"""
     v = (st.get("items") or {}).get(item_id)
     if not isinstance(v, dict):
-        return {"last_success": "", "last_failure": "", "fail_count": 0, "last_status": ""}
+        return {"last_success": "", "last_failure": "", "fail_count": 0,
+                "last_status": "", "extra_retry_date": ""}
     return {
         "last_success": v.get("last_success") if isinstance(v.get("last_success"), str) else "",
         "last_failure": v.get("last_failure") if isinstance(v.get("last_failure"), str) else "",
         "fail_count": max(0, int(_to_number(v.get("fail_count", 0), 0))),
         "last_status": v.get("last_status") if isinstance(v.get("last_status"), str) else "",
+        "extra_retry_date": (v.get("extra_retry_date")
+                             if isinstance(v.get("extra_retry_date"), str) else ""),
     }
 
 
@@ -846,25 +857,61 @@ def judge_executable(item: dict, st: dict, settings: dict,
     return True, "已过刷新点，待运行"
 
 
+# 执行列表优先级三档（v1.10.17）：数字越小越先执行
+PLAN_PRIORITY_TEXT = ("最近未运行", "今日运行", "日志检查未完成")
+
+
+def _check_failed_for(checks: dict, item: dict, prog_name: str = "",
+                      prog: Optional[dict] = None) -> bool:
+    """DailyChecker 日志检查结果是否判该任务「未完成 / 失败」（v1.10.17）。
+
+    checks：{游戏名: "done"|"failed"|"unknown"}（最近一次检查）；按任务名、
+    关联程序库条目名依次匹配。没传检查结果 → 一律不算失败。
+    """
+    if not checks:
+        return False
+    cands = [str(item.get("name") or "").strip(), str(prog_name or "").strip()]
+    if isinstance(prog, dict):
+        cands.append(str(prog.get("name") or "").strip())
+    for c in cands:
+        if c and str(checks.get(c) or "").strip().lower() == "failed":
+            return True
+    return False
+
+
 def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                          now: Optional[float] = None,
-                         tag_ids: Optional[List[str]] = None
+                         tag_ids: Optional[List[str]] = None,
+                         check_states: Optional[dict] = None
                          ) -> Tuple[List[dict], List[dict]]:
-    """生成执行列表。
+    """生成执行列表（v1.10.17：按队列优先级三档排序 + 检查未完成补跑一次）。
 
     返回 (entries, skipped)：
-      entries：可执行且满足标签筛选的任务（按手动添加顺序），字段含调度所需信息；
+      entries：可执行且满足标签筛选的任务，按优先级排序：
+        1. 最近未运行 —— 队列记录里今天没跑过（从未跑过最前，其次按上次运行
+           时间由早到晚；同时间按手动顺序）；
+        2. 今日运行 —— 今天跑过（如刷新点前跑过/到点重跑），保持手动顺序；
+        3. 日志检查未完成 —— DailyChecker 最近一次日志检查判该任务未完成
+           （failed），最低优先级，保持手动顺序。
       skipped：被排除的任务及原因（不可执行 / 不满足标签筛选），供界面展示。
     tag_ids 为 AND：任务必须同时包含全部给定标签 id（None/空 = 不筛选）。
+    check_states：{游戏名: daily}（最近一次日志检查结果）；不传则不做检查失败
+    判定与补跑。
+    日志检查未完成且本周期已失败过的任务 → 再给一次补跑机会
+    （每任务每天一次，entry["extra_retry"]=True，再失败不再重试）。
     """
     q = queue_cfg(cfg)
+    st_owned = st is None
     st = load_queue_state() if st is None else st
     now = time.time() if now is None else now
-    tags = q["tags"]
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    tag_map = q["tags"]
     settings = q["settings"]
     want = [t for t in (tag_ids or []) if isinstance(t, str) and t]
+    checks = check_states or {}
     entries: List[dict] = []
     skipped: List[dict] = []
+    state_dirty = False
     for it in q["items"]:
         iid = it.get("id") or ""
         ist = item_state(st, iid)
@@ -875,14 +922,26 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                             "reason": "程序库中不存在「%s」（已被删除或改名），请编辑任务解除关联或改填路径"
                                       % prog_name, "executable": False})
             continue
+        check_failed = _check_failed_for(checks, it, prog_name, prog)
         ok, reason = judge_executable(
             {**it, "path": str(it.get("path") or "").strip()
              or (prog or {}).get("path", "")},
             ist, settings, now)
+        extra_retry = False
         if not ok:
-            skipped.append({"item_id": iid, "name": it.get("name", ""),
-                            "reason": reason, "executable": False})
-            continue
+            # 日志检查未完成 + 本周期已失败过 → 再跑一次（每天一次；再失败不管了）
+            if (check_failed and reason.startswith("本周期已执行过")
+                    and ist.get("extra_retry_date") != today):
+                ok = True
+                extra_retry = True
+                reason = "日志检查未完成 · 补跑一次"
+                if st_owned:
+                    set_item_state(st, iid, extra_retry_date=today)
+                    state_dirty = True
+            if not ok:
+                skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                "reason": reason, "executable": False})
+                continue
         if want and not all(t in (it.get("tags") or []) for t in want):
             skipped.append({"item_id": iid, "name": it.get("name", ""),
                             "reason": "不满足标签筛选", "executable": True})
@@ -901,8 +960,14 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "workdir": it.get("workdir") or "",
             "timeout_min": item_timeout_min(it, settings),
             "tags": list(it.get("tags") or []),
-            "kind": item_sched_kind(it.get("tags") or [], tags),
+            "kind": item_sched_kind(it.get("tags") or [], tag_map),
             "program": prog_name,
+            "game_process": (str((prog or {}).get("game_process") or "").strip()
+                             if prog is not None else ""),
+            "check_failed": bool(check_failed),
+            "extra_retry": extra_retry,
+            "last_run": max(str(ist.get("last_success") or ""),
+                            str(ist.get("last_failure") or "")),
             "status": "pending",
             "attempt": 0,
             "started_at": "",
@@ -910,6 +975,26 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "elapsed_sec": 0,
             "detail": reason,
         })
+    if state_dirty:
+        save_queue_state(st)
+
+    # 优先级排序：最近未运行 > 今日运行 > 日志检查未完成（同档保持手动顺序）
+    def _pkey(pair):
+        idx, e = pair
+        last = str(e.get("last_run") or "")
+        if e.get("check_failed"):
+            tier = 2
+        elif last and last[:10] == today:
+            tier = 1
+        else:
+            tier = 0
+        e["priority"] = tier
+        e["priority_txt"] = PLAN_PRIORITY_TEXT[tier]
+        if tier == 0:
+            return (0, last, idx)      # 从未跑过("")最前，其次上次运行越早越前
+        return (tier, "", idx)
+
+    entries = [e for _i, e in sorted(enumerate(entries), key=_pkey)]
     return entries, skipped
 
 
@@ -991,7 +1076,8 @@ def simulate_schedule(entries: List[dict], settings: dict,
                     break
                 e = pop_kind(SCHED_BG)
                 if e is not None:
-                    note = ("后台先起；%d 秒后起前台配对" % bg_delay
+                    note = ("后台先起；等程序与游戏进程拉起后起前台"
+                            "（至少 %d 秒）" % bg_delay
                             if (has_fg and not gate_armed) else "后台补位")
                     _sim_start(order, running, e, t, elapsed_of, note)
                     if has_fg and not gate_armed:
@@ -1050,6 +1136,7 @@ def _sim_start(order: List[dict], running: List[dict], entry: dict,
         "seq": len(order) + 1,
         "name": str(entry.get("name") or ""),
         "kind": str(entry.get("kind") or SCHED_BG),
+        "priority_txt": str(entry.get("priority_txt") or ""),
         "start_sec": round(now, 1),
         "est_sec": round(est, 1),
         "note": note,
@@ -1157,12 +1244,11 @@ def kill_tree(pid: int) -> None:
         pass
 
 
-def _pids_with_descendants(root_pids) -> set:
-    """root_pids 及其所有子孙进程 pid 集合（v1.10.16，任务快照；失败只返回自身）。"""
-    roots = {int(p) for p in (root_pids or []) if p}
-    if not roots or os.name != "nt":
-        return roots
-    out = set(roots)
+def _process_snapshot() -> list:
+    """系统进程快照：[(pid, ppid, exe_lower)]；非 Windows / 失败返回 []。"""
+    out = []
+    if os.name != "nt":
+        return out
     try:
         import ctypes
         TH32CS_SNAPPROCESS = 0x2
@@ -1184,26 +1270,74 @@ def _pids_with_descendants(root_pids) -> set:
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snap:
             return out
-        pairs = []
         try:
             pe = PE32()
             pe.dwSize = ctypes.sizeof(PE32)
             ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
             while ok:
-                pairs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID)))
+                out.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID),
+                            str(pe.szExeFile or "").lower()))
                 ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
         finally:
             k32.CloseHandle(ctypes.c_void_p(snap))
-        changed = True
-        while changed:
-            changed = False
-            for pid, ppid in pairs:
-                if ppid in out and pid not in out:
-                    out.add(pid)
-                    changed = True
     except Exception:
         pass
     return out
+
+
+def _pids_with_descendants(root_pids) -> set:
+    """root_pids 及其所有子孙进程 pid 集合（v1.10.16，任务快照；失败只返回自身）。"""
+    roots = {int(p) for p in (root_pids or []) if p}
+    if not roots:
+        return roots
+    out = set(roots)
+    pairs = [(pid, ppid) for pid, ppid, _exe in _process_snapshot()]
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid in pairs:
+            if ppid in out and pid not in out:
+                out.add(pid)
+                changed = True
+    return out
+
+
+def _proc_norm(name: str) -> str:
+    n = str(name or "").strip().lower()
+    if n.endswith(".exe"):
+        n = n[:-4]
+    return n
+
+
+def parse_proc_names(raw) -> list:
+    """把「游戏进程名」拆成进程名列表（v1.10.17：逗号/分号/顿号/空白分隔）。"""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        txt = (str(raw or "").replace("，", ",").replace("；", ";")
+               .replace("、", ",").replace(";", ","))
+        parts = []
+        for seg in txt.split(","):
+            parts.extend(seg.split())
+    out = []
+    for p in parts:
+        p = p.strip().strip('"').strip("'")
+        if p and _proc_norm(p) not in {_proc_norm(x) for x in out}:
+            out.append(p)
+    return out
+
+
+def _running_process_names() -> set:
+    """当前运行进程名（归一化：小写、去 .exe）。"""
+    return {_proc_norm(exe) for _pid, _ppid, exe in _process_snapshot() if exe}
+
+
+def _any_process_running(names) -> bool:
+    """给定进程名（可带/不带 .exe）是否有在运行（v1.10.17 后台就绪判定）。"""
+    want = {_proc_norm(n) for n in (names or []) if str(n or "").strip()}
+    if not want:
+        return False
+    return bool(want & _running_process_names())
 
 
 def _enum_windows_of_pids(pids) -> list:
@@ -1367,10 +1501,17 @@ class QueueRunner:
         self.retry_delay = max(0.0, float(_to_number(
             self.settings.get("retry_delay_sec"),
             DEFAULT_SETTINGS["retry_delay_sec"])))
+        self.bg_ready_timeout = max(0.0, float(_to_number(
+            self.settings.get("bg_ready_timeout_sec"),
+            DEFAULT_SETTINGS["bg_ready_timeout_sec"])))
         self.pending: List[dict] = []
         self.running: Dict[str, dict] = {}
         self.gate_until = 0.0
         self._gate_armed = False
+        self._gate_gp: list = []            # 门控等后台拉起的游戏进程名（v1.10.17）
+        self._gate_deadline = 0.0
+        self._gate_bg_name = ""
+        self._gate_gp_ready = False
         self._bg_min_done: set = set()      # 已最小化过的后台窗口句柄（防重复）
         self._guard_ts = 0.0
         self.state = default_state()
@@ -1416,6 +1557,10 @@ class QueueRunner:
         self.running = {}
         self.gate_until = 0.0
         self._gate_armed = False
+        self._gate_gp = []
+        self._gate_deadline = 0.0
+        self._gate_bg_name = ""
+        self._gate_gp_ready = False
         self._bg_min_done = set()
         self._guard_ts = 0.0
         self.status = "running"
@@ -1486,8 +1631,10 @@ class QueueRunner:
            等其他全部结束才开始。
         2. 后台优先：有待跑后台且没有后台在跑时先起后台（当前有前台在跑则
            不启动——后台结束要等前台任务结束后才起下一个后台），并给前台
-           武装 bg_delay 门控。
-        3. 前台：门控到点后起前台（无后台待跑时立刻起）；前台结束时若有待跑
+           武装门控：至少等 bg_delay 秒，且等后台任务的「游戏进程」拉起
+           （v1.10.17：后台程序与游戏进程全部拉起后才起前台；超过
+           bg_ready_timeout_sec 仍未检测到则放行并在日志说明）。
+        3. 前台：门控放行后起前台（无后台待跑时立刻起）；前台结束时若有待跑
            前台立刻接上（与仍在跑的后台配对）。
         4. 无前台待跑/在跑：后台按「对应游戏」判定并发——同一游戏一次只跑
            1 个，不同游戏可并发（受 concurrency 上限约束）。
@@ -1510,6 +1657,7 @@ class QueueRunner:
             has_bg = self._has_pending(SCHED_BG, now)
             if not has_fg:
                 self._gate_armed = False
+                self._gate_gp = []
             # 1) 后台优先：没有后台在跑时先起后台；有前台在跑则等前台结束
             #    （v1.10.15：后台结束后等前台结束才起下一个后台）
             if has_bg and not bg_running:
@@ -1517,17 +1665,20 @@ class QueueRunner:
                     break
                 entry = self._pop_pending(SCHED_BG, now)
                 self._start(entry, now)
-                if has_fg and not self._gate_armed:
-                    self.gate_until = now + self.bg_delay
-                    self._gate_armed = True
+                if has_fg:
+                    if not self._gate_armed:
+                        self.gate_until = now + self.bg_delay
+                        self._gate_armed = True
+                    self._arm_gate_ready(entry, now)
                 continue
-            # 2) 前台：后台先起且过了 bg_delay 门控才起；前台结束立刻接下一个
+            # 2) 前台：门控放行（最小延迟 + 后台游戏进程拉起）才起
             if has_fg and not fg_running:
-                if now < self.gate_until:
+                if not self._fg_gate_open(now, bg_running):
                     break
                 entry = self._pop_pending(SCHED_FG, now)
                 self._start(entry, now)
                 self._gate_armed = False
+                self._gate_gp = []
                 continue
             # 3) 前台已全部处理完：后台按游戏判定并发（同游戏串行，不同游戏并发）
             if has_bg and not has_fg and not fg_running:
@@ -1544,6 +1695,37 @@ class QueueRunner:
                 self._start(hit, now)
                 continue
             break
+
+    def _arm_gate_ready(self, bg_entry: dict, now: float) -> None:
+        """记录前台门控要等的后台游戏进程（v1.10.17）。"""
+        self._gate_gp = parse_proc_names(bg_entry.get("game_process"))
+        self._gate_deadline = now + self.bg_ready_timeout
+        self._gate_bg_name = str(bg_entry.get("name") or "")
+        self._gate_gp_ready = False
+
+    def _fg_gate_open(self, now: float, bg_running: bool) -> bool:
+        """前台门控放行判定：最小延迟到点，且后台任务的游戏进程已拉起。
+
+        - 后台任务没填「游戏进程名」→ 只看最小延迟（老行为）；
+        - 后台已退出 → 不再等它的游戏进程；
+        - 等满 bg_ready_timeout_sec 仍没检测到 → 放行并写日志（不死等）。
+        """
+        if now < self.gate_until:
+            return False
+        if not self._gate_gp or self._gate_gp_ready or not bg_running:
+            return True
+        if _any_process_running(self._gate_gp):
+            self._gate_gp_ready = True
+            log.write("后台「%s」已全部拉起（游戏进程运行中：%s）→ 启动前台配对"
+                      % (self._gate_bg_name, ", ".join(self._gate_gp)))
+            return True
+        if now >= self._gate_deadline:
+            self._gate_gp_ready = True
+            log.write("等待后台「%s」游戏进程超时（%g 秒，期望：%s）→ 继续启动前台配对"
+                      % (self._gate_bg_name, self.bg_ready_timeout,
+                         ", ".join(self._gate_gp)), "WARN")
+            return True
+        return False
 
     def _guard_bg_windows(self, now: float) -> None:
         """后台窗口守卫（v1.10.16）：本轮还有前台任务（运行中/待跑）时，把运行中
@@ -1641,7 +1823,7 @@ class QueueRunner:
                        fail_count=int(cur.get("fail_count", 0)) + 1,
                        last_status=status)
         retries_used = max(0, int(entry.get("attempt", 0)) - 1)
-        if retries_used < self.max_retries:
+        if retries_used < self.max_retries and not entry.get("extra_retry"):
             entry["status"] = "pending"
             wait = int(round(self.retry_delay))
             entry["retry_after"] = time.time() + self.retry_delay
@@ -1659,7 +1841,9 @@ class QueueRunner:
             self._entry_ev(entry)
         else:
             entry["status"] = status
-            if self.max_retries:
+            if entry.get("extra_retry"):
+                extra = "（日志检查未完成的补跑仍失败，不再重试）"
+            elif self.max_retries:
                 extra = "（已达重跑上限 %d 次，失败待处理）" % self.max_retries
             else:
                 extra = "（未开启重跑，失败待处理）"

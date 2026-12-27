@@ -754,6 +754,7 @@ class MainWindow(QWidget):
         self.page_logs.load_tail()
 
         self.page_queue = QueuePage(self.cfg)
+        self.page_queue.check_states_provider = self._check_states
         self.page_queue.config_changed.connect(self._on_queue_cfg_changed)
         self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
@@ -1312,6 +1313,16 @@ class MainWindow(QWidget):
     def _queue_settings(self) -> dict:
         return dict(qe.queue_cfg(self.cfg)["settings"])
 
+    def _check_states(self) -> dict:
+        """最近一次日志检查结果 {游戏名: done/failed/unknown}（v1.10.17 队列优先级用）。"""
+        out = {}
+        for g in (getattr(self, "games", None) or []):
+            try:
+                out[str(g.name)] = str(getattr(g, "daily", "") or "unknown")
+            except Exception:
+                continue
+        return out
+
     def _start_queue_from_page(self) -> None:
         """队列页「执行队列」：带上页面当前选中的标签筛选（空 = 全部）。"""
         self.start_queue(False, filter_tag_id=self.page_queue.current_filter_tag_id())
@@ -1335,7 +1346,9 @@ class MainWindow(QWidget):
         want = list(tag_ids or [])
         if not want and filter_tag_id:
             want = [filter_tag_id]
-        entries, skipped = qe.build_execution_plan(self.cfg, tag_ids=want or None)
+        entries, skipped = qe.build_execution_plan(
+            self.cfg, tag_ids=want or None,
+            check_states=self._check_states())
         if not want:
             self._queue_last_skipped = skipped
         else:
@@ -1572,7 +1585,8 @@ class MainWindow(QWidget):
                     qe.log.write("CLI 队列执行：没有任务")
                     continue
                 entries, skipped = qe.build_execution_plan(
-                    self.cfg, tag_ids=tag_ids or None)
+                    self.cfg, tag_ids=tag_ids or None,
+                    check_states=self._check_states())
                 self._queue_last_skipped = skipped
                 self._ensure_queue_window()
                 self.page_queue.set_running(True)

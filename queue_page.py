@@ -286,7 +286,8 @@ class QueueItemDialog(ThemedDialog):
         self._tag_btns: dict = {}
         kind_names = {qe.KIND_SPECIAL: "前台", qe.KIND_NORMAL: "后台",
                       qe.KIND_EXCLUSIVE: "单独运行"}
-        kind_tips = {qe.KIND_SPECIAL: "前台：后台启动后逐个运行；结束立刻接下一个前台",
+        kind_tips = {qe.KIND_SPECIAL: "前台：等后台程序与游戏进程全部拉起后逐个运行；"
+                                       "结束立刻接下一个前台",
                      qe.KIND_NORMAL: "后台：优先启动；结束后等前台结束再起下一个；"
                                        "无前台时不同游戏可并发",
                      qe.KIND_EXCLUSIVE: "单独运行：独占，等其他任务全部结束才开始"}
@@ -423,7 +424,7 @@ class QueueItemDialog(ThemedDialog):
             self.lbl_tag_state.setText("当前未选（按前台处理，逐个运行）")
             return
         kind = qe.tag_kind_of_ids(sel, self.tags)
-        desc = {qe.KIND_SPECIAL: "前台（后台起来后逐个运行，结束立刻接下一个）",
+        desc = {qe.KIND_SPECIAL: "前台（等后台程序与游戏进程全部拉起后逐个运行，结束立刻接下一个）",
                 qe.KIND_NORMAL: "后台（优先启动；结束等前台结束再起下一个；"
                                "无前台时不同游戏可并发）",
                 qe.KIND_EXCLUSIVE: "单独运行（独占：等其他全部结束才开始，"
@@ -683,11 +684,13 @@ class _ProgImportQueueDialog(ThemedDialog):
 class _PlanPreviewDialog(ThemedDialog):
     """智能编排预览：按真实调度规则模拟执行顺序。"""
 
-    def __init__(self, parent, cfg: dict, filter_tag_id: str = ""):
+    def __init__(self, parent, cfg: dict, filter_tag_id: str = "",
+                 check_states=None):
         super().__init__(parent, "预览执行（智能编排）", 640)
         st = qe.load_queue_state()
         tag_ids = [filter_tag_id] if filter_tag_id else None
-        entries, skipped = qe.build_execution_plan(cfg, st=st, tag_ids=tag_ids)
+        entries, skipped = qe.build_execution_plan(
+            cfg, st=st, tag_ids=tag_ids, check_states=check_states)
         settings = qe.queue_cfg(cfg)["settings"]
 
         # 预估时长：上次实际运行秒数优先，否则按超时上限
@@ -710,8 +713,9 @@ class _PlanPreviewDialog(ThemedDialog):
         total = max([o["start_sec"] + o["est_sec"] for o in order], default=0.0)
 
         self.body.addWidget(_label(
-            "按真实调度规则模拟（并发上限 %d、后台优先启动 %d 秒后配前台、前台结束接下一个、"
-            "后台结束等前台结束再起下一个、无前台时不同游戏后台可并发）；"
+            "按真实调度规则模拟（并发上限 %d、后台优先启动并等游戏进程拉起后配前台"
+            "（至少 %d 秒）、前台结束接下一个、后台结束等前台结束再起下一个、"
+            "无前台时不同游戏后台可并发）；"
             "用时按上次运行估算，没有记录的任务按超时上限估算。"
             % (max(1, min(2, int(settings.get("concurrency") or 2))),
                max(0, int(settings.get("bg_delay_sec")
@@ -734,9 +738,10 @@ class _PlanPreviewDialog(ThemedDialog):
         for o in order:
             kind_txt = {"fg": "前台", "bg": "后台", "solo": "单独运行"}.get(
                 o["kind"], "前台")
+            prio = ("[%s] " % o["priority_txt"]) if o.get("priority_txt") else ""
             row = _label(
-                "%02d. [%s] %s — %d:%02d 启动，约 %d:%02d 完成 · %s"
-                % (o["seq"], kind_txt, o["name"],
+                "%02d. %s[%s] %s — %d:%02d 启动，约 %d:%02d 完成 · %s"
+                % (o["seq"], prio, kind_txt, o["name"],
                    int(o["start_sec"]) // 60, int(o["start_sec"]) % 60,
                    int(o["est_sec"]) // 60, int(o["est_sec"]) % 60,
                    o["note"]),
@@ -935,7 +940,13 @@ class GlobalSettingsDialog(ThemedDialog):
         _row("默认超时时间", self.spin_timeout, "单任务留空/0 时使用")
         self.spin_delay = NumberStepper(int(s.get("bg_delay_sec") or 0),
                                         0, 60, 1, " 秒", 116)
-        _row("后台启动后延迟", self.spin_delay, "后台进程起成功后等多久再起前台")
+        _row("后台启动后延迟", self.spin_delay, "后台进程起成功后至少等多久再起前台")
+        self.spin_bg_ready = NumberStepper(
+            int(s.get("bg_ready_timeout_sec")
+                if s.get("bg_ready_timeout_sec") is not None else 60),
+            0, 600, 5, " 秒", 116)
+        _row("后台就绪等待上限", self.spin_bg_ready,
+             "等后台程序与游戏进程全部拉起再起前台；超时则继续")
         self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
                                           0, 10, 1, " 次", 116)
         _row("失败自动重跑上限", self.spin_retries, "每次执行会话内")
@@ -969,6 +980,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["default_refresh_time"] = rt
         s["default_timeout_min"] = int(self.spin_timeout.value())
         s["bg_delay_sec"] = int(self.spin_delay.value())
+        s["bg_ready_timeout_sec"] = int(self.spin_bg_ready.value())
         s["max_retries"] = int(self.spin_retries.value())
         s["retry_delay_sec"] = int(self.spin_retry_delay.value())
         s["concurrency"] = int(self.spin_conc.value())
@@ -1084,6 +1096,7 @@ class QueuePage(QWidget):
         self._filter_sig = None
         self._running = False
         self._cards: list = []
+        self.check_states_provider = None    # v1.10.17：由 app 注入「最近检查结果」来源
         self._build_ui()
         self.reload()
 
@@ -1184,8 +1197,9 @@ class QueuePage(QWidget):
         if not items:
             self.list_lay.addWidget(_label(
                 "还没有任务。点「添加任务」把要自动执行的程序加进来：新任务默认打「前台标签」"
-                "（后台启动后逐个运行、结束立刻接下一个）；打「后台标签」的任务优先启动，"
-                "结束后等前台结束再起下一个，无前台时不同游戏的后台可并发（上限 2）。",
+                "（等后台程序与游戏进程全部拉起后逐个运行、结束立刻接下一个）；"
+                "打「后台标签」的任务优先启动，结束后等前台结束再起下一个，"
+                "无前台时不同游戏的后台可并发（上限 2）。",
                 12, "text_muted", wrap=True))
         for i, it in enumerate(items):
             iid = it.get("id") or ""
@@ -1329,7 +1343,18 @@ class QueuePage(QWidget):
 
     def _open_preview(self) -> None:
         _PlanPreviewDialog(self.window(), self.cfg,
-                           self._filter_tag_id).exec()
+                           self._filter_tag_id,
+                           check_states=self._check_states()).exec()
+
+    def _check_states(self):
+        """最近一次日志检查结果 {游戏名: done/failed/unknown}；没有来源返回 None。"""
+        fn = getattr(self, "check_states_provider", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
 
     def _on_tags_changed(self) -> None:
         self.config_changed.emit()
