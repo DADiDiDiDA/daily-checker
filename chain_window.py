@@ -173,7 +173,7 @@ class ChainExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 16)
+        root.setContentsMargins(14, 10, 14, 12)
         root.setSpacing(10)
 
         head = QHBoxLayout()

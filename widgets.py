@@ -361,7 +361,7 @@ class Card(QFrame):
 
     clicked = Signal()
 
-    def __init__(self, parent=None, padding: int = 16, hover: bool = False, radius: int | None = None):
+    def __init__(self, parent=None, padding: int = 12, hover: bool = False, radius: int | None = None):
         super().__init__(parent)
         self.padding = padding
         self._hover = False
@@ -371,7 +371,7 @@ class Card(QFrame):
         self.setMouseTracking(True)
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(padding, padding, padding, padding)
-        self.lay.setSpacing(10)
+        self.lay.setSpacing(7)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
     def radius(self) -> int:
@@ -436,7 +436,7 @@ class NavButton(QWidget):
         self.chevron = chevron
         self.expanded = False
         self._hover = False
-        self.setFixedHeight(34 if sub else 42)
+        self.setFixedHeight(28 if sub else 36)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -781,13 +781,13 @@ class StatTile(QWidget):
         self.value_text = value
         self.label = label
         self.color_key = color_key
-        self.setMinimumHeight(66)
+        self.setMinimumHeight(54)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(15, 11, 15, 11)
-        lay.setSpacing(3)
+        lay.setContentsMargins(11, 8, 11, 8)
+        lay.setSpacing(2)
         self.v = QLabel(value)
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(int(value_size))
+        f.setPixelSize(int(value_size) - 2 if value_size >= 22 else value_size)
         f.setWeight(QFont.DemiBold)
         self.v.setFont(f)
         self.l = QLabel(label)

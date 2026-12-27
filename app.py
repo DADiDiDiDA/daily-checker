@@ -386,6 +386,12 @@ class MainWindow(QWidget):
                 core.save_config(self.cfg)
         except Exception as _e:
             print("[migrate] v1.10.19 failed: %r" % (_e,))
+        # v1.10.22 迁移：绝区零 r_zzz 关键字与 .log\log.txt 扫描范围修正
+        try:
+            if core.migrate_check_rules_v11022(self.cfg):
+                core.save_config(self.cfg)
+        except Exception as _e:
+            print("[migrate] v1.10.22 failed: %r" % (_e,))
         # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
         core.cleanup_runtime()
 
@@ -551,19 +557,19 @@ class MainWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 侧边栏
+        # 侧边栏（v1.10.22 紧凑化：收窄宽度、收起二级导航、压缩留白）
         self.side = QWidget(self)
-        self.side.setFixedWidth(226)
+        self.side.setFixedWidth(200)
         sl = QVBoxLayout(self.side)
-        sl.setContentsMargins(14, 14, 10, 14)
-        sl.setSpacing(4)
+        sl.setContentsMargins(10, 10, 8, 10)
+        sl.setSpacing(2)
 
         brand = QWidget()
         bl = QHBoxLayout(brand)
-        bl.setContentsMargins(6, 6, 6, 10)
-        bl.setSpacing(10)
+        bl.setContentsMargins(4, 4, 4, 8)
+        bl.setSpacing(8)
         self.logo = QLabel()
-        self.logo.setFixedSize(30, 30)
+        self.logo.setFixedSize(28, 28)
         bl.addWidget(self.logo)
         bcol = QVBoxLayout()
         bcol.setSpacing(0)
@@ -637,9 +643,9 @@ class MainWindow(QWidget):
         self.nav_group.append(self.nav_settings)
         sl.addWidget(self.nav_settings)
         self._last_methods_key = "fm"
-        self._set_methods_expanded(True)
+        self._set_methods_expanded(False)
         self._last_auto_key = "chains"
-        self._set_auto_expanded(True)
+        self._set_auto_expanded(False)
 
         sl.addStretch(1)
 
@@ -656,7 +662,7 @@ class MainWindow(QWidget):
         self.theme_btn.setObjectName("ghost")
         self.theme_btn.setCursor(Qt.PointingHandCursor)
         self.theme_btn.setIconSize(QSize(16, 16))
-        self.theme_btn.setFixedHeight(32)
+        self.theme_btn.setFixedHeight(28)
         self.theme_btn.clicked.connect(self._toggle_quick_theme)
         sl.addWidget(self.theme_btn)
 
@@ -669,10 +675,10 @@ class MainWindow(QWidget):
         rl.setSpacing(0)
 
         self.header = QWidget()
-        self.header.setFixedHeight(46)
+        self.header.setFixedHeight(40)
         self.header.setMouseTracking(True)
         hl = QHBoxLayout(self.header)
-        hl.setContentsMargins(22, 6, 6, 0)
+        hl.setContentsMargins(16, 4, 6, 0)
         hl.setSpacing(2)
         self.page_title = QLabel("总览")
         fpt = QFont("Microsoft YaHei UI")
@@ -778,7 +784,7 @@ class MainWindow(QWidget):
             wl = QVBoxLayout(wrap)
             # 顶边距 14：原来只有 4px，页面首行控件（标题/按钮/筛选 chip）
             # 几乎贴着内容区白顶，视觉上很挤
-            wl.setContentsMargins(22, 14, 18, 18)
+            wl.setContentsMargins(16, 10, 14, 10)
             wl.addWidget(page)
             self.stack.addWidget(wrap)
         self._page_wraps = [self.stack.widget(i) for i in range(self.stack.count())]

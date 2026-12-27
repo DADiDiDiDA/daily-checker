@@ -68,28 +68,22 @@ def _btn(text: str, primary: bool = False, ghost: bool = False,
 
 def _compact_btn(text: str, primary: bool = False, ghost: bool = False,
                  danger: bool = False) -> QPushButton:
-    """队列页工具栏紧凑按钮：28px 高、短文案，降低顶部拥挤与空白。"""
-    b = _btn(text, primary=primary, ghost=ghost, danger=danger)
+    """队列页工具栏紧凑按钮：28px 高、短文案，降低顶部拥挤与空白。
+
+    用 objectName 走全局主题 QSS，不再写死内联颜色，切换明暗时文字与底色同步刷新。"""
+    b = QPushButton(text)
+    b.setCursor(Qt.PointingHandCursor)
     b.setFixedHeight(28)
+    if primary:
+        b.setObjectName("primary")
+    elif danger:
+        b.setObjectName("danger")
+    elif ghost:
+        b.setObjectName("ghost")
     f = QFont("Microsoft YaHei UI")
     f.setPixelSize(12)
     f.setWeight(QFont.Medium)
     b.setFont(f)
-    p = THEME.p
-    if primary:
-        b.setStyleSheet(f"QPushButton{{background:{p.accent};color:#FFFFFF;border:none;"
-                        f"border-radius:7px;padding:0 12px;font-weight:600;}}"
-                        f"QPushButton:hover{{background:{rgba(p.accent,0.85)};}}"
-                        f"QPushButton:disabled{{background:{rgba(p.text,0.18)};color:{rgba(p.text,0.55)};}}")
-    elif danger:
-        b.setStyleSheet(f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
-                        f"border-radius:7px;padding:0 11px;}}"
-                        f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
-    elif ghost:
-        b.setStyleSheet(f"QPushButton{{background:transparent;color:{p.text};"
-                        f"border:1px solid {rgba(p.border,0.22)};border-radius:7px;padding:0 10px;}}"
-                        f"QPushButton:hover{{background:{rgba(p.text,0.08)};}}"
-                        f"QPushButton:disabled{{color:{rgba(p.text,0.45)};}}")
     return b
 
 

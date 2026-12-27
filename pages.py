@@ -140,12 +140,12 @@ class GameListView(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(10)
+        outer.setSpacing(6)
 
         # 分类一行、工具一行：六个 chip + 两个下拉 + 搜索 + onerror 全塞一行时，
         # 窄窗口下搜索框被压到只剩几十像素，placeholder 和 onerror 标签会叠在一起。
         bar = QHBoxLayout()
-        bar.setSpacing(8)
+        bar.setSpacing(6)
         self.chips: dict[str, Chip] = {}
         for key, text in self.FILTERS:
             chip = Chip(text, 0)
@@ -157,7 +157,7 @@ class GameListView(QWidget):
         outer.addLayout(bar)
 
         tools = QHBoxLayout()
-        tools.setSpacing(8)
+        tools.setSpacing(6)
         # 优先用主窗口注入的配置对象：自己 load_config() 会拿到一份独立快照，
         # 总览里改了手动状态后，这边的筛选和 chip 计数还按旧配置算。
         self._shared_cfg = None
@@ -192,7 +192,9 @@ class GameListView(QWidget):
         self.onerror_all.toggled.connect(self._on_onerror_all)
         err_lay.addWidget(_label("错误检测", 11, "text_muted"))
         err_lay.addWidget(self.onerror_all, 0, Qt.AlignVCenter)
-        tools.addWidget(err_box, 0, Qt.AlignRight)
+        # 垂直居中对齐必须显式带上：只写 AlignRight 时该控件会被纵向拉伸，
+        # 无结果空态下把整行撑出一大片空白（v1.10.22 修复）
+        tools.addWidget(err_box, 0, Qt.AlignRight | Qt.AlignVCenter)
         outer.addLayout(tools)
 
         self.scroll = QScrollArea()
@@ -209,6 +211,7 @@ class GameListView(QWidget):
 
         self.empty = QLabel("还没有检查结果，点「开始检查」跑一轮")
         self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         tint(self.empty, THEME.p.text_muted)
         self.empty.setVisible(False)
         outer.addWidget(self.empty)
@@ -472,7 +475,7 @@ def _edit(ph: str, text: str = "") -> QLineEdit:
     p = THEME.p
     e = QLineEdit(text)
     e.setPlaceholderText(ph)
-    e.setFixedHeight(32)
+    e.setFixedHeight(28)
     e.setStyleSheet(
         f"QLineEdit{{background:{rgba(p.text, 0.06)};border:1px solid {rgba(p.border, 0.15)};"
         f"border-radius:8px;color:{p.text};font-size:12px;padding:0 10px;}}")
@@ -496,7 +499,7 @@ class RuleRow(QWidget):
         # 和游戏列表页风格不一致。用 Card 走 card_color，深色主题自动适配
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = Card(padding=12)
+        card = Card(padding=10)
         outer.addWidget(card)
         col = card.lay
         col.setSpacing(4)
@@ -596,7 +599,7 @@ class GameRuleRow(QWidget):
         # 行包进白卡片（同规则库页），说明与控件不再裸排在渐变背景上
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        card = Card(padding=12)
+        card = Card(padding=10)
         outer.addWidget(card)
         col = card.lay
         col.setSpacing(4)
@@ -735,8 +738,8 @@ def _page_scroll() -> QScrollArea:
     lay = QVBoxLayout(holder)
     # 右边留 18px：原来只有 6px，窄窗口（1020 宽）下卡片右边缘几乎贴着窗口，
     # 「添加游戏…」「编辑」按钮看起来像被裁掉
-    lay.setContentsMargins(0, 0, 18, 8)
-    lay.setSpacing(12)
+    lay.setContentsMargins(0, 0, 12, 6)
+    lay.setSpacing(8)
     sc.setWidget(holder)
     sc.lay = lay
     return sc
@@ -780,8 +783,8 @@ class RulesView(QWidget):
         body = scroll.lay
         outer.addWidget(scroll)
 
-        card = Card(padding=16)
-        card.lay.setContentsMargins(16, 8, 16, 16)   # 顶边距 8：页面统一顶距（14 偏空、4 贴顶）
+        card = Card(padding=12)
+        card.lay.setContentsMargins(12, 6, 12, 12)   # 顶边距 8：页面统一顶距（14 偏空、4 贴顶）
         head = QHBoxLayout()
         head.setSpacing(8)
         self.title = _label("规则库", 15, "text", bold=True)
@@ -852,8 +855,8 @@ class GameRulesView(QWidget):
         body = scroll.lay
         outer.addWidget(scroll)
 
-        card = Card(padding=16)
-        card.lay.setContentsMargins(16, 8, 16, 16)   # 顶边距 8：页面统一顶距（同规则库页）
+        card = Card(padding=12)
+        card.lay.setContentsMargins(12, 6, 12, 12)   # 顶边距 8：页面统一顶距（同规则库页）
         head = QHBoxLayout()
         head.setSpacing(8)
         self.title = _label("程序检查规则", 15, "text", bold=True)
@@ -1226,18 +1229,18 @@ class DashboardView(QWidget):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
+        lay.setSpacing(8)
 
         # ---------- 顶部总览 ----------
-        self.hero = Card(padding=20)
+        self.hero = Card(padding=14)
         h = QVBoxLayout()
-        h.setSpacing(12)
+        h.setSpacing(8)
 
         top = QHBoxLayout()
         top.setSpacing(10)
         left = QVBoxLayout()
         left.setSpacing(4)
-        self.title = _label("准备就绪", 20, "text", bold=True)
+        self.title = _label("准备就绪", 17, "text", bold=True)
         self.subtitle = _label("点「开始检查」扫描所有游戏的日常与异常", 12, "text_muted")
         left.addWidget(self.title)
         left.addWidget(self.subtitle)
@@ -1260,7 +1263,7 @@ class DashboardView(QWidget):
         self.notify_btn = QPushButton("发送通知")
         self.notify_btn.setObjectName("tonal")
         self.notify_btn.setCursor(Qt.PointingHandCursor)
-        self.notify_btn.setFixedHeight(34)
+        self.notify_btn.setFixedHeight(30)
         self.notify_btn.setMinimumWidth(92)
         self.notify_btn.setToolTip("按设置里开启的通知方式，立即推送最近一次的检查结果")
         self.notify_btn.clicked.connect(self.notify_requested.emit)
@@ -1268,7 +1271,7 @@ class DashboardView(QWidget):
         self.check_btn = QPushButton("开始检查")
         self.check_btn.setObjectName("primary")
         self.check_btn.setCursor(Qt.PointingHandCursor)
-        self.check_btn.setFixedHeight(34)
+        self.check_btn.setFixedHeight(30)
         self.check_btn.setMinimumWidth(104)
         self.check_btn.clicked.connect(self._on_check_clicked)
 
@@ -1285,7 +1288,7 @@ class DashboardView(QWidget):
         h.addWidget(self.scan_hint)
 
         stats = QHBoxLayout()
-        stats.setSpacing(12)
+        stats.setSpacing(8)
         self.tile_error = StatTile("—", "异常", "danger")
         self.tile_failed = StatTile("—", "日常未完成", "warning")
         self.tile_susp = StatTile("—", "存疑", "warning")
@@ -1301,7 +1304,7 @@ class DashboardView(QWidget):
         # ---------- 最近检查历史（v1.10.5） ----------
         # 实时扫描结果仍按原逻辑刷新；这里另存一份可回看的历史摘要，
         # 让「刚打开 / 还没点开始检查」时也有上一轮结果可看。
-        self.history_card = Card(padding=14)
+        self.history_card = Card(padding=10)
         hl = QVBoxLayout()
         hl.setSpacing(6)
         hhead = QHBoxLayout()
@@ -1324,7 +1327,7 @@ class DashboardView(QWidget):
         lay.addWidget(self.history_card)
 
         # ---------- 需要关注的游戏摘要 ----------
-        self.summary_card = Card(padding=16)
+        self.summary_card = Card(padding=10)
         self.summary_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         sl = QVBoxLayout()
         sl.setSpacing(7)
@@ -1346,7 +1349,7 @@ class DashboardView(QWidget):
         self.summary_all = QPushButton("在游戏列表查看全部 →")
         self.summary_all.setObjectName("ghost")
         self.summary_all.setCursor(Qt.PointingHandCursor)
-        self.summary_all.setFixedHeight(32)
+        self.summary_all.setFixedHeight(28)
         self.summary_all.clicked.connect(self.goto_games.emit)
         sl.addWidget(self.summary_all)
         self.summary_card.lay.addLayout(sl)
@@ -1748,8 +1751,8 @@ class ThemedDialog(QDialog):
         self.panel.setGraphicsEffect(shadow)
 
         self.body = QVBoxLayout(self.panel)
-        self.body.setContentsMargins(20, 16, 20, 18)
-        self.body.setSpacing(12)
+        self.body.setContentsMargins(16, 12, 16, 14)
+        self.body.setSpacing(8)
 
         head = QHBoxLayout()
         head.setSpacing(8)
@@ -2738,8 +2741,8 @@ class SettingsPage(QWidget):
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         holder = QWidget()
         lay = QVBoxLayout(holder)
-        lay.setContentsMargins(0, 8, 10, 22)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 6, 8, 10)
+        lay.setSpacing(7)
         sc.setWidget(holder)
         sc.lay = lay
         return sc

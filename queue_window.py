@@ -77,7 +77,7 @@ class SlotCard(Card):
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.setMinimumHeight(140)
         body = QVBoxLayout()
-        body.setContentsMargins(16, 13, 16, 13)
+        body.setContentsMargins(12, 10, 12, 10)
         body.setSpacing(8)
         self.lay.addLayout(body)
 
@@ -173,7 +173,7 @@ class QueueExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 16)
+        root.setContentsMargins(14, 10, 14, 12)
         root.setSpacing(10)
 
         head = QHBoxLayout()

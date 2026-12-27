@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.21"
+APP_VERSION = "1.10.22"
 
 # ==================== 监控配置 ====================
 
@@ -160,7 +160,9 @@ class GameConfig:
 DAILY_GAMES: List[GameConfig] = [
     GameConfig("原神", r"D:\Automate\BetterGI", '检查每日奖励结果："今日奖励已领取"', ".log", "原神日常已完成！"),
     GameConfig("星铁", r"D:\Automate\March7thAssistant", "每日实训奖励完成", ".log", "星铁日常已完成！"),
-    GameConfig("绝区零", r"D:\Automate\ZZZ-onedragon", "指令[ 活跃度奖励 ] 执行成功 返回状态 成功", None, "绝区零日常已完成！"),
+    GameConfig("绝区零", r"D:\Automate\ZZZ-onedragon",
+               "指令[ 一条龙 ] 执行成功 返回状态 全部结束|应用已完成 活跃度奖励",
+               None, "绝区零日常已完成！"),
     GameConfig("崩坏三", r"D:\Automate\Maa_bbb", "所有任务都已完成", ".log", "崩坏三日常已完成！"),
     GameConfig("1999", r"D:\Automate\M9A", "任务已全部完成", ".log", "1999日常已完成！"),
     GameConfig("明日方舟", r"D:\Automate\MAA", "任务已全部完成！", ".log", "明日方舟日常已完成！"),
@@ -245,10 +247,14 @@ BUILTIN_RULES: List[Dict] = [
      "file_target": "", "ext": "",
      "advanced": True, "scan_folder": r"userdata\logs",
      "note": "March7thAssistant 把日志写在 userdata\\logs 里，这条规则只查那个目录"},
-    {"id": "r_zzz", "name": "绝区零 · 活跃度奖励成功",
-     "methods": ["keyword"], "keyword": "指令[ 活跃度奖励 ] 执行成功 返回状态 成功",
-     "file_target": "", "ext": "",
-     "note": "ZZZ-onedragon 的指令执行结果"},
+    {"id": "r_zzz", "name": "绝区零 · 一条龙/活跃度完成",
+     "methods": ["keyword"],
+     "keyword": "指令[ 一条龙 ] 执行成功 返回状态 全部结束|应用已完成 活跃度奖励",
+     "file_target": "", "ext": ".txt",
+     "advanced": True, "scan_folder": ".log",
+     "note": "ZZZ-onedragon 的真实日志在 .log\\log.txt（不是 .log 后缀）："
+             "一条龙整轮收尾写「指令[ 一条龙 ] 执行成功 返回状态 全部结束」，"
+             "活跃度奖励写完写「应用已完成 活跃度奖励」，任一命中即可。"},
     {"id": "r_bbb", "name": "崩坏三 · 所有任务都已完成",
      "methods": ["keyword"], "keyword": "所有任务都已完成",
      "file_target": "", "ext": "",
@@ -2178,6 +2184,39 @@ def migrate_check_rules_v11019(cfg: dict) -> bool:
         kw = str(r.get("keyword") or "").strip()
         if kw == "任务已全部完成":
             r["keyword"] = "任务已全部完成|停止前状态：SUCCEEDED"
+            changed = True
+    return changed
+
+
+def migrate_check_rules_v11022(cfg: dict) -> bool:
+    """v1.10.22 一次性迁移：修正绝区零 r_zzz 的过期关键字与扫描范围。
+
+    ZZZ-onedragon 日志落在 .log\\log.txt（.txt 后缀），旧规则沿用默认 .log
+    后缀只扫到 python_launcher_framework.log，且关键字「指令[ 活跃度奖励 ]
+    执行成功 返回状态 成功」在新版日志里已不再出现，导致永远判失败。
+    仅升级仍是旧默认值的规则，用户自定义过的不动。返回是否改动。
+    """
+    ck = cfg.get("check")
+    if not isinstance(ck, dict):
+        return False
+    changed = False
+    for r in (ck.get("rules") or []):
+        if not isinstance(r, dict) or r.get("id") != "r_zzz":
+            continue
+        kw = str(r.get("keyword") or "").strip()
+        old_kw = kw == "指令[ 活跃度奖励 ] 执行成功 返回状态 成功"
+        old_scope = (not r.get("advanced") and not str(r.get("ext") or "").strip()
+                     and not str(r.get("scan_folder") or "").strip())
+        if old_kw or old_scope:
+            if old_kw:
+                r["keyword"] = "指令[ 一条龙 ] 执行成功 返回状态 全部结束|应用已完成 活跃度奖励"
+            r["ext"] = ".txt"
+            r["advanced"] = True
+            r["scan_folder"] = ".log"
+            r["name"] = "绝区零 · 一条龙/活跃度完成"
+            r["note"] = ("ZZZ-onedragon 的真实日志在 .log\\log.txt（不是 .log 后缀）："
+                         "一条龙整轮收尾写「指令[ 一条龙 ] 执行成功 返回状态 全部结束」，"
+                         "活跃度奖励写完写「应用已完成 活跃度奖励」，任一命中即可。")
             changed = True
     return changed
 

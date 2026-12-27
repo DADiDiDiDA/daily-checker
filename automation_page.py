@@ -214,14 +214,14 @@ class _SectionCard(QFrame):
     """
 
     def __init__(self, title: str = "", glyph: str = "", subtitle: str = "",
-                 parent=None, pad: int = 14, radius: int | None = None):
+                 parent=None, pad: int = 10, radius: int | None = None):
         super().__init__(parent)
         self._pad = pad
         self._radius = radius
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(pad, pad, pad, pad)
-        self.lay.setSpacing(10)
+        self.lay.setSpacing(7)
         if title or glyph:
             head = QHBoxLayout()
             head.setSpacing(8)
@@ -265,8 +265,8 @@ class _EmptyState(QWidget):
                  alt_cb=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 28, 24, 28)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(8)
         lay.setAlignment(Qt.AlignCenter)
 
         ico = QLabel(GLYPH.get(glyph, glyph))
@@ -1299,7 +1299,7 @@ class StepCard(Card):
         self.setAcceptDrops(True)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(16, 14, 16, 13)
+        body.setContentsMargins(12, 10, 12, 10)
         body.setSpacing(8)
         self.lay.addLayout(body)
 
