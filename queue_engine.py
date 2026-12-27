@@ -979,6 +979,9 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
         save_queue_state(st)
 
     # 优先级排序：最近未运行 > 今日运行 > 日志检查未完成（同档保持手动顺序）
+    # 「单独运行」（solo）任务固定沉底（v1.10.18）：它本身要等其他任务全部结束
+    # 才独占运行；若被排序推到队首，_fill 的独占规则会等 running 清空并把后面
+    # 所有前台/后台任务全部挡住（表现为后台跑了很久、前台一直不启动）。
     def _pkey(pair):
         idx, e = pair
         last = str(e.get("last_run") or "")
@@ -990,9 +993,10 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             tier = 0
         e["priority"] = tier
         e["priority_txt"] = PLAN_PRIORITY_TEXT[tier]
+        solo = 1 if e.get("kind") == SCHED_SOLO else 0
         if tier == 0:
-            return (0, last, idx)      # 从未跑过("")最前，其次上次运行越早越前
-        return (tier, "", idx)
+            return (solo, 0, last, idx)   # 从未跑过("")最前，其次上次运行越早越前
+        return (solo, tier, "", idx)
 
     entries = [e for _i, e in sorted(enumerate(entries), key=_pkey)]
     return entries, skipped
@@ -1206,9 +1210,8 @@ log = _QueueLogger()
 # ==================== 调度器 ====================
 
 CREATE_NO_WINDOW = 0x08000000
-SW_MINIMIZE = 6                  # ShowWindow：最小化
-SW_SHOWMINNOACTIVE = 7           # STARTUPINFO.wShowWindow：最小化且不激活
-STARTF_USESHOWWINDOW = 0x00000001
+SW_SHOW = 5                      # ShowWindow：显示并激活
+SW_RESTORE = 9                   # ShowWindow：从最小化恢复
 
 
 def split_args(text) -> List[str]:
@@ -1340,77 +1343,148 @@ def _any_process_running(names) -> bool:
     return bool(want & _running_process_names())
 
 
-def _enum_windows_of_pids(pids) -> list:
-    """枚举属于给定 pid 集合的顶层窗口句柄（v1.10.16）。"""
+def _top_windows() -> list:
+    """当前所有可见的顶层无 owner 窗口：[(hwnd, pid)]（v1.10.18 强制前台用）。"""
     out = []
-    if not pids or os.name != "nt":
+    if os.name != "nt":
         return out
     try:
         import ctypes
         from ctypes import wintypes
         user32 = ctypes.windll.user32
-        found = []
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _cb(hwnd, _lparam):
-            pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in pids:
-                found.append(hwnd)
+            try:
+                if user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4):  # GW_OWNER=4
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    out.append((int(hwnd or 0), int(pid.value)))
+            except Exception:
+                pass
             return True
 
         user32.EnumWindows(EnumProc(_cb), 0)
-        out = found
     except Exception:
         pass
     return out
 
 
-def _window_state(hwnd) -> Tuple[bool, bool]:
-    """(是否可见, 是否已最小化)。"""
+def _fg_window_pid() -> int:
+    """当前前台窗口所属 pid；没有/失败返回 0。"""
+    if os.name != "nt":
+        return 0
     try:
         import ctypes
+        from ctypes import wintypes
         user32 = ctypes.windll.user32
-        return bool(user32.IsWindowVisible(hwnd)), bool(user32.IsIconic(hwnd))
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return 0
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        return int(pid.value)
     except Exception:
-        return False, True
+        return 0
 
 
-def _minimize_window(hwnd) -> None:
+def force_foreground_windows(proc_names, snapshot=None) -> list:
+    """把属于给定进程名（如前台任务的游戏进程）的可见顶层窗口强制切到前台
+    （v1.10.18，替代 v1.10.16 的后台窗口最小化——最小化会让部分程序执行异常）。
+
+    - 当前前台窗口已属于目标进程 → 不做任何事（返回 []，避免抖动）；
+    - 找不到目标窗口 / 非 Windows → 返回 []；
+    - 目标窗口最小化了先 SW_RESTORE，否则 SW_SHOW；再 BringWindowToTop +
+      SetForegroundWindow（必要时 AttachThreadInput 绕过前台锁）；
+    返回本次被强制置前的窗口句柄列表。
+    """
+    want = {_proc_norm(n) for n in (proc_names or []) if str(n or "").strip()}
+    if not want or os.name != "nt":
+        return []
     try:
         import ctypes
-        ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE)
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD,
+                                             wintypes.BOOL]
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
     except Exception:
-        pass
-
-
-def minimize_bg_windows(root_pids, skip=None) -> list:
-    """把 root_pids（含子孙进程）的可见顶层窗口最小化（v1.10.16）。
-
-    用于后台标签任务不抢前台焦点（后台程序弹窗/主窗口盖住前台程序会导致前台
-    识别失败）。skip 里的句柄不再处理；返回本次调用过最小化的句柄列表。
-    """
-    pids = _pids_with_descendants(root_pids)
-    if not pids or os.name != "nt":
         return []
-    skip = set(skip or ())
-    hit = []
-    for hwnd in _enum_windows_of_pids(pids):
-        if hwnd in skip:
-            continue
-        visible, iconic = _window_state(hwnd)
-        if not visible or iconic:
-            continue
-        _minimize_window(hwnd)
-        hit.append(hwnd)
-    return hit
+    snap = _process_snapshot() if snapshot is None else snapshot
+    exe_of = {pid: _proc_norm(exe) for pid, _ppid, exe in snap}
+    tgt = [(h, p) for h, p in _top_windows() if exe_of.get(p, "") in want]
+    if not tgt:
+        return []
+    tgt_pids = {p for _h, p in tgt}
+    fg = 0
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+    except Exception:
+        fg = 0
+    fg_pid = 0
+    if fg:
+        try:
+            d = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(d))
+            fg_pid = int(d.value)
+        except Exception:
+            fg_pid = 0
+    if fg and fg_pid in tgt_pids:
+        return []                      # 前台已经是目标窗口，不动
+    hwnd = tgt[0][0]
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        cur_tid = int(k32.GetCurrentThreadId() or 0)
+        fg_tid = 0
+        if fg:
+            try:
+                fg_tid = int(user32.GetWindowThreadProcessId(fg, None) or 0)
+            except Exception:
+                fg_tid = 0
+        attached = False
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            try:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            except Exception:
+                attached = False
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if attached:
+            try:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+    except Exception:
+        return []
+    return [hwnd]
 
 
 def _default_spawn(entry: dict):
     """启动任务进程（返回 Popen 风格对象：有 pid / poll() / wait()）。
 
-    不隐藏窗口：任务程序弹自己的独立窗口。后台任务在「本轮存在前台任务」时
-    带 STARTUPINFO 最小化提示（v1.10.16：SW_SHOWMINNOACTIVE，不抢前台焦点）。
+    不隐藏窗口、也不最小化启动：任务程序弹自己的独立窗口（v1.10.18 起不再对
+    后台任务做最小化——最小化会使部分程序执行异常；焦点由「前台游戏强制前台」守卫处理）。
     """
     path = os.path.expandvars(os.path.expanduser(str(entry.get("path") or "")))
     if not path:
@@ -1435,15 +1509,7 @@ def _default_spawn(entry: dict):
     if not (wd and os.path.isdir(wd)):
         d = os.path.dirname(path)
         wd = d if d and os.path.isdir(d) else ""
-    si = None
-    if entry.get("startup_minimized") and os.name == "nt":
-        try:
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= STARTF_USESHOWWINDOW
-            si.wShowWindow = SW_SHOWMINNOACTIVE
-        except Exception:
-            si = None
-    return subprocess.Popen(cmd, cwd=wd or None, startupinfo=si)
+    return subprocess.Popen(cmd, cwd=wd or None)
 
 
 def _retry_ready(e: dict, now: float) -> bool:
@@ -1512,8 +1578,8 @@ class QueueRunner:
         self._gate_deadline = 0.0
         self._gate_bg_name = ""
         self._gate_gp_ready = False
-        self._bg_min_done: set = set()      # 已最小化过的后台窗口句柄（防重复）
         self._guard_ts = 0.0
+        self._fg_log_ts = 0.0
         self.state = default_state()
         self.last_run = None
         self.status = "running"
@@ -1561,8 +1627,8 @@ class QueueRunner:
         self._gate_deadline = 0.0
         self._gate_bg_name = ""
         self._gate_gp_ready = False
-        self._bg_min_done = set()
         self._guard_ts = 0.0
+        self._fg_log_ts = 0.0
         self.status = "running"
         self.last_run = {
             "run_id": self.run_id, "trigger": self.trigger,
@@ -1592,7 +1658,7 @@ class QueueRunner:
             now = time.time()
             self._reap(now)
             self._fill(now)
-            self._guard_bg_windows(now)
+            self._guard_fg_windows(now)
             if not self.pending and not self.running:
                 break
             self.cancel.wait(self.tick_sec)
@@ -1727,31 +1793,35 @@ class QueueRunner:
             return True
         return False
 
-    def _guard_bg_windows(self, now: float) -> None:
-        """后台窗口守卫（v1.10.16）：本轮还有前台任务（运行中/待跑）时，把运行中
-        后台任务（含子孙进程）的可见顶层窗口最小化，避免后台程序窗口/弹窗抢走
-        前台焦点导致前台识别失败。约 0.5 秒检查一次；无前台任务时不做。"""
+    def _guard_fg_windows(self, now: float) -> None:
+        """前台窗口守卫（v1.10.18，替代 v1.10.16 的后台最小化）：运行中的前台
+        任务填了「游戏进程」时，约每 0.5 秒检查一次，若这些游戏进程的窗口不是
+        当前前台窗口，就把它强制切到前台——防止后台程序/弹窗抢走焦点导致前台
+        识别失败（如 BetterGI 报「当前获取焦点的窗口不是原神」）。不对任何任务
+        做最小化（部分程序最小化会执行异常）。"""
         if os.name != "nt":
             return
-        fg_active = any(s["entry"].get("kind") == SCHED_FG
-                        for s in self.running.values()) or any(
-            e.get("kind") == SCHED_FG for e in self.pending)
-        if not fg_active:
+        fg_entries = [s["entry"] for s in self.running.values()
+                      if s["entry"].get("kind") == SCHED_FG]
+        if not fg_entries:
             return
-        bg_pids = [getattr(s["proc"], "pid", 0)
-                   for s in self.running.values()
-                   if s["entry"].get("kind") == SCHED_BG]
-        if not bg_pids:
+        names = []
+        for e in fg_entries:
+            names.extend(parse_proc_names(e.get("game_process")))
+        if not names:
             return
         if now - self._guard_ts < 0.5:
             return
         self._guard_ts = now
         try:
-            hit = minimize_bg_windows(bg_pids, skip=self._bg_min_done)
+            hit = force_foreground_windows(names)
         except Exception:
             return
-        for h in hit:
-            self._bg_min_done.add(h)
+        if hit and now - self._fg_log_ts >= 10.0:
+            self._fg_log_ts = now
+            log.write("前台任务「%s」的游戏窗口不在前台 → 已强制切到前台（%s）"
+                      % (fg_entries[0].get("name") or "",
+                         ", ".join(parse_proc_names(fg_entries[0].get("game_process")))))
 
     def _start(self, entry: dict, now: float) -> None:
         entry["attempt"] = int(entry.get("attempt", 0)) + 1
@@ -1760,13 +1830,6 @@ class QueueRunner:
         entry["ended_at"] = ""
         entry["elapsed_sec"] = 0
         entry["retry_after"] = 0
-        # v1.10.16：本轮还有前台任务（运行中/待跑）时，后台任务带最小化启动提示，
-        # 由窗口守卫兜底最小化，避免后台程序窗口抢走前台焦点
-        has_fg_run = any(s["entry"].get("kind") == SCHED_FG
-                         for s in self.running.values())
-        has_fg_pend = any(e.get("kind") == SCHED_FG for e in self.pending)
-        entry["startup_minimized"] = bool(
-            entry.get("kind") == SCHED_BG and (has_fg_run or has_fg_pend))
         entry["detail"] = "运行中（第 %d 次尝试）" % entry["attempt"]
         kind_txt = {"bg": "后台", "solo": "单独运行"}.get(
             entry.get("kind"), "前台")
