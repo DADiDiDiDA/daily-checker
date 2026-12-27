@@ -35,6 +35,9 @@ CREATE_NO_WINDOW = 0x08000000
 LOG_KEEP_DAYS = 30           # 运行日志保留天数
 PROC_APPEAR_GRACE = 120      # exit 判定 + 进程名跟踪：等进程出现的宽限秒数
 GAME_DWELL_SECONDS = 5.0     # 游戏/脚本关闭判定：目标至少运行过该秒数后才认「已关闭」
+STARTUP_EXIT_GRACE = 4.0     # 脚本/游戏类判定：启动进程 0 码快退后，最多再观察该秒数确认无接管进程
+SCRIPT_CONFIRM_SECONDS = 0.3  # 启动进程至少存活过该秒数，才算「真的跑起来过」（区分秒退崩溃）
+STARTUP_FAIL_SECONDS = 1.5    # 启动进程实际存活不足该秒且返回码非 0、无残留进程 → 判启动失败
 STEP_DELAY_DEFAULT = 10      # 参考 ScriptChainer：每步结束后等 10 秒再开下一步
 STEP_DELAY_MAX = 600
 
@@ -706,7 +709,8 @@ def launch_program(prog: dict) -> tuple[bool, str, int]:
     if not os.path.isdir(wd):
         wd = None
     try:
-        proc = subprocess.Popen(cmd, cwd=wd, creationflags=CREATE_NO_WINDOW)
+        proc = subprocess.Popen(cmd, cwd=wd, creationflags=CREATE_NO_WINDOW,
+                                env=_child_env())
     except Exception as e:
         return False, str(e), 0
     log.write("程序库手动启动「%s」：%s（PID=%d）"
@@ -942,6 +946,110 @@ def _running_names(names: list[str]) -> set[str]:
             if exe == want or exe == want + ".exe":
                 found.add(want)
     return found
+
+
+def _norm_win_path(p: str) -> str:
+    """Windows 路径归一化（小写、统一分隔符），用于比较进程映像路径。"""
+    try:
+        return os.path.normcase(os.path.normpath(
+            os.path.expandvars(os.path.expanduser(str(p or "").strip()))))
+    except Exception:
+        return str(p or "").strip().lower()
+
+
+def _proc_image_path(pid: int) -> str:
+    """按 PID 取完整可执行文件路径（取不到返回空串）。"""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        k32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+        h = k32.OpenProcess(0x1000, 0, int(pid))       # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value or ""
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+def _pids_by_exe_path(target_path: str, exclude=None) -> set[int]:
+    """找出映像路径等于 target_path 的进程 PID（已排除 exclude 与本进程树）。"""
+    want = _norm_win_path(target_path)
+    if not want:
+        return set()
+    base = os.path.basename(want)
+    ex = set(exclude or ())
+    out: set[int] = set()
+    for pid, _ppid, exe in process_table():
+        if not exe or (exe != base and exe != base + ".exe" and exe + ".exe" != base):
+            continue
+        if pid in ex:
+            continue
+        img = _proc_image_path(pid)
+        if img and _norm_win_path(img) == want:
+            out.add(pid)
+    return out
+
+
+def _child_env() -> dict:
+    """给子进程一个干净的启动环境。
+
+    冻结后的本程序会把 PyInstaller / PySide6 的内部变量与打包目录路径
+    塞进自己的环境（_PYI_* / QT_PLUGIN_PATH / PATH 里的 _internal 等），
+    直接继承会让外部 Python 脚本加载到本程序自带的 Qt / Python 运行库，
+    或加载外层的注入 shim（sitecustomize）导致子进程启动异常。
+    """
+    env = dict(os.environ)
+    for k in ("_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_MEIPASS2",
+              "PYSIDE6_OPTION_PYTHON_ENUM"):
+        env.pop(k, None)
+    try:
+        app_root = os.path.normcase(os.path.abspath(core.app_dir()))
+    except Exception:
+        app_root = ""
+    # 去掉只属于本程序打包运行时的 Qt/Python 变量
+    for k in ("QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+        v = env.get(k)
+        if v and app_root and os.path.normcase(os.path.abspath(v)).startswith(app_root):
+            env.pop(k, None)
+    pp = env.get("PYTHONPATH")
+    if pp:
+        parts = pp.split(os.pathsep)
+        kept = [p for p in parts if p and "sandbox-center-runtime-kit" not in p.lower()
+                and (not app_root or not os.path.normcase(os.path.abspath(p)).startswith(app_root))]
+        if len(kept) != len([p for p in parts if p]):
+            if kept:
+                env["PYTHONPATH"] = os.pathsep.join(kept)
+            else:
+                env.pop("PYTHONPATH", None)
+    path = env.get("PATH")
+    if path:
+        kept = []
+        for seg in path.split(os.pathsep):
+            s = seg.strip()
+            if not s:
+                continue
+            low = s.lower()
+            if "sandbox-center-runtime-kit" in low:
+                continue
+            try:
+                if app_root and os.path.normcase(os.path.abspath(s)).startswith(app_root):
+                    continue
+            except Exception:
+                pass
+            kept.append(s)
+        env["PATH"] = os.pathsep.join(kept)
+    return env
 
 
 def _safe_pids(pids, table: list[tuple[int, int, str]]) -> list[int]:
@@ -1260,7 +1368,8 @@ class ChainRunner:
             cmd = self._build_cmd(fake)
             wd = self._workdir(fake)
             proc = subprocess.Popen(cmd, cwd=wd or None,
-                                    creationflags=CREATE_NO_WINDOW)
+                                    creationflags=CREATE_NO_WINDOW,
+                                    env=_child_env())
             log.write("%s 完成后程序「%s」已启动 PID=%d"
                       % (label, step.post_name or os.path.basename(step.post_path),
                          proc.pid))
@@ -1276,49 +1385,122 @@ class ChainRunner:
     def _script_names(self, step: ScriptStep) -> list[str]:
         return [n.lower() for n in split_names(step.script_process_name)]
 
+    def _target_base(self, step: ScriptStep) -> str:
+        """exe 步骤的目标映像名（小写）；快捷方式 / 批处理返回空。"""
+        if step.type != "exe":
+            return ""
+        p = step.path.strip()
+        if not p or p.lower().endswith(".lnk"):
+            return ""
+        return os.path.basename(os.path.normpath(p)).lower()
+
     def _script_alive(self, step: ScriptStep, proc, script_names: list[str]) -> bool:
-        """脚本是否仍在运行：启动的进程树、其子进程里的脚本进程，或按名找到的脚本进程。"""
+        """脚本是否仍在运行。
+
+        - 启动的进程本身还活着；
+        - 启动的进程已退出，但后代进程（父 PID 仍指向它）里有脚本进程 / 目标映像；
+        - 目标 exe 仍有同路径进程在跑（排除启动前已存在的同名进程与本进程树）。
+        """
+        if proc is not None and proc.poll() is None:
+            return True
+        base = self._target_base(step)
+        want = set(script_names or [])
+        if base:
+            want.add(base)
+            if not base.endswith(".exe"):
+                want.add(base + ".exe")
+        table = process_table()
         if proc is not None:
-            if proc.poll() is None:
-                return True
-            if not script_names:
-                return False
-            table = process_table()
-            desc = _descendant_pids(proc.pid, table)
+            desc = _descendant_pids(proc.pid, table) - {proc.pid}
+            safe = set(_safe_pids(desc, table))
             for pid, _ppid, exe in table:
-                if pid == proc.pid or pid not in desc:
-                    continue
-                for w in script_names:
-                    if exe == w or exe == w + ".exe":
-                        return True
+                if pid in safe and (exe in want or (base and exe == base)):
+                    return True
+            if base:
+                baseline = set(getattr(self, "_baseline_pids", set()) or set())
+                hits = _pids_by_exe_path(step.path, exclude=baseline)
+                if hits:
+                    return True
             return False
-        return bool(_running_names(script_names)) if script_names else False
+        # 快捷方式启动（proc is None）：按进程名跟踪
+        return bool(_running_names(list(want))) if want else False
 
     def _kill_script(self, step: ScriptStep, proc) -> list[str]:
-        """关闭脚本进程：优先杀启动的进程树；启动进程已退出时清理其子进程。"""
+        """关闭脚本进程：启动的进程树、残留后代进程与同路径目标进程。"""
         s_names = self._script_names(step)
+        base = self._target_base(step)
+        want = {w if w.endswith(".exe") else w + ".exe" for w in (s_names + ([base] if base else []))}
         killed: list[str] = []
+        table = process_table()
         if proc is not None:
             if proc.poll() is None:
                 kill_tree(proc.pid)
                 killed.append("PID %d" % proc.pid)
-            if s_names:
-                table = process_table()
-                desc = _descendant_pids(proc.pid, table)
-                want = {w if w.endswith(".exe") else w + ".exe" for w in s_names}
-                hit = {pid for pid, _pp, exe in table
-                       if pid != proc.pid and pid in desc and exe in want}
-                for pid in _safe_pids(sorted(hit), table):
+            desc = _descendant_pids(proc.pid, table) - {proc.pid}
+            hit = {pid for pid, _pp, exe in table
+                   if pid in desc and exe in want}
+            safe = _safe_pids(sorted(hit), table)
+            for pid in safe:
+                kill_tree(pid)
+            if safe:
+                killed.append(step.script_process_name or base or "脚本子进程")
+            if base:
+                baseline = set(getattr(self, "_baseline_pids", set()) or set())
+                hits = _pids_by_exe_path(step.path, exclude=baseline)
+                for pid in _safe_pids(sorted(hits), table):
+                    if pid == (proc.pid if proc is not None else 0):
+                        continue
                     kill_tree(pid)
-                if hit:
-                    killed.append(step.script_process_name or "脚本子进程")
-        elif s_names:
-            killed.extend(kill_by_names(s_names))
+                    killed.append(base)
+        elif s_names or base:
+            names = list(s_names) + ([base] if base else [])
+            killed.extend(kill_by_names(names))
         return killed
 
     def _kill_game(self, step: ScriptStep) -> list[str]:
         g = self._game_names(step)
         return kill_by_names(g) if g else []
+
+    def _proc_lifetime(self, proc, fallback: float) -> float:
+        """启动进程从创建到退出的实际存活秒数（句柄可取进程时间；取不到用观察时长兜底）。"""
+        try:
+            from ctypes import wintypes as wt
+            k32 = ctypes.windll.kernel32
+            k32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+            k32.GetProcessTimes.restype = ctypes.c_int
+            c, e, k, u = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+            if k32.GetProcessTimes(int(proc._handle), ctypes.byref(c), ctypes.byref(e),
+                                   ctypes.byref(k), ctypes.byref(u)):
+                def ft(t):
+                    return (t.dwHighDateTime << 32) | t.dwLowDateTime
+                sec = (ft(e) - ft(c)) / 1e7
+                if 0 <= sec < 86400:
+                    return sec
+        except Exception:
+            pass
+        return fallback
+
+    def _script_exit_result(self, proc, proc_rc, lifetime: float,
+                            seen_script: bool) -> tuple[str, str]:
+        """启动进程已退出时脚本类判定的统一结论。
+
+        返回 ("fail", 文案) / ("done", 文案) / ("", "")。
+        - 实际存活不足 STARTUP_FAIL_SECONDS 且返回码非 0 → 启动失败
+          （如参数错误、缺 DLL、被拦截秒退，不再误判成「跑完退出」）；
+        - 返回码 0 → 完成；
+        - 运行过一段时间后退出（不论返回码，参照 ScriptChainer 不看返回码）→ 完成。
+        """
+        if proc is None:
+            if seen_script:
+                return "done", "脚本进程已退出，判定完成"
+            return "", ""
+        if proc_rc is None:
+            return "", ""
+        if proc_rc != 0 and lifetime < STARTUP_FAIL_SECONDS:
+            return "fail", "启动后立即退出（返回码 %s）" % proc_rc
+        if proc_rc != 0:
+            return "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
+        return "done", "脚本进程已退出，判定完成"
 
     def _run_step(self, step: ScriptStep, idx: int, total: int) -> tuple[bool, str, bool]:
         """执行一步。返回 (可继续, 说明, 是否超时强制结束)。"""
@@ -1351,14 +1533,22 @@ class ChainRunner:
                     return True, "用时 %02d:%02d" % (int(now - t0) // 60,
                                                     int(now - t0) % 60), False
                 if timeout > 0 and now - t0 > timeout:
-                    log.write("%s 超过时限 %.0f 分钟，强制结束本步"
-                              % (label, timeout / 60), "WARN")
-                    return False, "超时（%.0f 分钟）" % (timeout / 60), False
+                    log.write("%s 超过时限 %s，强制结束本步"
+                              % (label, timeout_desc(step.timeout_minutes)), "WARN")
+                    return False, "超时（%s）" % timeout_desc(step.timeout_minutes), False
 
         proc = None
         names = self._track_names(step)
         game_names = self._game_names(step)
         script_names = self._script_names(step)
+        # 启动前已存在的同名映像进程：后续「脚本仍在运行」判定与清理时排除它们，
+        # 避免把用户自己开的同名程序误当成本步骤的脚本
+        self._baseline_pids = set()
+        try:
+            if step.type == "exe" and not step.path.strip().lower().endswith(".lnk"):
+                self._baseline_pids = _pids_by_exe_path(step.path)
+        except Exception:
+            self._baseline_pids = set()
         try:
             wd = self._workdir(step)
             is_lnk = (step.type == "exe"
@@ -1382,7 +1572,7 @@ class ChainRunner:
                     popen_kw["stderr"] = subprocess.STDOUT
                 proc = subprocess.Popen(self._popen_arg(step), cwd=wd or None,
                                         creationflags=CREATE_NO_WINDOW,
-                                        **popen_kw)
+                                        env=_child_env(), **popen_kw)
                 log.write("%s 启动 PID=%d%s" % (label, proc.pid,
                                                 "（经 cmd.exe）" if step.use_cmd and step.type == "exe" else ""))
         except Exception as e:
@@ -1403,7 +1593,8 @@ class ChainRunner:
         seen_proc = False
         seen_win = False
         seen_game = False
-        seen_script = proc is not None     # Popen 成功即视为脚本出现过
+        seen_script = False          # 真正观察到脚本存活过（≥ SCRIPT_CONFIRM_SECONDS）才算出现过
+        proc_rc = None               # 启动进程的退出码（首次观察到退出后记录）
         grace_warned = False
         last_progress_log = 0.0
 
@@ -1411,6 +1602,13 @@ class ChainRunner:
             if self.cancel.is_set():
                 cancel_waited = True
                 break
+            elapsed = time.time() - t0
+            if proc is not None and proc_rc is None:
+                rc_now = proc.poll()
+                if rc_now is not None:
+                    proc_rc = rc_now
+            lifetime = (self._proc_lifetime(proc, elapsed)
+                        if (proc is not None and proc_rc is not None) else elapsed)
             alive = self._alive(step, proc, names) if step.finish != "fixed" else True
             if step.finish == "fixed":
                 if time.time() - t0 >= max(1.0, step.fixed_minutes * 60):
@@ -1438,51 +1636,89 @@ class ChainRunner:
                     log.write("%s 输出出现标记「%s」，判定完成" % (label, step.log_marker))
                     break
             elif step.finish == "script_closed":
+                game_running = bool(_running_names(game_names)) if game_names else False
                 script_alive = self._script_alive(step, proc, script_names)
-                if script_alive:
+                if script_alive and elapsed >= SCRIPT_CONFIRM_SECONDS:
                     seen_script = True
-                if seen_script and not script_alive:
-                    log.write("%s 脚本进程已退出，判定完成" % label)
-                    break
+                if not script_alive:
+                    act, txt = self._script_exit_result(proc, proc_rc, lifetime,
+                                                        seen_script)
+                    if act == "fail":
+                        log.write("%s %s" % (label, txt), "ERROR")
+                        self._cleanup_all(step, proc)
+                        return False, txt, False
+                    if act == "done":
+                        log.write("%s %s" % (label, txt))
+                        break
             elif step.finish == "game_closed":
                 if game_names:
                     game_running = bool(_running_names(game_names))
+                    script_alive = self._script_alive(step, proc, script_names)
                     if game_running:
                         seen_game = True
+                    if script_alive and elapsed >= SCRIPT_CONFIRM_SECONDS:
+                        seen_script = True
                     if (seen_game and not game_running
-                            and time.time() - t0 >= GAME_DWELL_SECONDS):
+                            and elapsed >= GAME_DWELL_SECONDS):
                         log.write("%s 游戏进程已退出（%s），判定完成"
                                   % (label, step.game_process_name))
                         break
-                    if (proc is not None and not seen_game
-                            and time.time() - t0 >= GAME_DWELL_SECONDS
-                            and not self._script_alive(step, proc, script_names)):
-                        log.write("%s 未发现游戏进程 %s 且脚本已退出，判定完成"
-                                  % (label, step.game_process_name))
-                        break
+                    if not game_running and not script_alive:
+                        if (proc is not None and proc_rc not in (None, 0)
+                                and lifetime < STARTUP_FAIL_SECONDS):
+                            log.write("%s 启动后立即退出（返回码 %s）"
+                                      % (label, proc_rc), "ERROR")
+                            self._cleanup_all(step, proc)
+                            return False, "启动后立即退出（返回码 %s）" % proc_rc, False
+                        if (proc is not None and not seen_game
+                                and elapsed >= GAME_DWELL_SECONDS):
+                            log.write("%s 未发现游戏进程 %s 且脚本已退出，判定完成"
+                                      % (label, step.game_process_name))
+                            break
+                        if proc is None and seen_script:
+                            log.write("%s 脚本进程已退出，判定完成" % label)
+                            break
                 else:
                     # 未填游戏进程名：退回按启动的脚本进程退出
-                    if proc is not None and proc.poll() is not None:
-                        log.write("%s 进程退出，判定完成" % label)
-                        break
-                    if proc is None and not self._script_alive(step, proc, script_names):
-                        log.write("%s 脚本进程已退出，判定完成" % label)
-                        break
+                    script_alive = self._script_alive(step, proc, script_names)
+                    if script_alive and elapsed >= SCRIPT_CONFIRM_SECONDS:
+                        seen_script = True
+                    if not script_alive:
+                        act, txt = self._script_exit_result(proc, proc_rc, lifetime,
+                                                            seen_script)
+                        if act == "fail":
+                            log.write("%s %s" % (label, txt), "ERROR")
+                            self._cleanup_all(step, proc)
+                            return False, txt, False
+                        if act == "done":
+                            log.write("%s 进程退出，判定完成" % label)
+                            break
             elif step.finish == "game_or_script_closed":
                 game_running = bool(_running_names(game_names)) if game_names else False
                 script_alive = self._script_alive(step, proc, script_names)
                 if game_running:
                     seen_game = True
-                if script_alive:
+                if script_alive and elapsed >= SCRIPT_CONFIRM_SECONDS:
                     seen_script = True
                 if (game_names and seen_game and not game_running
-                        and time.time() - t0 >= GAME_DWELL_SECONDS):
+                        and elapsed >= GAME_DWELL_SECONDS):
                     log.write("%s 游戏进程已退出（%s），判定完成"
                               % (label, step.game_process_name))
                     break
-                if seen_script and not script_alive:
-                    log.write("%s 脚本进程已退出，判定完成" % label)
-                    break
+                if not script_alive:
+                    act, txt = self._script_exit_result(proc, proc_rc, lifetime,
+                                                        seen_script)
+                    if act == "fail":
+                        if game_running or seen_game:
+                            # 脚本虽秒退，但游戏确实起来过：按脚本退出判完成
+                            act, txt = "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
+                        else:
+                            log.write("%s %s" % (label, txt), "ERROR")
+                            self._cleanup_all(step, proc)
+                            return False, txt, False
+                    if act == "done":
+                        log.write("%s %s" % (label, txt))
+                        break
             else:  # exit（旧模式：返回码非 0 视为失败）
                 if names:
                     running = _running_names(names)
@@ -1505,10 +1741,10 @@ class ChainRunner:
 
             elapsed = time.time() - t0
             if timeout > 0 and elapsed > timeout:
-                log.write("%s 超过时限 %.0f 分钟，强制结束本步并继续下一步"
-                          % (label, timeout / 60), "WARN")
+                log.write("%s 超过时限 %s，强制结束本步并继续下一步"
+                          % (label, timeout_desc(step.timeout_minutes)), "WARN")
                 self._cleanup_all(step, proc)
-                return True, "超时（%.0f 分钟）已强制结束并继续" % (timeout / 60), True
+                return True, "超时（%s）已强制结束并继续" % timeout_desc(step.timeout_minutes), True
             if elapsed - last_progress_log >= 300:
                 last_progress_log = elapsed
                 log.write("%s 仍在运行，已等待 %.0f 分钟" % (label, elapsed / 60))
