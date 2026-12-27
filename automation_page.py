@@ -413,6 +413,18 @@ class AutomationSettingsDialog(ThemedDialog):
         drow.addWidget(_label("延迟期间点「停止」可取消", 10, "text_muted"))
         drow.addStretch(1)
         sched_card.lay.addLayout(drow)
+
+        irow = QHBoxLayout()
+        irow.setSpacing(8)
+        irow.addWidget(_label("步骤间隔", 11, "text_muted"))
+        self.spin_step_gap = NumberStepper(
+            int(round(automation.step_delay_seconds(cfg))), 0,
+            automation.STEP_DELAY_MAX, 1, " 秒", 110)
+        irow.addWidget(self.spin_step_gap)
+        irow.addWidget(_label("每步结束后等待再执行下一步（0 = 不等待，参考值 10 秒）",
+                              10, "text_muted"))
+        irow.addStretch(1)
+        sched_card.lay.addLayout(irow)
         self.body.addWidget(sched_card)
 
         # ---- 分组一·补：重启后接力（v1.10.6）----
@@ -552,6 +564,7 @@ class AutomationSettingsDialog(ThemedDialog):
         a["schedule_time"] = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
         a["action_done"] = self.combo_action.value()
         a["shutdown_delay"] = int(self.spin_delay.value())
+        a["step_delay_seconds"] = int(self.spin_step_gap.value())
         r = chain_relay.relay_cfg(self.cfg)
         r["countdown_seconds"] = int(self.spin_countdown.value())
         r["flag_dir"] = self.ed_flag_dir.text().strip() or chain_relay.FLAG_DIR_DEFAULT
@@ -713,6 +726,32 @@ class StepDialog(ThemedDialog):
         self.step = step or automation.ScriptStep()
         self._post_custom = ""     # 自定义完成后程序的路径（_custom 哨兵对应的真实值）
 
+        # 表单放入滚动区：步骤字段较多时也不会超出屏幕（底部按钮固定可见）
+        self._form = QWidget()
+        self._form.setStyleSheet("background: transparent;")
+        self._form_lay = QVBoxLayout(self._form)
+        self._form_lay.setContentsMargins(0, 0, 6, 0)
+        self._form_lay.setSpacing(12)
+        self.form_scroll = QScrollArea()
+        self.form_scroll.setWidget(self._form)
+        self.form_scroll.setWidgetResizable(True)
+        self.form_scroll.setFrameShape(QFrame.NoFrame)
+        self.form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.form_scroll.setMinimumHeight(360)
+        self.form_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}"
+            "QScrollArea>QWidget>QWidget{background:transparent;}")
+        self.form_scroll.viewport().setStyleSheet("background:transparent;")
+        avail_h = 900
+        try:
+            scr = QApplication.primaryScreen()
+            if scr is not None:
+                avail_h = max(480, scr.availableGeometry().height() - 60)
+        except Exception:
+            pass
+        self.form_scroll.setMaximumHeight(max(360, avail_h - 130))
+        self.body.addWidget(self.form_scroll, 1)
+
         # ---- 组一：基本设置 ----
         basic_card = _SectionCard("基本设置", "edit", pad=14)
         self.ed_name = _line_edit("如：原神日常", self.step.name)
@@ -726,7 +765,7 @@ class StepDialog(ThemedDialog):
         trow.addWidget(self.combo_type)
         trow.addStretch(1)
         basic_card.lay.addLayout(trow)
-        self.body.addWidget(basic_card)
+        self._form_lay.addWidget(basic_card)
 
         # ---- 组二：运行内容（程序配置 / 等待设置 互斥切换）----
         run_card = _SectionCard("运行内容", "rocket", "按类型切换", pad=14)
@@ -767,6 +806,17 @@ class StepDialog(ThemedDialog):
         iw.addWidget(_field("解释器（Python 脚本用，留空 = 系统 python）",
                             self.ed_interp)[0])
         rp.addWidget(self.interp_wrap)
+
+        self.cmd_wrap = QWidget()
+        cw = QHBoxLayout(self.cmd_wrap)
+        cw.setContentsMargins(0, 0, 0, 0)
+        cw.setSpacing(8)
+        self.chk_cmd = ToggleSwitch(self.step.use_cmd)
+        cw.addWidget(self.chk_cmd)
+        cw.addWidget(_label("经 cmd.exe 启动（等价于 cmd /c，仅 exe 步骤；判定与清理仍按程序/游戏进程）",
+                            11, "text_muted"))
+        cw.addStretch(1)
+        rp.addWidget(self.cmd_wrap)
         run_card.lay.addWidget(self.run_prog_wrap)
 
         # 等待时间（v1.10.3）：type=wait 专属
@@ -805,7 +855,7 @@ class StepDialog(ThemedDialog):
         wl.addWidget(_label("该步骤不启动任何程序：到点（或时长走完）后直接执行下一步。",
                             10, "text_muted", wrap=True))
         run_card.lay.addWidget(self.wait_wrap)
-        self.body.addWidget(run_card)
+        self._form_lay.addWidget(run_card)
 
         # ---- 组三：完成判定与超时 ----
         judge_card = _SectionCard("完成判定与超时", "check", pad=14)
@@ -817,8 +867,11 @@ class StepDialog(ThemedDialog):
         frow.setContentsMargins(0, 0, 0, 0)
         frow.setSpacing(8)
         self.combo_finish = ThemedCombo(
-            [("exit", "进程退出"), ("window", "窗口关闭"), ("log", "日志标记"),
-             ("fixed", "固定时长")], self.step.finish, 110)
+            [("exit", "程序退出（返回码 0）"), ("script_closed", "脚本进程退出"),
+             ("game_closed", "游戏进程退出"),
+             ("game_or_script_closed", "游戏或脚本退出"),
+             ("window", "窗口关闭"), ("log", "日志标记"),
+             ("fixed", "固定时长")], self.step.finish, 158)
         frow.addWidget(self.combo_finish)
         self.ed_marker = _line_edit("完成标记字符串", self.step.log_marker)
         self.ed_marker.setMaximumWidth(190)
@@ -828,16 +881,36 @@ class StepDialog(ThemedDialog):
         frow.addWidget(self.spin_fixed)
         frow.addStretch(1)
         judge_card.lay.addWidget(self.finish_holder)
+        self.finish_hint = _label(automation.FINISH_HINT.get(self.step.finish, ""),
+                                  10, "text_muted", wrap=True)
+        judge_card.lay.addWidget(self.finish_hint)
 
         trow = QHBoxLayout()
         trow.setSpacing(8)
         trow.addWidget(_label("超时上限", 11, "text_muted"))
         self.spin_timeout = NumberStepper(
-            int(self.step.timeout_minutes or 0), 0, 1440, 1, " 分钟", 110)
+            int(round(max(0.0, float(self.step.timeout_minutes or 0)) * 60)),
+            0, 86400, 5, " 秒", 128)
         trow.addWidget(self.spin_timeout)
-        trow.addWidget(_label("0 = 不限时；超时强制结束本步并记失败", 10, "text_muted"))
+        trow.addWidget(_label("0 = 不限时；到点强制结束本步并继续下一步（不判失败）",
+                              10, "text_muted"))
         trow.addStretch(1)
         judge_card.lay.addLayout(trow)
+
+        rrow = QHBoxLayout()
+        rrow.setSpacing(8)
+        rrow.addWidget(_label("失败重试", 11, "text_muted"))
+        self.spin_retry = NumberStepper(
+            int(self.step.retry_count or 0), 0, 20, 1, " 次", 92)
+        rrow.addWidget(self.spin_retry)
+        rrow.addWidget(_label("间隔", 11, "text_muted"))
+        self.spin_retry_delay = NumberStepper(
+            int(self.step.retry_delay_seconds or 0), 0, 3600, 5, " 秒", 112)
+        rrow.addWidget(self.spin_retry_delay)
+        rrow.addWidget(_label("仅启动失败 / 返回码非 0 时重试；超时强制结束不重试",
+                              10, "text_muted"))
+        rrow.addStretch(1)
+        judge_card.lay.addLayout(rrow)
 
         self.window_lbl = _label("窗口标题关键词（窗口关闭判定 / 清理残留用）", 11, "text_muted")
         judge_card.lay.addWidget(self.window_lbl)
@@ -848,6 +921,19 @@ class StepDialog(ThemedDialog):
         judge_card.lay.addWidget(self.proc_lbl)
         self.ed_proc = _line_edit("如：Yuanshen.exe,mihoyo_launcher.exe", self.step.process_name)
         judge_card.lay.addWidget(self.ed_proc)
+
+        self.game_lbl = _label("游戏进程名（逗号分隔；游戏进程退出即判定完成）", 11, "text_muted")
+        judge_card.lay.addWidget(self.game_lbl)
+        self.ed_game = _line_edit("如：MuMuNxDevice.exe,Watcher of Realms.exe",
+                                  self.step.game_process_name)
+        judge_card.lay.addWidget(self.ed_game)
+
+        self.script_lbl = _label("脚本进程名（可选，逗号分隔；留空跟踪启动的程序本身）",
+                                 11, "text_muted")
+        judge_card.lay.addWidget(self.script_lbl)
+        self.ed_script = _line_edit("如：MFAAvalonia.exe,M9A.exe",
+                                    self.step.script_process_name)
+        judge_card.lay.addWidget(self.ed_script)
 
         crow = QHBoxLayout()
         crow.setSpacing(10)
@@ -860,7 +946,19 @@ class StepDialog(ThemedDialog):
         crow.addWidget(_label("完成后清理残留窗口/进程", 12))
         crow.addStretch(1)
         judge_card.lay.addLayout(crow)
-        self.body.addWidget(judge_card)
+
+        krow = QHBoxLayout()
+        krow.setSpacing(10)
+        self.chk_kill_script = ToggleSwitch(self.step.kill_script_after_done)
+        krow.addWidget(self.chk_kill_script)
+        krow.addWidget(_label("完成后关闭脚本进程", 12))
+        krow.addSpacing(10)
+        self.chk_kill_game = ToggleSwitch(self.step.kill_game_after_done)
+        krow.addWidget(self.chk_kill_game)
+        krow.addWidget(_label("完成后关闭游戏进程", 12))
+        krow.addStretch(1)
+        judge_card.lay.addLayout(krow)
+        self._form_lay.addWidget(judge_card)
 
         # ---- 组四：步骤完成后执行程序（v1.10.0）----
         post_card = _SectionCard("步骤完成后执行程序", "link", "可选", pad=14)
@@ -880,14 +978,15 @@ class StepDialog(ThemedDialog):
         self.post_hint = _label("完成后立即启动，不等待也不判定；失败只写日志，不影响链。",
                                 10, "text_muted", wrap=True)
         post_card.lay.addWidget(self.post_hint)
-        self.body.addWidget(post_card)
+        self._form_lay.addWidget(post_card)
+        self._form_lay.addStretch(1)
         self._fill_post_combo()
         self.combo_post.changed.connect(lambda _k: self._sync_post())
         self._sync_post()
 
         self.lbl_err_step = _label("", 11, "danger", wrap=True)
         self.lbl_err_step.hide()
-        self.body.addWidget(self.lbl_err_step)
+        self.body.addWidget(self.lbl_err_step)   # 错误提示固定在滚动区外，始终可见
 
         self._sync_finish()
         self._sync_type()
@@ -897,24 +996,38 @@ class StepDialog(ThemedDialog):
         self.add_footer()
 
     def _sync_finish(self) -> None:
+        is_wait = self.combo_type.value() == "wait"
         f = self.combo_finish.value()
-        self.ed_marker.setVisible(f == "log")
-        self.spin_fixed.setVisible(f == "fixed")
+        show = not is_wait
+        self.finish_hint.setVisible(show)
+        self.finish_hint.setText(automation.FINISH_HINT.get(f, ""))
+        self.ed_marker.setVisible(show and f == "log")
+        self.spin_fixed.setVisible(show and f == "fixed")
+        self.window_lbl.setVisible(show and f == "window")
+        self.ed_window.setVisible(show and f == "window")
+        self.proc_lbl.setVisible(show and f == "exit")
+        self.ed_proc.setVisible(show and f == "exit")
+        self.game_lbl.setVisible(show and f in automation.GAME_FINISH)
+        self.ed_game.setVisible(show and f in automation.GAME_FINISH)
+        script_show = show and f in ("exit", "script_closed") + automation.GAME_FINISH
+        self.script_lbl.setVisible(script_show)
+        self.ed_script.setVisible(script_show)
 
     def _sync_type(self) -> None:
         is_py = self.combo_type.value() == "python"
         is_wait = self.combo_type.value() == "wait"
         self.interp_wrap.setVisible(is_py and not is_wait)
+        self.cmd_wrap.setVisible(self.combo_type.value() == "exe")
         self.run_prog_wrap.setVisible(not is_wait)
         self.judge_card.setVisible(not is_wait)
         # wait 类型：隐藏路径/参数/工作目录/判定/清理等程序专属节段，显示等待设置
         for w in (self.path_lbl, self.prow_holder, self.args_lbl,
                   self.ed_args, self.workdir_lbl, self.ed_workdir,
-                  self.finish_lbl, self.finish_holder, self.window_lbl,
-                  self.ed_window, self.proc_lbl, self.ed_proc):
+                  self.finish_lbl, self.finish_holder):
             w.setVisible(not is_wait)
         self.wait_wrap.setVisible(is_wait)
         self._sync_wait_mode()
+        self._sync_finish()
 
     def _sync_wait_mode(self) -> None:
         by_clock = self.combo_wait.value() == "clock"
@@ -1014,12 +1127,26 @@ class StepDialog(ThemedDialog):
             self.step.args = self.ed_args.text().strip()
         self.step.workdir = "" if is_wait else self.ed_workdir.text().strip()
         self.step.interpreter = self.ed_interp.text().strip()
+        self.step.use_cmd = bool(not is_wait and self.combo_type.value() == "exe"
+                                 and self.chk_cmd.isChecked())
         self.step.finish = "fixed" if is_wait else self.combo_finish.value()
+        if not is_wait and self.step.finish in automation.GAME_FINISH \
+                and not self.ed_game.text().strip():
+            self.lbl_err_step.setText("游戏进程退出判定需要填写「游戏进程名」")
+            self.lbl_err_step.show()
+            return
         self.step.log_marker = "" if is_wait else self.ed_marker.text().strip()
         self.step.fixed_minutes = float(self.spin_fixed.value())
-        self.step.timeout_minutes = float(self.spin_timeout.value())
+        self.step.timeout_minutes = float(self.spin_timeout.value()) / 60.0
+        self.step.retry_count = 0 if is_wait else int(self.spin_retry.value())
+        self.step.retry_delay_seconds = (5 if is_wait
+                                         else int(self.spin_retry_delay.value()))
         self.step.window_keyword = "" if is_wait else self.ed_window.text().strip()
         self.step.process_name = "" if is_wait else self.ed_proc.text().strip()
+        self.step.game_process_name = "" if is_wait else self.ed_game.text().strip()
+        self.step.script_process_name = "" if is_wait else self.ed_script.text().strip()
+        self.step.kill_script_after_done = False if is_wait else self.chk_kill_script.isChecked()
+        self.step.kill_game_after_done = False if is_wait else self.chk_kill_game.isChecked()
         self.step.stop_on_fail = self.chk_stop.isChecked()
         self.step.close_windows = False if is_wait else self.chk_close.isChecked()
         # 步骤完成后执行程序
@@ -1141,6 +1268,7 @@ class StepCard(Card):
     moved = Signal(int, int)          # (index, delta)
     toggled = Signal(int, bool)
     dropped = Signal(int, int, bool)  # (source_index, target_index, before)
+    run_from = Signal(int)            # 从此步开始运行
 
     def __init__(self, index: int, step: automation.ScriptStep, total: int,
                  run_status: str = "", run_detail: str = "", parent=None,
@@ -1187,16 +1315,20 @@ class StepCard(Card):
         self.type_badge = _Badge("", "accent")
         top.addWidget(self.type_badge)
 
+        self.btn_play = _IconBtn(GLYPH["play"], "从此步开始运行（跳过前面的步骤）")
         self.btn_up = _IconBtn(GLYPH["chevron_up"], "上移")
         self.btn_down = _IconBtn(GLYPH["chevron_down"], "下移")
         self.btn_edit = _IconBtn(GLYPH["edit"], "编辑步骤")
         self.btn_del = _IconBtn(GLYPH["close"], "删除步骤", danger=True)
-        for b in (self.btn_up, self.btn_down, self.btn_edit, self.btn_del):
+        self._ops_btns = (self.btn_play, self.btn_up, self.btn_down,
+                          self.btn_edit, self.btn_del)
+        for b in self._ops_btns:
             b.setFixedSize(28, 28)
         self.btn_up.setEnabled(index > 0)
         self.btn_down.setEnabled(index < total - 1)
-        for b in (self.btn_up, self.btn_down, self.btn_edit, self.btn_del):
+        for b in self._ops_btns:
             top.addWidget(b)
+        self.btn_play.clicked.connect(lambda: self.run_from.emit(self.index))
         self.btn_up.clicked.connect(lambda: self.moved.emit(self.index, -1))
         self.btn_down.clicked.connect(lambda: self.moved.emit(self.index, 1))
         self.btn_edit.clicked.connect(lambda: self.edited.emit(self.index))
@@ -1319,9 +1451,22 @@ class StepCard(Card):
                 self.args_badge.setVisible(False)
         parts = []
         if not s.is_wait():
+            if s.use_cmd and s.type == "exe":
+                parts.append("经 cmd.exe 启动")
             parts.append("判定：" + s.finish_desc())
             if s.timeout_minutes > 0:
-                parts.append("超时 %.0f 分钟" % s.timeout_minutes)
+                parts.append("超时 %s（自动继续）"
+                             % automation.timeout_desc(s.timeout_minutes))
+            if s.retry_count > 0:
+                parts.append("失败重试 %d 次 / 隔 %d 秒"
+                             % (s.retry_count, s.retry_delay_seconds))
+            close = []
+            if s.kill_script_after_done:
+                close.append("脚本进程")
+            if s.kill_game_after_done:
+                close.append("游戏进程")
+            if close:
+                parts.append("完成后关闭" + " / ".join(close))
         if s.post_type != "none" and s.post_path:
             pname = s.post_name or os.path.basename(s.post_path)
             parts.append("完成后运行：" + pname)
@@ -1334,7 +1479,7 @@ class StepCard(Card):
         "running": ("运行中…", "accent"),
         "done": ("已完成", "success"),
         "failed": ("失败", "danger"),
-        "timeout": ("超时", "danger"),
+        "timeout": ("超时 · 已强制结束并继续", "warning"),
         "skipped": ("已跳过", "text_muted"),
     }
 
@@ -1346,6 +1491,10 @@ class StepCard(Card):
         detail = self._run_detail
         if status == "pending" and detail == "已取消":
             txt, key = "上次在此步停止（可从断点继续）", "warning"
+        elif status == "timeout":
+            txt, key = "超时 · 已强制结束并继续", "warning"
+            if detail:
+                txt = detail
         else:
             view = self._STATE_VIEW.get(status)
             if view is None:
@@ -1353,7 +1502,7 @@ class StepCard(Card):
                 self.update()
                 return
             txt, key = view
-            if status in ("failed", "timeout") and detail:
+            if status == "failed" and detail:
                 txt = "%s：%s" % (txt, detail)
             elif status in ("done", "skipped"):
                 txt = "上次运行：" + txt
@@ -1851,6 +2000,7 @@ class AutomationPage(QWidget):
     run_requested = Signal()
     resume_requested = Signal()
     stop_requested = Signal()
+    run_from_requested = Signal(int)   # 从第 N 步（0 基）开始运行
     toast_msg = Signal(str)
     open_logs_requested = Signal()
 
@@ -2099,6 +2249,7 @@ class AutomationPage(QWidget):
                 card.moved.connect(self._move_step)
                 card.toggled.connect(self._toggle_step)
                 card.dropped.connect(self._drop_step)
+                card.run_from.connect(self._run_from_step)
                 self.steps_lay.addWidget(card)
                 self._cards.append(card)
         self.steps_lay.addStretch(1)
@@ -2261,6 +2412,16 @@ class AutomationPage(QWidget):
             steps[idx], steps[j] = steps[j], steps[idx]
             self.save()
             self.reload()
+
+    def _run_from_step(self, idx: int) -> None:
+        """从指定步骤开始运行（跳过前面步骤；运行中忽略）。"""
+        if self._running:
+            return
+        c = self.current_chain()
+        steps = (c or {}).get("steps") or []
+        if not c or not (0 <= idx < len(steps)):
+            return
+        self.run_from_requested.emit(idx)
 
     def _toggle_step(self, idx: int, on: bool) -> None:
         c = self.current_chain()

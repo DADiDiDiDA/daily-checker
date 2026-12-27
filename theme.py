@@ -545,4 +545,5 @@ GLYPH = {
     "chat": "\uE9A1",
     "cloud": "\uE753",
     "grip": "\uE701",
+    "play": "\uE768",
 }

@@ -34,15 +34,59 @@ import core
 CREATE_NO_WINDOW = 0x08000000
 LOG_KEEP_DAYS = 30           # 运行日志保留天数
 PROC_APPEAR_GRACE = 120      # exit 判定 + 进程名跟踪：等进程出现的宽限秒数
+GAME_DWELL_SECONDS = 5.0     # 游戏/脚本关闭判定：目标至少运行过该秒数后才认「已关闭」
+STEP_DELAY_DEFAULT = 10      # 参考 ScriptChainer：每步结束后等 10 秒再开下一步
+STEP_DELAY_MAX = 600
 
-FINISH_CHOICES = ("exit", "pid", "window", "log", "fixed")
+FINISH_CHOICES = ("exit", "script_closed", "game_closed",
+                  "game_or_script_closed", "window", "log", "fixed")
+FINISH_HINT = {
+    "exit": "程序进程退出且返回码为 0 才算完成；返回码非 0 判失败（可设置失败重试）。",
+    "script_closed": "脚本/程序进程退出即算完成，不看返回码；适合跑完自己退出的程序。",
+    "game_closed": "盯「游戏进程名」：游戏进程从运行变为退出即完成（如启动游戏更新）。",
+    "game_or_script_closed": "同时盯「游戏进程名」与脚本进程，任意一方退出即完成；"
+                             "常用于 MFAA：任务结束关闭模拟器即视为完成。",
+    "window": "等待窗口出现后再关闭即完成。",
+    "log": "外部日志文件或程序输出出现指定标记即完成。",
+    "fixed": "固定等待设定时长后完成（期间程序可继续在后台运行）。",
+}
+GAME_FINISH = ("game_closed", "game_or_script_closed")
+SCRIPT_CLOSE_FINISH = ("script_closed", "game_or_script_closed", "game_closed")
+
+
+def timeout_desc(minutes: float) -> str:
+    """超时上限的人性化文案：整分钟显示分钟，其余显示秒/分秒。"""
+    try:
+        sec = int(round(max(0.0, float(minutes or 0)) * 60))
+    except (TypeError, ValueError):
+        sec = 0
+    if sec <= 0:
+        return "不限时"
+    if sec % 60 == 0:
+        return "%d 分钟" % (sec // 60)
+    if sec < 60:
+        return "%d 秒" % sec
+    return "%d 分 %d 秒" % (sec // 60, sec % 60)
 FINISH_DESC = {
-    "exit": "进程退出",
-    "pid": "进程退出",
+    "exit": "程序退出（返回码 0）",
+    "script_closed": "脚本进程退出",
+    "game_closed": "游戏进程退出",
+    "game_or_script_closed": "游戏或脚本进程退出",
     "window": "窗口关闭",
     "log": "日志出现标记",
     "fixed": "固定时长",
 }
+GAME_FINISH = ("game_closed", "game_or_script_closed")
+SCRIPT_CLOSE_FINISH = ("script_closed", "game_or_script_closed", "game_closed")
+
+
+def split_names(raw) -> list[str]:
+    """把「A.exe,B.exe」/「A.exe，B.exe」拆成进程名列表（去空、去空白）。"""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x or "") for x in raw]
+    else:
+        parts = str(raw or "").replace("，", ",").split(",")
+    return [n.strip() for n in parts if n.strip()]
 TYPE_CHOICES = ("exe", "python", "bat", "wait")
 TYPE_DESC = {"exe": "程序/快捷方式", "python": "Python 脚本", "bat": "批处理",
              "wait": "等待时间"}
@@ -106,14 +150,21 @@ class ScriptStep:
     args: str = ""
     workdir: str = ""            # 空 = 取程序所在目录
     interpreter: str = ""        # python 类型用；空则 PATH 里的 python.exe
-    finish: str = "exit"         # exit | window | log | fixed
+    finish: str = "exit"         # exit | script_closed | game_closed | game_or_script_closed | window | log | fixed
     window_keyword: str = ""     # window 判定：窗口标题关键词
     process_name: str = ""       # exit 判定的补充：按进程名跟踪（快捷方式启动时用）
+    game_process_name: str = ""  # 游戏进程名（逗号分隔），游戏关闭判定 / 完成后关闭游戏
+    script_process_name: str = ""  # 脚本进程名（逗号分隔，留空跟踪启动的程序本身）
+    kill_script_after_done: bool = False  # 判定完成后关闭脚本进程（参考 ScriptChainer）
+    kill_game_after_done: bool = False    # 判定完成后关闭游戏进程（参考 ScriptChainer）
     log_file: str = ""           # log 判定：外部日志文件路径（空则盯本步 stdout）
     log_marker: str = ""         # log 判定：完成标记字符串
     fixed_minutes: float = 10.0  # fixed 判定：固定等待分钟数
-    timeout_minutes: float = 0.0  # 0 = 不限时
+    timeout_minutes: float = 0.0  # 0 = 不限时；到点强制结束本步并继续下一步
+    retry_count: int = 0          # 失败后重试次数（0 = 不重试；超时不重试）
+    retry_delay_seconds: int = 5  # 每次重试前等待秒数
     wait_past: str = "tomorrow"  # wait=HH:MM 已过时刻：tomorrow | immediate
+    use_cmd: bool = False        # exe 步骤：经 cmd.exe /d /s /c 启动（只改启动方式）
     enabled: bool = True
     stop_on_fail: bool = True    # 失败时中断整条链
     close_windows: bool = False  # 完成后按窗口标题/进程树清理残留
@@ -129,28 +180,46 @@ class ScriptStep:
         d = d or {}
         st = ScriptStep()
         for f in ("name", "type", "path", "args", "workdir", "interpreter",
-                  "finish", "window_keyword", "process_name", "log_file",
-                  "log_marker", "post_path", "post_args", "post_name"):
+                  "finish", "window_keyword", "process_name",
+                  "game_process_name", "script_process_name",
+                  "log_file", "log_marker", "post_path", "post_args", "post_name"):
             v = d.get(f)
             if isinstance(v, str):
                 setattr(st, f, v.strip())
+        if isinstance(d.get("script_process_name"), (list, tuple)):
+            st.script_process_name = ",".join(split_names(d.get("script_process_name")))
+        if isinstance(d.get("game_process_name"), (list, tuple)):
+            st.game_process_name = ",".join(split_names(d.get("game_process_name")))
         for f in ("fixed_minutes", "timeout_minutes"):
             try:
                 setattr(st, f, float(d.get(f) or 0))
             except (TypeError, ValueError):
                 setattr(st, f, 10.0 if f == "fixed_minutes" else 0.0)
+        for f, default in (("retry_count", 0), ("retry_delay_seconds", 5)):
+            raw = d.get(f)
+            try:
+                setattr(st, f, int(default if raw is None else raw))
+            except (TypeError, ValueError):
+                setattr(st, f, default)
+        st.retry_count = max(0, min(20, int(st.retry_count)))
+        st.retry_delay_seconds = max(0, min(3600, int(st.retry_delay_seconds)))
         st.wait_past = str(d.get("wait_past") or "tomorrow").strip()
         if st.wait_past not in chain_relay.PAST_CHOICES:
             st.wait_past = "tomorrow"
         st.enabled = bool(d.get("enabled", True))
         st.stop_on_fail = bool(d.get("stop_on_fail", True))
         st.close_windows = bool(d.get("close_windows", False))
+        st.kill_script_after_done = bool(d.get("kill_script_after_done", False))
+        st.kill_game_after_done = bool(d.get("kill_game_after_done", False))
+        st.use_cmd = bool(d.get("use_cmd", False))
         st.post_type = str(d.get("post_type") or "none").strip() or "none"
         if st.post_type not in ("none", "exe", "python", "bat"):
             st.post_type = "none"
         if st.type not in TYPE_CHOICES:
             st.type = "exe"
-        if st.finish not in FINISH_CHOICES or st.finish == "pid":
+        if st.finish == "pid":
+            st.finish = "exit"
+        if st.finish not in FINISH_CHOICES:
             st.finish = "exit"
         return st
 
@@ -164,9 +233,18 @@ class ScriptStep:
             "args": self.args, "workdir": self.workdir,
             "interpreter": self.interpreter, "finish": self.finish,
             "window_keyword": self.window_keyword,
-            "process_name": self.process_name, "log_file": self.log_file,
+            "process_name": self.process_name,
+            "game_process_name": self.game_process_name,
+            "script_process_name": self.script_process_name,
+            "kill_script_after_done": self.kill_script_after_done,
+            "kill_game_after_done": self.kill_game_after_done,
+            "log_file": self.log_file,
             "log_marker": self.log_marker, "fixed_minutes": self.fixed_minutes,
-            "timeout_minutes": self.timeout_minutes, "wait_past": self.wait_past,
+            "timeout_minutes": self.timeout_minutes,
+            "retry_count": self.retry_count,
+            "retry_delay_seconds": self.retry_delay_seconds,
+            "wait_past": self.wait_past,
+            "use_cmd": self.use_cmd,
             "enabled": self.enabled,
             "stop_on_fail": self.stop_on_fail, "close_windows": self.close_windows,
             "post_type": self.post_type, "post_path": self.post_path,
@@ -183,6 +261,18 @@ class ScriptStep:
             return f"{src} 出现「{self.log_marker or '?'}」"
         if self.finish == "fixed":
             return f"等待 {self.fixed_minutes:g} 分钟"
+        if self.finish == "script_closed":
+            names = split_names(self.script_process_name)
+            if names:
+                return "脚本退出（%s）" % "、".join(names)
+            return "脚本进程退出"
+        if self.finish == "game_closed":
+            names = split_names(self.game_process_name)
+            return "游戏退出（%s）" % ("、".join(names) if names else "未填进程名")
+        if self.finish == "game_or_script_closed":
+            names = split_names(self.game_process_name)
+            tail = "游戏退出（%s）或脚本退出" % ("、".join(names) if names else "未填进程名")
+            return tail
         return "进程退出"
 
 
@@ -197,8 +287,20 @@ def automation_cfg(cfg: dict) -> dict:
     a.setdefault("shutdown_delay", 60)
     a.setdefault("schedule_enabled", False)
     a.setdefault("schedule_time", "02:00")
+    a.setdefault("step_delay_seconds", STEP_DELAY_DEFAULT)
     chain_relay.relay_cfg(a)
     return a
+
+
+def step_delay_seconds(cfg: dict) -> float:
+    """每步结束后的等待秒数（0 = 不等待；非法值回退默认）。"""
+    a = cfg.get("automation") if isinstance(cfg, dict) else None
+    raw = a.get("step_delay_seconds", STEP_DELAY_DEFAULT) if isinstance(a, dict) else STEP_DELAY_DEFAULT
+    try:
+        v = float(raw or 0)
+    except (TypeError, ValueError):
+        v = float(STEP_DELAY_DEFAULT)
+    return max(0.0, min(float(STEP_DELAY_MAX), v))
 
 
 def get_chain(cfg: dict, name: str) -> dict | None:
@@ -729,12 +831,16 @@ def split_args(text: str) -> list[str]:
 
 
 def resume_index(st: dict, total: int) -> int:
-    """第一个未完成步的索引；全部完成返回 total。"""
+    """第一个未完成步的索引；全部完成返回 total。
+
+    已成功（done）、超时强制结束并继续（timeout）、已跳过（skipped）都算已处理，
+    续跑时不再重跑。"""
     ss = st.get("step_states")
     if not isinstance(ss, list):
         return 0
+    finished = ("done", "timeout", "skipped")
     for i, s in enumerate(ss[:max(0, total)]):
-        if not isinstance(s, dict) or s.get("status") != "done":
+        if not isinstance(s, dict) or s.get("status") not in finished:
             return i
     return max(0, total)
 
@@ -787,9 +893,9 @@ def windows_by_title(keyword: str) -> list[tuple[int, int, str]]:
     return out
 
 
-def _running_names(names: list[str]) -> set[str]:
-    """在系统进程里找目标名（小写匹配，含 .exe 后缀也按后缀比较）。"""
-    found: set[str] = set()
+def process_table() -> list[tuple[int, int, str]]:
+    """系统进程快照：[(pid, ppid, exe_lower)]；取不到返回 []。"""
+    out: list[tuple[int, int, str]] = []
     try:
         TH32CS_SNAPPROCESS = 0x2
 
@@ -809,26 +915,96 @@ def _running_names(names: list[str]) -> set[str]:
         k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snap:
-            return found
+            return out
         try:
             pe = PEB32()
             pe.dwSize = ctypes.sizeof(PEB32)
             ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
             while ok:
-                exe = (pe.szExeFile or "").lower()
-                for want in names:
-                    if exe == want or exe == want + ".exe":
-                        found.add(want)
+                out.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID),
+                            (pe.szExeFile or "").lower()))
                 ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
         finally:
             k32.CloseHandle(ctypes.c_void_p(snap))
     except Exception:
         pass
+    return out
+
+
+def _running_names(names: list[str]) -> set[str]:
+    """在系统进程里找目标名（小写匹配，含 .exe 后缀也按后缀比较）。"""
+    found: set[str] = set()
+    want_list = [str(n).lower() for n in names if str(n).strip()]
+    if not want_list:
+        return found
+    for _pid, _ppid, exe in process_table():
+        for want in want_list:
+            if exe == want or exe == want + ".exe":
+                found.add(want)
     return found
 
 
+def _safe_pids(pids, table: list[tuple[int, int, str]]) -> list[int]:
+    """剔除本进程及其祖先进程，避免清理脚本/游戏进程时误杀引擎自身。"""
+    parents = {pid: ppid for pid, ppid, _exe in table}
+    protect: set[int] = set()
+    cur = os.getpid()
+    for _ in range(16):
+        if not cur or cur in protect or cur <= 0:
+            break
+        protect.add(cur)
+        cur = parents.get(cur, 0)
+    return [int(p) for p in pids if p and int(p) not in protect]
+
+
+def _descendant_pids(root: int, table: list[tuple[int, int, str]]) -> set[int]:
+    """root 自身 + 全部后代 pid（父进程已退出时子进程仍保留原 ppid，同样能命中）。"""
+    out = {int(root)}
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid, _exe in table:
+            if pid not in out and ppid in out:
+                out.add(pid)
+                changed = True
+    return out
+
+
+def kill_by_names(names) -> list[str]:
+    """按进程名强制结束（taskkill /F /T /IM），绝不结束本进程及其祖先进程。
+
+    返回实际命中并结束的进程名（未在运行的不计入）。"""
+    raw = split_names(names)
+    if not raw:
+        return []
+    table = process_table()
+    killed: list[str] = []
+    for name in raw:
+        nm = os.path.basename(name).lower()
+        exe = nm if nm.endswith(".exe") else nm + ".exe"
+        hit = [pid for pid, _ppid, e in table
+               if (e == nm or e == exe) and pid != os.getpid()]
+        hit = _safe_pids(hit, table)
+        if not hit:
+            continue
+        did = False
+        for pid in hit:
+            try:
+                r = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                   creationflags=CREATE_NO_WINDOW,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=15)
+                if r.returncode == 0:
+                    did = True
+            except Exception:
+                pass
+        if did:
+            killed.append(exe)
+    return killed
+
+
 def kill_tree(pid: int) -> None:
-    if not pid or pid <= 0:
+    if not pid or pid <= 0 or int(pid) == os.getpid():
         return
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
@@ -854,11 +1030,17 @@ class ChainRunner:
     """跑一条链。在调用者的线程里同步执行（GUI 侧放到 QThread）。"""
 
     def __init__(self, chain: dict, cancel: threading.Event, emit=None,
-                 resume: bool = False) -> None:
+                 resume: bool = False, step_delay: float = 0.0,
+                 start_index: int | None = None) -> None:
         self.chain = chain or {}
         self.cancel = cancel
         self._emit = emit or (lambda ev: None)
         self.resume = bool(resume)
+        self.start_index = start_index
+        try:
+            self.step_delay = max(0.0, min(float(STEP_DELAY_MAX), float(step_delay or 0)))
+        except (TypeError, ValueError):
+            self.step_delay = 0.0
 
     def _event(self, **ev) -> None:
         try:
@@ -875,8 +1057,17 @@ class ChainRunner:
         prev = load_state()
         prev_states = prev.get("step_states") if isinstance(prev.get("step_states"), list) else []
         start_idx = 0
-        # 只有显式「从断点继续」(resume=True) 才跳过已完成步；「运行」一律从头开始
-        if self.resume and prev.get("chain") == name and prev_states:
+        manual_start = False
+        if self.start_index is not None and len(steps) > 0:
+            try:
+                si = int(self.start_index)
+            except (TypeError, ValueError):
+                si = 0
+            start_idx = max(0, min(len(steps) - 1, si))
+            manual_start = start_idx > 0
+        # 显式「从本步开始」优先，其次才是「从断点继续」；「运行」一律从头开始
+        if (not manual_start and self.resume and prev.get("chain") == name
+                and prev_states):
             idx = resume_index(prev, len(steps))
             if 0 < idx < len(steps):
                 start_idx = idx
@@ -889,23 +1080,37 @@ class ChainRunner:
         # 续跑时只沿用断点之前的已完成/跳过状态；断点及之后的步骤一律 pending
         st["step_states"] = []
         for i in range(len(steps)):
-            if i < start_idx and i < len(prev_states) and isinstance(prev_states[i], dict):
+            if manual_start and i < start_idx:
+                st["step_states"].append({"status": "skipped",
+                                           "detail": "从第 %d 步开始" % (start_idx + 1)})
+            elif (not manual_start and i < start_idx
+                  and i < len(prev_states) and isinstance(prev_states[i], dict)):
                 old = prev_states[i]
                 st["step_states"].append({"status": old.get("status") or "done",
                                            "detail": old.get("detail") or ""})
             else:
                 st["step_states"].append({"status": "pending", "detail": ""})
-        if start_idx > 0:
+        if manual_start:
+            log.write("===== 开始运行：链「%s」共 %d 步（从第 %d 步开始）====="
+                      % (name, len(steps), start_idx + 1))
+        elif start_idx > 0:
             log.write("===== 恢复运行：链「%s」共 %d 步，从第 %d 步继续 ====="
                       % (name, len(steps), start_idx + 1))
         else:
             log.write("===== 开始运行：链「%s」共 %d 步 =====" % (name, len(steps)))
         save_state(st)
         self._event(kind="chain", status="running", name=name)
+        if manual_start:
+            detail = "从第 %d 步开始" % (start_idx + 1)
+            for j in range(start_idx):
+                self._event(kind="step", index=j, status="skipped", detail=detail)
 
         # 链级「启动前操作」（v1.10.6）：等待到指定时刻后再执行第一步
         pa = chain_relay.pre_action(self.chain)
-        if pa["type"] == "wait_clock" and pa["clock"]:
+        if pa["type"] == "wait_clock" and pa["clock"] and manual_start:
+            log.write("链「%s」从第 %d 步开始，跳过启动前等待（%s）"
+                      % (name, start_idx + 1, chain_relay.pre_action_desc(self.chain)))
+        elif pa["type"] == "wait_clock" and pa["clock"]:
             pre_step = ScriptStep(name="启动前等待", type="wait", args=pa["clock"],
                                   wait_past=pa["past"])
             deadline = wait_step_deadline(pre_step)
@@ -950,7 +1155,18 @@ class ChainRunner:
                       % (i + 1, len(steps), step.name or
                          ("等待" if step.is_wait() else os.path.basename(step.path)),
                          wait_step_desc(step) if step.is_wait() else self._cmd_desc(step)))
-            ok, detail = self._run_step(step, i, len(steps))
+            tries = max(0, int(step.retry_count or 0))
+            attempt = 0
+            while True:
+                ok, detail, timed_out = self._run_step(step, i, len(steps))
+                if ok or self.cancel.is_set() or attempt >= tries:
+                    break
+                attempt += 1
+                log.write("步骤 %d/%d「%s」失败：%s，%d 秒后重试（第 %d/%d 次）"
+                          % (i + 1, len(steps), step.name, detail,
+                             int(step.retry_delay_seconds), attempt, tries), "WARN")
+                if self.cancel.wait(max(0.0, float(step.retry_delay_seconds or 0))):
+                    break
             if self.cancel.is_set() and not ok:
                 # 被主动停止：该步不记失败，保留为待续跑位置（下次从这里继续）
                 cancelled = True
@@ -963,12 +1179,13 @@ class ChainRunner:
                 log.write("步骤 %d/%d「%s」已取消，链中断（可从断点继续）"
                           % (i + 1, len(steps), step.name), "WARN")
                 break
-            ss["status"] = "done" if ok else "failed"
+            step_status = ("timeout" if timed_out else "done") if ok else "failed"
+            ss["status"] = step_status
             ss["detail"] = detail
             save_state(st)
-            self._event(kind="step", index=i, status="done" if ok else "failed",
-                        detail=detail)
-            results.append({"index": i, "name": step.name, "ok": ok, "detail": detail})
+            self._event(kind="step", index=i, status=step_status, detail=detail)
+            results.append({"index": i, "name": step.name, "ok": ok,
+                            "detail": detail, "status": step_status})
             if ok:
                 log.write("步骤 %d/%d「%s」完成：%s" % (i + 1, len(steps), step.name, detail))
                 self._launch_post(step, "步骤 %d/%d" % (i + 1, len(steps)))
@@ -978,6 +1195,14 @@ class ChainRunner:
                           "ERROR")
                 if step.stop_on_fail:
                     log.write("按步骤设置，失败后中断整条链（可从断点继续）", "WARN")
+                    break
+            # 步骤间隔（参考 ScriptChainer：每步结束后 10 秒再开下一步）
+            if self.step_delay > 0 and i < len(steps) - 1:
+                remain = max(0, len(steps) - 1 - i)
+                log.write("等待 %g 秒后开始下一步（剩余 %d 步）" % (self.step_delay, remain))
+                if self.cancel.wait(self.step_delay):
+                    cancelled = True
+                    log.write("步骤间隔期间收到停止请求，链中断（可从断点继续）", "WARN")
                     break
 
         status = "cancelled" if cancelled else ("failed" if failed else "done")
@@ -995,11 +1220,21 @@ class ChainRunner:
 
     # ---- 内部 ----
     def _cmd_desc(self, step: ScriptStep) -> str:
+        """完整启动命令行（含解释器 / 脚本路径 / 参数 / cmd 包装），日志与界面提示用。"""
         try:
-            cmd = self._build_cmd(step)
-            return subprocess.list2cmdline(cmd[:1]) + (" " + step.args if step.args else "")
+            target = self._popen_arg(step)
+            if isinstance(target, str):
+                return target
+            return subprocess.list2cmdline(target)
         except Exception as e:
             return "%s（参数错误：%s）" % (step.path, e)
+
+    def _popen_arg(self, step: ScriptStep):
+        """Popen 的启动目标：普通步骤是参数列表；经 cmd.exe 启动时是 cmd 命令行。"""
+        cmd = self._build_cmd(step)
+        if step.use_cmd and step.type == "exe":
+            return 'cmd.exe /d /s /c "%s"' % subprocess.list2cmdline(cmd)
+        return cmd
 
     def _build_cmd(self, step: ScriptStep) -> list[str]:
         return build_program_cmd(step)
@@ -1035,7 +1270,58 @@ class ChainRunner:
     def _track_names(self, step: ScriptStep) -> list[str]:
         return [n.strip().lower() for n in (step.process_name or "").split(",") if n.strip()]
 
-    def _run_step(self, step: ScriptStep, idx: int, total: int) -> tuple[bool, str]:
+    def _game_names(self, step: ScriptStep) -> list[str]:
+        return [n.lower() for n in split_names(step.game_process_name)]
+
+    def _script_names(self, step: ScriptStep) -> list[str]:
+        return [n.lower() for n in split_names(step.script_process_name)]
+
+    def _script_alive(self, step: ScriptStep, proc, script_names: list[str]) -> bool:
+        """脚本是否仍在运行：启动的进程树、其子进程里的脚本进程，或按名找到的脚本进程。"""
+        if proc is not None:
+            if proc.poll() is None:
+                return True
+            if not script_names:
+                return False
+            table = process_table()
+            desc = _descendant_pids(proc.pid, table)
+            for pid, _ppid, exe in table:
+                if pid == proc.pid or pid not in desc:
+                    continue
+                for w in script_names:
+                    if exe == w or exe == w + ".exe":
+                        return True
+            return False
+        return bool(_running_names(script_names)) if script_names else False
+
+    def _kill_script(self, step: ScriptStep, proc) -> list[str]:
+        """关闭脚本进程：优先杀启动的进程树；启动进程已退出时清理其子进程。"""
+        s_names = self._script_names(step)
+        killed: list[str] = []
+        if proc is not None:
+            if proc.poll() is None:
+                kill_tree(proc.pid)
+                killed.append("PID %d" % proc.pid)
+            if s_names:
+                table = process_table()
+                desc = _descendant_pids(proc.pid, table)
+                want = {w if w.endswith(".exe") else w + ".exe" for w in s_names}
+                hit = {pid for pid, _pp, exe in table
+                       if pid != proc.pid and pid in desc and exe in want}
+                for pid in _safe_pids(sorted(hit), table):
+                    kill_tree(pid)
+                if hit:
+                    killed.append(step.script_process_name or "脚本子进程")
+        elif s_names:
+            killed.extend(kill_by_names(s_names))
+        return killed
+
+    def _kill_game(self, step: ScriptStep) -> list[str]:
+        g = self._game_names(step)
+        return kill_by_names(g) if g else []
+
+    def _run_step(self, step: ScriptStep, idx: int, total: int) -> tuple[bool, str, bool]:
+        """执行一步。返回 (可继续, 说明, 是否超时强制结束)。"""
         label = "步骤 %d/%d「%s」" % (idx + 1, total, step.name or os.path.basename(step.path))
         t0 = time.time()
         timeout = max(0.0, step.timeout_minutes) * 60
@@ -1051,53 +1337,62 @@ class ChainRunner:
                               % (label, (step.args or "").strip()))
                 else:
                     log.write("%s 等待时长/时刻未设置，立即完成" % label, "WARN")
-                return True, "用时 00:00"
+                return True, "用时 00:00", False
             desc = wait_step_desc(step)
             lt = time.localtime(deadline)
             log.write("%s %s，到点 %s"
                       % (label, desc, time.strftime("%H:%M", lt)))
             while True:
                 if self.cancel.wait(1.0):
-                    return False, "已取消（断点已保存，可继续）"
+                    return False, "已取消（断点已保存，可继续）", False
                 now = time.time()
                 if now >= deadline:
                     log.write("%s 已到点，判定完成" % label)
                     return True, "用时 %02d:%02d" % (int(now - t0) // 60,
-                                                    int(now - t0) % 60)
+                                                    int(now - t0) % 60), False
                 if timeout > 0 and now - t0 > timeout:
                     log.write("%s 超过时限 %.0f 分钟，强制结束本步"
                               % (label, timeout / 60), "WARN")
-                    return False, "超时（%.0f 分钟）" % (timeout / 60)
+                    return False, "超时（%.0f 分钟）" % (timeout / 60), False
 
         proc = None
         names = self._track_names(step)
+        game_names = self._game_names(step)
+        script_names = self._script_names(step)
         try:
-            cmd = self._build_cmd(step)
             wd = self._workdir(step)
-            if step.type == "exe" and step.path.strip().lower().endswith(".lnk"):
-                if not names:
+            is_lnk = (step.type == "exe"
+                      and step.path.strip().lower().endswith(".lnk"))
+            if is_lnk and not step.use_cmd:
+                if not (names or script_names or game_names):
                     log.write("%s 快捷方式启动时必须在步骤里填写「进程名」才能判定结束"
                               % label, "ERROR")
-                    return False, "快捷方式启动缺少进程名"
+                    return False, "快捷方式启动缺少进程名", False
                 os.startfile(step.path.strip())     # 快捷方式：按进程名跟踪
                 log.write("%s 通过快捷方式启动（按进程名跟踪：%s）"
-                          % (label, ", ".join(names) or "未配置"))
+                          % (label, ", ".join(script_names or names or game_names)))
             else:
                 popen_kw = {}
                 if step.finish == "log" and not step.log_file:
                     popen_kw["stdout"] = subprocess.PIPE
-                proc = subprocess.Popen(cmd, cwd=wd or None,
+                    popen_kw["stderr"] = subprocess.STDOUT
+                elif step.type in ("python", "bat") or (step.use_cmd and step.type == "exe"):
+                    # Python / 批处理 / 经 cmd 启动的步骤收集输出，报错能直接进日志
+                    popen_kw["stdout"] = subprocess.PIPE
+                    popen_kw["stderr"] = subprocess.STDOUT
+                proc = subprocess.Popen(self._popen_arg(step), cwd=wd or None,
                                         creationflags=CREATE_NO_WINDOW,
                                         **popen_kw)
-                log.write("%s 启动 PID=%d" % (label, proc.pid))
+                log.write("%s 启动 PID=%d%s" % (label, proc.pid,
+                                                "（经 cmd.exe）" if step.use_cmd and step.type == "exe" else ""))
         except Exception as e:
             log.write("%s 启动失败：%s" % (label, e), "ERROR")
-            return False, "启动失败：%s" % e
+            return False, "启动失败：%s" % e, False
 
-        # stdout 采集（仅 log 判定且未指定外部日志文件时）
+        # stdout 采集（log 判定未指定外部日志文件时；python / bat 步骤也采集输出）
         lines: list[str] = []
         reader = None
-        if step.finish == "log" and not step.log_file and proc is not None:
+        if proc is not None and proc.stdout is not None:
             try:
                 reader = threading.Thread(target=self._drain, args=(proc, lines),
                                           daemon=True)
@@ -1107,6 +1402,8 @@ class ChainRunner:
 
         seen_proc = False
         seen_win = False
+        seen_game = False
+        seen_script = proc is not None     # Popen 成功即视为脚本出现过
         grace_warned = False
         last_progress_log = 0.0
 
@@ -1140,7 +1437,53 @@ class ChainRunner:
                 elif step.log_marker in "\n".join(lines):
                     log.write("%s 输出出现标记「%s」，判定完成" % (label, step.log_marker))
                     break
-            else:  # exit
+            elif step.finish == "script_closed":
+                script_alive = self._script_alive(step, proc, script_names)
+                if script_alive:
+                    seen_script = True
+                if seen_script and not script_alive:
+                    log.write("%s 脚本进程已退出，判定完成" % label)
+                    break
+            elif step.finish == "game_closed":
+                if game_names:
+                    game_running = bool(_running_names(game_names))
+                    if game_running:
+                        seen_game = True
+                    if (seen_game and not game_running
+                            and time.time() - t0 >= GAME_DWELL_SECONDS):
+                        log.write("%s 游戏进程已退出（%s），判定完成"
+                                  % (label, step.game_process_name))
+                        break
+                    if (proc is not None and not seen_game
+                            and time.time() - t0 >= GAME_DWELL_SECONDS
+                            and not self._script_alive(step, proc, script_names)):
+                        log.write("%s 未发现游戏进程 %s 且脚本已退出，判定完成"
+                                  % (label, step.game_process_name))
+                        break
+                else:
+                    # 未填游戏进程名：退回按启动的脚本进程退出
+                    if proc is not None and proc.poll() is not None:
+                        log.write("%s 进程退出，判定完成" % label)
+                        break
+                    if proc is None and not self._script_alive(step, proc, script_names):
+                        log.write("%s 脚本进程已退出，判定完成" % label)
+                        break
+            elif step.finish == "game_or_script_closed":
+                game_running = bool(_running_names(game_names)) if game_names else False
+                script_alive = self._script_alive(step, proc, script_names)
+                if game_running:
+                    seen_game = True
+                if script_alive:
+                    seen_script = True
+                if (game_names and seen_game and not game_running
+                        and time.time() - t0 >= GAME_DWELL_SECONDS):
+                    log.write("%s 游戏进程已退出（%s），判定完成"
+                              % (label, step.game_process_name))
+                    break
+                if seen_script and not script_alive:
+                    log.write("%s 脚本进程已退出，判定完成" % label)
+                    break
+            else:  # exit（旧模式：返回码非 0 视为失败）
                 if names:
                     running = _running_names(names)
                     if running:
@@ -1158,13 +1501,14 @@ class ChainRunner:
                     if rc == 0:
                         break
                     self._cleanup(step, proc)
-                    return False, "返回码 %d（非 0 视为失败）" % rc
+                    return False, "返回码 %d（非 0 视为失败）" % rc, False
 
             elapsed = time.time() - t0
             if timeout > 0 and elapsed > timeout:
-                log.write("%s 超过时限 %.0f 分钟，强制结束本步" % (label, timeout / 60), "WARN")
-                self._cleanup(step, proc)
-                return False, "超时（%.0f 分钟）" % (timeout / 60)
+                log.write("%s 超过时限 %.0f 分钟，强制结束本步并继续下一步"
+                          % (label, timeout / 60), "WARN")
+                self._cleanup_all(step, proc)
+                return True, "超时（%.0f 分钟）已强制结束并继续" % (timeout / 60), True
             if elapsed - last_progress_log >= 300:
                 last_progress_log = elapsed
                 log.write("%s 仍在运行，已等待 %.0f 分钟" % (label, elapsed / 60))
@@ -1174,16 +1518,24 @@ class ChainRunner:
 
         if cancel_waited:
             log.write("%s 收到停止请求，结束进程并保留断点" % label, "WARN")
-            self._cleanup(step, proc)
-            return False, "已取消（断点已保存，可继续）"
+            self._cleanup_all(step, proc)
+            return False, "已取消（断点已保存，可继续）", False
 
-        # 只有勾选「完成后清理残留窗口/进程」才强杀仍在跑的目标；否则判定完成即结束
-        # （log 标记 / window 关闭 / 固定时长 之后进程可能还要继续在后台工作）
+        # 旧版「完成后清理残留窗口/进程」（兼容保留）
         if step.close_windows:
             self._cleanup(step, proc)
             log.write("%s 已清理残留窗口/进程" % label)
+        # 参考 ScriptChainer：按开关关闭脚本进程 / 游戏进程
+        if step.kill_script_after_done:
+            killed = self._kill_script(step, proc)
+            log.write("%s 已关闭脚本进程%s"
+                      % (label, "：" + "、".join(killed) if killed else "（已不在运行）"))
+        if step.kill_game_after_done:
+            killed = self._kill_game(step)
+            log.write("%s 已关闭游戏进程%s"
+                      % (label, "：" + "、".join(killed) if killed else "（已不在运行）"))
         return True, "用时 %02d:%02d" % (int(time.time() - t0) // 60,
-                                        int(time.time() - t0) % 60)
+                                        int(time.time() - t0) % 60), False
 
     def _alive(self, step: ScriptStep, proc, names: list[str]) -> bool:
         if proc is not None and proc.poll() is None:
@@ -1229,6 +1581,7 @@ class ChainRunner:
         return False
 
     def _cleanup(self, step: ScriptStep, proc) -> None:
+        """旧版 close_windows 清理（兼容保留）：结束启动进程与按进程名跟踪的目标。"""
         if proc is not None and proc.poll() is None:
             kill_tree(proc.pid)
         if step.finish == "window" and step.window_keyword:
@@ -1241,6 +1594,22 @@ class ChainRunner:
                                timeout=15)
             except Exception:
                 pass
+
+    def _cleanup_all(self, step: ScriptStep, proc) -> None:
+        """超时强制结束 / 用户停止：清理启动进程、脚本子进程与游戏进程。"""
+        if step.finish == "window" and step.window_keyword:
+            close_windows_by_title(step.window_keyword)
+        if proc is not None:
+            if proc.poll() is None:
+                kill_tree(proc.pid)
+            else:
+                self._kill_script(step, proc)   # 启动进程已退出：清理残留子进程
+        elif self._script_names(step):
+            kill_by_names(self._script_names(step))
+        if self._track_names(step):
+            kill_by_names(self._track_names(step))
+        if self._game_names(step):
+            kill_by_names(self._game_names(step))
 
     def _post_action(self) -> None:
         pass  # 完成后动作由 GUI 侧按配置执行（关机/睡眠需要用户可取消的宽限）
@@ -1301,7 +1670,8 @@ def main(argv: list[str]) -> int:
         return 2
     cancel = threading.Event()
     log.set_sink(print)
-    runner = ChainRunner(chain, cancel, resume=args.resume)
+    runner = ChainRunner(chain, cancel, resume=args.resume,
+                         step_delay=step_delay_seconds(cfg))
     summary = runner.run()
     print("结束：%s" % summary["status"])
     if summary["status"] == "done":

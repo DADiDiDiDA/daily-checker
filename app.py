@@ -200,10 +200,13 @@ class AutomationWorker(QThread):
     event = Signal(object)
     done = Signal(object)
 
-    def __init__(self, chain: dict, resume: bool = False):
+    def __init__(self, chain: dict, resume: bool = False, step_delay: float = 0.0,
+                 start_index: int | None = None):
         super().__init__()
         self.chain = chain
         self.resume = bool(resume)
+        self.step_delay = float(step_delay or 0.0)
+        self.start_index = start_index
         self.cancel = threading.Event()
 
     def run(self):
@@ -217,7 +220,8 @@ class AutomationWorker(QThread):
             runner = automation.ChainRunner(
                 self.chain, self.cancel,
                 emit=lambda ev: self.event.emit(ev),
-                resume=self.resume)
+                resume=self.resume, step_delay=self.step_delay,
+                start_index=self.start_index)
             summary = runner.run()
         except Exception as e:
             automation.log.write("运行器异常：%s" % e, "ERROR")
@@ -713,6 +717,8 @@ class MainWindow(QWidget):
         self.page_auto.config_changed.connect(self._save_cfg)
         self.page_auto.run_requested.connect(lambda: self.start_automation(False))
         self.page_auto.resume_requested.connect(lambda: self.start_automation(True))
+        self.page_auto.run_from_requested.connect(
+            lambda idx: self.start_automation(False, start_index=idx))
         self.page_auto.stop_requested.connect(self.stop_automation)
         self.page_auto.toast_msg.connect(
             lambda t: self.toast.show_text(t))
@@ -1066,16 +1072,19 @@ class MainWindow(QWidget):
             automation.log.write("定时触发异常：%s" % e, "ERROR")
 
     # ---------- 自动化脚本链 ----------
-    def start_automation(self, resume: bool = False, auto: bool = False) -> None:
+    def start_automation(self, resume: bool = False, auto: bool = False,
+                         start_index: int | None = None) -> None:
         if auto:
             # 定时触发固定跑第一条链（不跟随用户在页面上选中的链，重启后行为一致）
             self.page_auto._current_index = 0
+            start_index = None
         chain = self.page_auto.current_chain()
         self.start_automation_by_name(str(chain.get("name") or "") if chain else "",
-                                      resume=resume, auto=auto)
+                                      resume=resume, auto=auto, start_index=start_index)
 
     def start_automation_by_name(self, name: str, resume: bool = False,
-                                 auto: bool = False) -> None:
+                                 auto: bool = False,
+                                 start_index: int | None = None) -> None:
         """按链名启动（手动 / 定时 / 计划任务 / 接力共用）。"""
         if self.auto_worker is not None and self.auto_worker.isRunning():
             self.toast.show_text("自动化正在运行中", ok=False)
@@ -1100,7 +1109,14 @@ class MainWindow(QWidget):
             else:
                 automation.log.write("触发跳过：链「%s」还没有步骤" % (chain.get("name") or ""), "WARN")
             return
-        if resume:
+        if start_index is not None:
+            # 「从本步开始运行」：跳过前面步骤，不沿用断点
+            try:
+                start_index = max(0, min(len(steps) - 1, int(start_index)))
+            except (TypeError, ValueError):
+                start_index = 0
+            resume = False
+        elif resume:
             st = automation.load_state()
             if st.get("chain") != chain.get("name"):
                 self.toast.show_text("没有这条链的断点记录，将从头运行", ok=False)
@@ -1111,9 +1127,13 @@ class MainWindow(QWidget):
         if not auto:
             self._on_nav("chains")
         self.page_auto.set_running(True)
-        self.page_auto.set_status(
-            "正在运行：%s%s" % (chain.get("name"), "（从断点继续）" if resume else ""))
-        self.auto_worker = AutomationWorker(chain, resume=resume)
+        tail = "（从断点继续）" if resume else (
+            "（从第 %d 步开始）" % (start_index + 1) if start_index else "")
+        self.page_auto.set_status("正在运行：%s%s" % (chain.get("name"), tail))
+        self.auto_worker = AutomationWorker(
+            chain, resume=resume,
+            step_delay=automation.step_delay_seconds(self.cfg),
+            start_index=start_index)
         self.auto_worker.event.connect(self._on_auto_event)
         self.auto_worker.done.connect(self._on_auto_done)
         self.auto_worker.start()
