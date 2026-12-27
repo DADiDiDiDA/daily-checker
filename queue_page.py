@@ -1067,7 +1067,7 @@ class QueueItemCard(Card):
 
         btn_up = _mini_btn(GLYPH["chevron_up"], "上移")
         btn_down = _mini_btn(GLYPH["chevron_down"], "下移")
-        btn_edit = _mini_btn(GLYPH["save"], "编辑")
+        btn_edit = _mini_btn(GLYPH["edit"], "编辑")
         btn_del = _mini_btn(GLYPH["close"], "删除", danger=True)
         btn_up.setEnabled(index > 0)
         btn_down.setEnabled(index < total - 1)

@@ -365,9 +365,23 @@ class AutomationSettingsDialog(ThemedDialog):
     """定时触发 + 完成后动作（写回 config.json 的 automation 段）。"""
 
     def __init__(self, parent, cfg: dict):
-        super().__init__(parent, "定时与完成后动作", 540)
+        super().__init__(parent, "自动化设置（定时 / 接力 / 通知）", 600)
         self.cfg = cfg
         a = automation.automation_cfg(cfg)
+
+        # 卡片内容放进滚动区：配置项变多后仍适配 768/860 高的屏幕，底部按钮固定可见
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setMinimumHeight(560)
+        self._scroll.setMaximumHeight(620)
+        self._scroll_wrap = QWidget()
+        self._form = QVBoxLayout(self._scroll_wrap)
+        self._form.setContentsMargins(0, 0, 6, 0)
+        self._form.setSpacing(8)
+        self._scroll.setWidget(self._scroll_wrap)
+        self.body.addWidget(self._scroll)
 
         # ---- 分组一：定时触发与完成后动作 ----
         sched_card = _SectionCard("定时触发与完成后动作", "timer",
@@ -425,7 +439,7 @@ class AutomationSettingsDialog(ThemedDialog):
                               10, "text_muted"))
         irow.addStretch(1)
         sched_card.lay.addLayout(irow)
-        self.body.addWidget(sched_card)
+        self._form.addWidget(sched_card)
 
         # ---- 分组一·补：重启后接力（v1.10.6）----
         r = chain_relay.relay_cfg(cfg)
@@ -447,10 +461,11 @@ class AutomationSettingsDialog(ThemedDialog):
         relay_card.lay.addWidget(_label(
             "各链在「本链设置」里配置结束后操作；重启后由开机自启检测标记并弹倒计时窗。",
             10, "text_muted", wrap=True))
-        self.body.addWidget(relay_card)
+        self._form.addWidget(relay_card)
 
-        # ---- 分组二：自动化通知（v1.10.1）：独立钉钉配置 ----
-        notify_card = _SectionCard("自动化通知", "notify", "独立于日常检查", pad=14)
+        # ---- 分组二：自动化通知（v1.10.1；v1.10.23 每步 + 汇总、队列 + 脚本链）----
+        notify_card = _SectionCard("自动化通知", "notify",
+                                   "每步完成 + 整轮结束", pad=14)
         nf = automation.notify_cfg(cfg)
 
         nrow = QHBoxLayout()
@@ -458,7 +473,7 @@ class AutomationSettingsDialog(ThemedDialog):
         self.sw_notify = ToggleSwitch(bool(nf.get("enabled", False)))
         self.sw_notify.toggled.connect(self._sync_notify)
         nrow.addWidget(self.sw_notify)
-        nrow.addWidget(_label("链跑完后发一条通知", 12))
+        nrow.addWidget(_label("每步完成与整轮结束都通知（钉钉每步，系统通知仅汇总）", 12))
         nrow.addStretch(1)
         notify_card.lay.addLayout(nrow)
 
@@ -468,20 +483,30 @@ class AutomationSettingsDialog(ThemedDialog):
         self.combo_timing = ThemedCombo(
             [("always", "成功失败都发"), ("done", "仅成功时"),
              ("failed", "仅失败/停止时")],
-            str(nf.get("timing") or "always"), 150)
+            str(nf.get("timing") or "always"), 146)
         crow2.addWidget(self.combo_timing)
+        crow2.addSpacing(10)
+        crow2.addWidget(_label("钉钉配置", 11, "text_muted"))
+        self.combo_ding_src = ThemedCombo(
+            [("daily", "沿用日常检查的钉钉"), ("custom", "单独配置一套")],
+            str(nf.get("dingtalk_source") or "daily"), 168)
+        self.combo_ding_src.changed.connect(self._sync_notify)
+        crow2.addWidget(self.combo_ding_src)
         crow2.addStretch(1)
         notify_card.lay.addLayout(crow2)
 
+        self.lbl_ding_state = _label("", 10, "text_muted", wrap=True)
+        notify_card.lay.addWidget(self.lbl_ding_state)
+
         self.ed_webhook = _line_edit("https://oapi.dingtalk.com/robot/send?access_token=…",
                                      str(nf.get("webhook") or ""))
-        wf, _ = _field("钉钉 Webhook", self.ed_webhook)
-        notify_card.lay.addWidget(wf)
+        self._webhook_holder, _ = _field("钉钉 Webhook（单独配置）", self.ed_webhook)
+        notify_card.lay.addWidget(self._webhook_holder)
 
         self.ed_secret = _line_edit("SEC 开头的密钥，没开加签留空",
                                     str(nf.get("secret") or ""))
-        sf, _ = _field("加签密钥（机器人开了「加签」才填）", self.ed_secret)
-        notify_card.lay.addWidget(sf)
+        self._secret_holder, _ = _field("加签密钥（机器人开了「加签」才填）", self.ed_secret)
+        notify_card.lay.addWidget(self._secret_holder)
 
         brow = QHBoxLayout()
         brow.setSpacing(8)
@@ -496,25 +521,46 @@ class AutomationSettingsDialog(ThemedDialog):
         wrow = QHBoxLayout()
         wrow.setSpacing(10)
         wrow.addWidget(self.sw_win_toast)
-        wrow.addWidget(_label("同时弹 Windows 系统通知（托盘气泡）", 11, "text_muted"))
+        wrow.addWidget(_label("整轮结束弹 Windows 系统通知（托盘气泡；每步不弹）",
+                              11, "text_muted"))
         wrow.addStretch(1)
         notify_card.lay.addLayout(wrow)
 
-        self.ed_template = QPlainTextEdit(automation.notify_cfg(cfg).get("template") or "")
-        self.ed_template.setFixedHeight(86)
-        self.ed_template.setProperty("_auto_ui", "log_box")
-        tf = QFont("Microsoft YaHei UI")
-        tf.setPixelSize(11)
-        self.ed_template.setFont(tf)
-        tp = THEME.p
-        self.ed_template.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(tp.text,0.05)};"
-            f"border:1px solid {rgba(tp.border,0.12)};"
-            f"border-radius:10px;color:{tp.text};padding:8px;}}")
-        tf2, _ = _field("正文模板（可用变量：%s；结果详情为每步一行）"
-                        % " ".join(automation.NOTIFY_VARS), self.ed_template)
-        notify_card.lay.addWidget(tf2)
-        self.body.addWidget(notify_card)
+        def _tpl_edit(text: str) -> QPlainTextEdit:
+            ed = QPlainTextEdit(text)
+            ed.setFixedHeight(74)
+            ed.setProperty("_auto_ui", "log_box")
+            tf = QFont("Microsoft YaHei UI")
+            tf.setPixelSize(11)
+            ed.setFont(tf)
+            tp = THEME.p
+            ed.setStyleSheet(
+                f"QPlainTextEdit{{background:{rgba(tp.text,0.05)};"
+                f"border:1px solid {rgba(tp.border,0.12)};"
+                f"border-radius:10px;color:{tp.text};padding:8px;}}")
+            return ed
+
+        trow = QHBoxLayout()
+        trow.setSpacing(10)
+        col_a = QVBoxLayout()
+        col_a.setSpacing(4)
+        col_a.addWidget(_label("汇总模板（整轮结束）", 11, "text_muted"))
+        self.ed_template = _tpl_edit(nf.get("template") or "")
+        col_a.addWidget(self.ed_template)
+        trow.addLayout(col_a, 1)
+        col_b = QVBoxLayout()
+        col_b.setSpacing(4)
+        col_b.addWidget(_label("单步模板（每步完成）", 11, "text_muted"))
+        self.ed_step_template = _tpl_edit(nf.get("step_template") or "")
+        col_b.addWidget(self.ed_step_template)
+        trow.addLayout(col_b, 1)
+        notify_card.lay.addLayout(trow)
+        notify_card.lay.addWidget(_label(
+            "汇总变量：%s（{结果详情} 每步/每任务一行）\n单步变量：%s"
+            % (" ".join(automation.NOTIFY_VARS), " ".join(automation.NOTIFY_STEP_VARS)),
+            10, "text_muted", wrap=True))
+        # 通知紧跟在定时设置后，打开弹窗即可看到；重启接力放最后（较少调整）
+        self._form.insertWidget(1, notify_card)
 
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
@@ -523,13 +569,50 @@ class AutomationSettingsDialog(ThemedDialog):
 
     def _sync_notify(self) -> None:
         on = self.sw_notify.isChecked()
-        for w in (self.combo_timing, self.ed_webhook, self.ed_secret,
-                  self.btn_notify_test, self.sw_win_toast, self.ed_template):
+        src = self.combo_ding_src.value()
+        for w in (self.combo_timing, self.combo_ding_src, self.btn_notify_test,
+                  self.sw_win_toast, self.ed_template, self.ed_step_template):
             w.setEnabled(on)
+        custom = (src == "custom")
+        self.ed_webhook.setEnabled(on and custom)
+        self.ed_secret.setEnabled(on and custom)
+        self._webhook_holder.setVisible(custom)
+        self._secret_holder.setVisible(custom)
+        if custom:
+            text = "使用下方单独填写的钉钉 Webhook / 加签密钥，不影响日常检查的通知配置。"
+            self.lbl_ding_state.setProperty("_fg_key", "text_muted")
+            tint(self.lbl_ding_state, THEME.p.text_muted)
+        else:
+            ding = self.cfg.get("dingtalk") if isinstance(self.cfg.get("dingtalk"), dict) else {}
+            webhook = str((ding or {}).get("webhook") or "").strip()
+            secret = str((ding or {}).get("secret") or "").strip()
+            if webhook:
+                text = ("沿用日常检查的钉钉：已配置 Webhook%s；改配置请到「设置 → 通知」。"
+                        % ("（含加签）" if secret else ""))
+                self.lbl_ding_state.setProperty("_fg_key", "text_muted")
+                tint(self.lbl_ding_state, THEME.p.text_muted)
+            else:
+                text = ("沿用日常检查的钉钉：尚未填写 Webhook；请到「设置 → 通知」填写，"
+                        "或切换为「单独配置一套」。")
+                self.lbl_ding_state.setProperty("_fg_key", "danger")
+                tint(self.lbl_ding_state, THEME.p.danger)
+        self.lbl_ding_state.setText(text)
 
     def _test_notify(self) -> None:
-        """用当前对话框里填的 webhook 发一条测试（不经过 MainWindow）。"""
-        webhook = self.ed_webhook.text().strip()
+        """用当前选择的钉钉配置发一条测试（日常检查配置 或 单独 Webhook）。"""
+        src = self.combo_ding_src.value()
+        if src == "daily":
+            ding = self.cfg.get("dingtalk") if isinstance(self.cfg.get("dingtalk"), dict) else {}
+            webhook = str((ding or {}).get("webhook") or "").strip()
+            secret = str((ding or {}).get("secret") or "").strip()
+            if not webhook:
+                self.lbl_test.setProperty("_fg_key", "danger")
+                tint(self.lbl_test, THEME.p.danger)
+                self.lbl_test.setText("日常检查的钉钉尚未填写 Webhook（可到「设置 → 通知」配置，或切换为单独配置）")
+                return
+        else:
+            webhook = self.ed_webhook.text().strip()
+            secret = self.ed_secret.text().strip()
         if not webhook.lower().startswith("https://"):
             self.lbl_test.setProperty("_fg_key", "danger")
             tint(self.lbl_test, THEME.p.danger)
@@ -538,7 +621,7 @@ class AutomationSettingsDialog(ThemedDialog):
         self.lbl_test.setProperty("_fg_key", "text_muted")
         tint(self.lbl_test, THEME.p.text_muted)
         self.lbl_test.setText("正在发送测试…")
-        cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": self.ed_secret.text().strip(),
+        cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": secret,
                                 "enabled": True}}
         self.btn_notify_test.setEnabled(False)
 
@@ -571,11 +654,14 @@ class AutomationSettingsDialog(ThemedDialog):
         nf = automation.notify_cfg(self.cfg)
         nf["enabled"] = bool(self.sw_notify.isChecked())
         nf["timing"] = self.combo_timing.value()
+        nf["dingtalk_source"] = self.combo_ding_src.value()
         nf["webhook"] = self.ed_webhook.text().strip()
         nf["secret"] = self.ed_secret.text().strip()
         nf["windows_toast"] = bool(self.sw_win_toast.isChecked())
         tpl = self.ed_template.toPlainText().strip()
         nf["template"] = tpl or automation.DEFAULT_NOTIFY_TEMPLATE
+        stpl = self.ed_step_template.toPlainText().strip()
+        nf["step_template"] = stpl or automation.DEFAULT_STEP_NOTIFY_TEMPLATE
         super().accept()
 
 
@@ -2181,7 +2267,7 @@ class AutomationPage(QWidget):
         self.btn_chain_settings = _btn("本链设置", ghost=True)
         self.btn_chain_settings.clicked.connect(self._open_chain_settings)
         irow.addWidget(self.btn_chain_settings)
-        self.btn_sched = _btn("定时与完成后动作", ghost=True)
+        self.btn_sched = _btn("定时与通知", ghost=True)
         self.btn_sched.clicked.connect(self._open_sched)
         irow.addWidget(self.btn_sched)
         info_card.lay.addLayout(irow)

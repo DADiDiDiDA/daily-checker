@@ -941,17 +941,14 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
              or (prog or {}).get("path", "")},
             ist, settings, now)
         extra_retry = False
+        candidate_extra = False
         if not ok:
-            # 日志检查未完成 + 本周期已失败过 → 再跑一次（每天一次；再失败不管了）
-            if (check_failed and reason.startswith("本周期已执行过")
-                    and ist.get("extra_retry_date") != today):
-                ok = True
-                extra_retry = True
-                reason = "日志检查未完成 · 补跑一次"
-                if st_owned:
-                    set_item_state(st, iid, extra_retry_date=today)
-                    state_dirty = True
-            if not ok:
+            # 日志检查未完成 + 本周期已失败过 → 可再跑一次（每天一次）；
+            # 先记为候选，等确认通过标签筛选、真的进入本次执行列表后再消耗当天资格
+            candidate_extra = bool(
+                check_failed and reason.startswith("本周期已执行过")
+                and ist.get("extra_retry_date") != today)
+            if not candidate_extra:
                 skipped.append({"item_id": iid, "name": it.get("name", ""),
                                 "reason": reason, "executable": False})
                 continue
@@ -959,6 +956,12 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             skipped.append({"item_id": iid, "name": it.get("name", ""),
                             "reason": "不满足标签筛选", "executable": True})
             continue
+        if candidate_extra:
+            extra_retry = True
+            reason = "日志检查未完成 · 补跑一次"
+            if st_owned:
+                set_item_state(st, iid, extra_retry_date=today)
+                state_dirty = True
         # 引用任务：path/args/type 以程序库当前值为准（实时同步）
         e_path = (prog or {}).get("path") or it.get("path") or ""
         e_args = (prog or {}).get("args") if prog is not None else (it.get("args") or "")

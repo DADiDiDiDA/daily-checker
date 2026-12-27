@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
 
 import chain_relay
 import core
@@ -758,17 +758,53 @@ def detect_args_for(path: str) -> str:
     return ""
 
 
-# ---------------------------------------------------------------- 自动化通知（v1.10.1）
+# ---------------------------------------------------------------- 自动化通知（v1.10.1 / v1.10.23）
 
 NOTIFY_TIMINGS = ("always", "done", "failed")   # 都发 / 仅成功 / 仅失败
+NOTIFY_DING_SOURCES = ("daily", "custom")       # 沿用日常检查 / 单独一套钉钉配置
 
-DEFAULT_NOTIFY_TEMPLATE = (
+OLD_DEFAULT_NOTIFY_TEMPLATE = (
     "【自动化】{链名} · {状态}\n"
     "总用时 {总用时}，{日期} {时间}\n"
     "{结果详情}")
 
+DEFAULT_NOTIFY_TEMPLATE = (
+    "【{来源}】{名称} · {状态}\n"
+    "开始 {开始时间} · 结束 {结束时间}（总用时 {总用时}）\n"
+    "{结果详情}")
+
+DEFAULT_STEP_NOTIFY_TEMPLATE = (
+    "【{来源}】{名称}\n"
+    "{步骤}：{状态} · {日期} {时间}（用时 {用时}）\n"
+    "{说明}")
+
 # 模板变量占位符说明（自动化设置对话框里展示）
-NOTIFY_VARS = ("{链名}", "{总用时}", "{状态}", "{结果详情}", "{日期}", "{时间}")
+NOTIFY_VARS = ("{来源}", "{名称}", "{链名}", "{状态}", "{开始时间}", "{结束时间}",
+               "{总用时}", "{结果详情}", "{日期}", "{时间}")
+NOTIFY_STEP_VARS = ("{来源}", "{名称}", "{步骤}", "{步骤名}", "{序号}", "{状态}",
+                    "{用时}", "{尝试次数}", "{说明}", "{日期}", "{时间}")
+
+_STATUS_TEXT = {
+    "done": "成功", "failed": "失败", "timeout": "超时",
+    "cancelled": "已停止", "stopped": "已停止", "pending": "待续跑",
+    "skipped": "已跳过",
+}
+_STATUS_MARK = {"done": "✓", "failed": "✗", "timeout": "⏱", "pending": "·", "skipped": "·"}
+
+
+def _notify_ts_text(ts: float) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except Exception:
+        return "—"
+
+
+def _notify_elapsed_text(sec) -> str:
+    try:
+        total = max(0, int(round(float(sec))))
+    except (TypeError, ValueError):
+        return "—"
+    return "%02d:%02d" % (total // 60, total % 60)
 
 
 def notify_cfg(cfg: dict) -> dict:
@@ -782,58 +818,255 @@ def notify_cfg(cfg: dict) -> dict:
     n.setdefault("timing", "always")
     if n["timing"] not in NOTIFY_TIMINGS:
         n["timing"] = "always"
+    # 未显式选择钉钉来源时：已有单独 Webhook 的沿用单独配置（兼容旧配置），
+    # 否则默认沿用日常检查的钉钉配置（v1.10.23）
+    if n.get("dingtalk_source") not in NOTIFY_DING_SOURCES:
+        n["dingtalk_source"] = ("custom" if str(n.get("webhook") or "").strip()
+                                else "daily")
     n.setdefault("webhook", "")
     n.setdefault("secret", "")
     n.setdefault("windows_toast", False)
     tpl = n.get("template")
     if not isinstance(tpl, str) or not tpl.strip():
         n["template"] = DEFAULT_NOTIFY_TEMPLATE
+    stpl = n.get("step_template")
+    if not isinstance(stpl, str) or not stpl.strip():
+        n["step_template"] = DEFAULT_STEP_NOTIFY_TEMPLATE
     return n
 
 
-def render_notify_text(cfg: dict, chain_name: str, status: str,
-                       elapsed_sec: float, results: list) -> str:
-    """按模板渲染自动化通知正文。
+def notify_dingtalk_creds(cfg: dict, nf: Optional[dict] = None) -> Tuple[str, str, str]:
+    """自动化通知实际使用的钉钉凭据 (webhook, secret, 来源)。"""
+    n = notify_cfg(cfg) if nf is None else nf
+    source = str(n.get("dingtalk_source") or "daily")
+    if source == "daily":
+        d = cfg.get("dingtalk") if isinstance(cfg, dict) else None
+        d = d if isinstance(d, dict) else {}
+        return (str(d.get("webhook") or "").strip(),
+                str(d.get("secret") or "").strip(), "daily")
+    return (str(n.get("webhook") or "").strip(),
+            str(n.get("secret") or "").strip(), "custom")
 
-    results 为 ChainRunner.run() 的 results（[{index, name, ok, detail}...]，
-    detail 里可能带「用时 MM:SS」）。未知占位符原样保留；变量缺失填 "—"。"""
-    n = notify_cfg(cfg)
-    status_txt = {"done": "成功", "cancelled": "已停止"}.get(status, "失败")
+
+def notify_timing_allows(nf: dict, status: str) -> bool:
+    """通知时机过滤：always 全发 / done 仅成功 / failed 仅失败与停止。"""
+    timing = str((nf or {}).get("timing") or "always")
+    if timing == "done":
+        return status == "done"
+    if timing == "failed":
+        return status != "done"
+    return True
+
+
+def _chain_result_lines(results: list) -> List[str]:
     lines = []
     for r in (results or []):
-        mark = "✓" if r.get("ok") else "✗"
-        name = str(r.get("name") or "步骤 %d" % ((r.get("index") or 0) + 1))
+        if not isinstance(r, dict):
+            continue
+        ok = bool(r.get("ok"))
+        status = str(r.get("status") or ("done" if ok else "failed"))
+        mark = _STATUS_MARK.get(status, "✓" if ok else "✗")
+        name = str(r.get("name") or "步骤 %d" % (int(r.get("index") or 0) + 1))
         detail = str(r.get("detail") or "")
+        elapsed = r.get("elapsed")
         # detail 形如「用时 02:03」或「返回码 2（非 0 视为失败）」：用时单独摘出来
         m = re.search(r"用时\s*(\d+):(\d+)", detail)
-        row = "%s %s" % (mark, name)
         if m:
-            row += "（%s:%s）" % (m.group(1), m.group(2))
+            if elapsed is None:
+                elapsed = int(m.group(1)) * 60 + int(m.group(2))
             detail = re.sub(r"用时\s*\d+:\d+", "", detail).strip(" ：:")
-        elif r.get("elapsed") is not None:
-            el = int(r.get("elapsed") or 0)
-            row += "（%02d:%02d）" % (el // 60, el % 60)
-        if not r.get("ok") and detail:
+        row = "%s %s" % (mark, name)
+        if elapsed is not None:
+            row += "（%s）" % _notify_elapsed_text(elapsed)
+        if not ok and detail:
             row += "：" + detail
         lines.append(row)
-    detail = "\n".join(lines) if lines else "无步骤记录"
+    return lines
+
+
+def _queue_result_lines(entries: list) -> List[str]:
+    """队列汇总明细：按实际开始执行时间排序（未执行的排最后）。"""
+    ordered = []
+    for i, e in enumerate(entries or []):
+        if not isinstance(e, dict):
+            continue
+        status = str(e.get("status") or "pending")
+        detail = str(e.get("detail") or "").strip()
+        executed = (status in ("done", "failed", "timeout")
+                    and not detail.startswith("未执行"))
+        if not executed:
+            ordered.append(((1, 0.0, i), e))
+            continue
+        ts = 1e18
+        txt = str(e.get("started_at") or "").strip()
+        if txt:
+            try:
+                ts = time.mktime(time.strptime(txt[:19], "%Y-%m-%d %H:%M:%S"))
+            except Exception:
+                pass
+        ordered.append(((0, ts, i), e))
+    ordered.sort(key=lambda pair: pair[0])
+
+    lines = []
+    for _key, e in ordered:
+        status = str(e.get("status") or "pending")
+        name = str(e.get("name") or "未命名任务")
+        detail = str(e.get("detail") or "").strip()
+        if status not in ("done", "failed", "timeout") or detail.startswith("未执行"):
+            row = "· %s" % name
+            if detail:
+                row += "：" + detail
+            lines.append(row)
+            continue
+        mark = _STATUS_MARK.get(status, "✓" if status == "done" else "✗")
+        row = "%s %s" % (mark, name)
+        if e.get("elapsed_sec") is not None:
+            row += "（%s）" % _notify_elapsed_text(e.get("elapsed_sec"))
+        attempts = int(e.get("attempt") or 0)
+        if attempts > 1:
+            row += " · 尝试 %d 次" % attempts
+        if status != "done" and detail:
+            clean = re.sub(r"用时\s*\d+:\d+", "", detail).strip(" ：;，")
+            if clean:
+                row += "：" + clean
+        lines.append(row)
+    return lines
+
+
+def render_summary_notify_text(cfg: dict, source: str, name: str, status: str,
+                               started_ts: float, ended_ts: float,
+                               result_lines: list, empty_text: str = "无步骤记录") -> str:
+    """渲染整轮汇总通知（脚本链 / 队列共用一套模板与变量）。"""
+    n = notify_cfg(cfg)
     try:
-        m2, s2 = divmod(int(elapsed_sec or 0), 60)
-        elapsed_txt = "%02d:%02d" % (m2, s2)
+        ended = float(ended_ts)
     except (TypeError, ValueError):
-        elapsed_txt = "—"
+        ended = time.time()
+    try:
+        started = float(started_ts)
+    except (TypeError, ValueError):
+        started = ended
+    elapsed = max(0, int(round(ended - started)))
+    detail = "\n".join(str(x) for x in (result_lines or []) if str(x).strip()) or empty_text
     vals = {
-        "链名": chain_name or "未命名链",
-        "总用时": elapsed_txt,
-        "状态": status_txt,
+        "来源": source or "自动化",
+        "名称": name or "未命名",
+        "链名": name or "未命名",
+        "队列名": name or "未命名",
+        "状态": _STATUS_TEXT.get(status, "失败"),
+        "开始时间": _notify_ts_text(started),
+        "结束时间": _notify_ts_text(ended),
+        "总用时": _notify_elapsed_text(elapsed),
         "结果详情": detail,
-        "日期": time.strftime("%Y-%m-%d"),
-        "时间": time.strftime("%H:%M"),
+        "日期": time.strftime("%Y-%m-%d", time.localtime(ended)),
+        "时间": time.strftime("%H:%M:%S", time.localtime(ended)),
     }
     text = n.get("template") or DEFAULT_NOTIFY_TEMPLATE
     for k, v in vals.items():
         text = text.replace("{" + k + "}", str(v))
     return text
+
+
+def render_step_notify_text(cfg: dict, source: str, name: str, step_label: str,
+                            step_name: str, status: str, elapsed_sec=None,
+                            detail: str = "", when: Optional[float] = None,
+                            index: int = 0, attempt=None) -> str:
+    """渲染单步完成通知（脚本链每一步 / 队列每个任务最终结果）。"""
+    n = notify_cfg(cfg)
+    try:
+        ts = float(when) if when is not None else time.time()
+    except (TypeError, ValueError):
+        ts = time.time()
+    raw_detail = str(detail or "").strip()
+    clean = re.sub(r"用时\s*\d+:\d+", "", raw_detail).strip(" ：;，")
+    vals = {
+        "来源": source or "自动化",
+        "名称": name or "未命名",
+        "链名": name or "未命名",
+        "队列名": name or "未命名",
+        "步骤": step_label or step_name or "步骤",
+        "步骤名": step_name or step_label or "步骤",
+        "序号": str(int(index or 0)),
+        "状态": _STATUS_TEXT.get(status, "失败"),
+        "用时": (_notify_elapsed_text(elapsed_sec) if elapsed_sec is not None else "—"),
+        "尝试次数": ("第 %d 次" % int(attempt)) if attempt else "—",
+        "说明": clean,
+        "日期": time.strftime("%Y-%m-%d", time.localtime(ts)),
+        "时间": time.strftime("%H:%M:%S", time.localtime(ts)),
+    }
+    text = n.get("step_template") or DEFAULT_STEP_NOTIFY_TEMPLATE
+    for k, v in vals.items():
+        text = text.replace("{" + k + "}", str(v))
+    return text.rstrip()
+
+
+def render_notify_text(cfg: dict, chain_name: str, status: str,
+                       elapsed_sec: float, results: list,
+                       started_ts: Optional[float] = None,
+                       ended_ts: Optional[float] = None) -> str:
+    """渲染脚本链汇总通知（兼容 v1.10.1 调用签名）。
+
+    results 为 ChainRunner.run() 的 results（[{index, name, ok, detail}...]，
+    detail 里可能带「用时 MM:SS」）。未知占位符原样保留。
+    """
+    try:
+        ended = float(ended_ts) if ended_ts is not None else time.time()
+    except (TypeError, ValueError):
+        ended = time.time()
+    try:
+        el = float(elapsed_sec or 0)
+    except (TypeError, ValueError):
+        el = 0.0
+    try:
+        started = float(started_ts) if started_ts is not None else ended - el
+    except (TypeError, ValueError):
+        started = ended - el
+    return render_summary_notify_text(cfg, "脚本链", chain_name or "未命名链",
+                                      status, started, ended,
+                                      _chain_result_lines(results))
+
+
+def render_queue_notify_text(cfg: dict, name: str, status: str,
+                             started_ts: float, ended_ts: float,
+                             entries: list) -> str:
+    """渲染队列执行汇总通知。"""
+    return render_summary_notify_text(cfg, "队列执行", name or "队列执行",
+                                      status, started_ts, ended_ts,
+                                      _queue_result_lines(entries), "无任务记录")
+
+
+def migrate_notify_v11023(cfg: dict) -> bool:
+    """v1.10.23 自动化通知升级：每步通知 + 队列通知 + 独立/沿用钉钉配置。
+
+    - 尚未配置过 automation.notify：按新默认开启（钉钉默认沿用日常检查配置、
+      系统通知仅汇总）；
+    - 已有配置：补齐 step_template / dingtalk_source；旧默认汇总模板升级为含
+      起止时间的新默认；其余用户自定义值保持不动。返回是否改动。
+    """
+    a = automation_cfg(cfg)
+    n = a.get("notify")
+    if not isinstance(n, dict) or not n:
+        a["notify"] = {
+            "enabled": True, "timing": "always", "dingtalk_source": "daily",
+            "webhook": "", "secret": "", "windows_toast": True,
+            "template": DEFAULT_NOTIFY_TEMPLATE,
+            "step_template": DEFAULT_STEP_NOTIFY_TEMPLATE,
+        }
+        return True
+    changed = False
+    if n.get("dingtalk_source") not in NOTIFY_DING_SOURCES:
+        n["dingtalk_source"] = ("custom" if str(n.get("webhook") or "").strip()
+                                else "daily")
+        changed = True
+    if not isinstance(n.get("step_template"), str) or not n["step_template"].strip():
+        n["step_template"] = DEFAULT_STEP_NOTIFY_TEMPLATE
+        changed = True
+    tpl = str(n.get("template") or "").strip()
+    if not tpl or tpl == OLD_DEFAULT_NOTIFY_TEMPLATE:
+        if n.get("template") != DEFAULT_NOTIFY_TEMPLATE:
+            n["template"] = DEFAULT_NOTIFY_TEMPLATE
+            changed = True
+    return changed
 
 
 # ---------------------------------------------------------------- 日志
@@ -1469,16 +1702,21 @@ class ChainRunner:
                 st["step_states"][i] = {"status": "skipped", "detail": "已停用"}
                 save_state(st)
                 log.write("步骤 %d/%d「%s」已停用，跳过" % (i + 1, len(steps), step.name or step.path))
-                self._event(kind="step", index=i, status="skipped", detail="已停用")
+                self._event(kind="step", index=i, status="skipped", detail="已停用",
+                            name=step.name or step.path)
                 continue
+            step_name = (step.name or ("等待" if step.is_wait()
+                                       else os.path.basename(step.path))
+                         or ("步骤 %d" % (i + 1)))
             ss = st["step_states"][i]
             ss["status"] = "running"
             ss["detail"] = ""
             save_state(st)
-            self._event(kind="step", index=i, status="running", detail="")
+            self._event(kind="step", index=i, status="running", detail="",
+                        name=step_name)
+            step_t0 = time.time()
             log.write("步骤 %d/%d「%s」开始：%s"
-                      % (i + 1, len(steps), step.name or
-                         ("等待" if step.is_wait() else os.path.basename(step.path)),
+                      % (i + 1, len(steps), step_name,
                          wait_step_desc(step) if step.is_wait() else self._cmd_desc(step)))
             tries = max(0, int(step.retry_count or 0))
             attempt = 0
@@ -1498,9 +1736,10 @@ class ChainRunner:
                 ss["status"] = "pending"
                 ss["detail"] = "已取消"
                 save_state(st)
-                self._event(kind="step", index=i, status="pending", detail="已取消")
+                self._event(kind="step", index=i, status="pending", detail="已取消",
+                            name=step_name, elapsed=int(time.time() - step_t0))
                 results.append({"index": i, "name": step.name, "ok": False,
-                                "detail": detail})
+                                "detail": detail, "status": "pending"})
                 log.write("步骤 %d/%d「%s」已取消，链中断（可从断点继续）"
                           % (i + 1, len(steps), step.name), "WARN")
                 break
@@ -1508,7 +1747,9 @@ class ChainRunner:
             ss["status"] = step_status
             ss["detail"] = detail
             save_state(st)
-            self._event(kind="step", index=i, status=step_status, detail=detail)
+            self._event(kind="step", index=i, status=step_status, detail=detail,
+                        name=step_name, elapsed=int(time.time() - step_t0),
+                        attempts=attempt + 1)
             results.append({"index": i, "name": step.name, "ok": ok,
                             "detail": detail, "status": step_status})
             if ok:

@@ -7,6 +7,8 @@ import ctypes
 import json
 import math
 import os
+import queue as queue_mod
+import re
 import subprocess
 import sys
 import threading
@@ -162,6 +164,82 @@ class TestDingWorker(QThread):
         except Exception as e:
             ok, info = False, str(e)
         self.done.emit(bool(ok), str(info))
+
+
+def _auto_status_label(status: str) -> str:
+    return {"done": "成功", "failed": "失败", "cancelled": "已停止",
+            "stopped": "已停止", "timeout": "超时"}.get(str(status or ""), "失败")
+
+
+def _queue_trigger_label(trigger: str) -> str:
+    return {"manual": "手动执行", "cli": "命令行执行"}.get(
+        str(trigger or ""), "手动执行")
+
+
+class AutoNotifySender:
+    """自动化通知（钉钉）顺序发送器：daemon 线程 + 队列，逐条发送不阻塞 GUI。
+
+    v1.10.23：每步完成都会发通知，不能为每条消息都新建 QThread（旧实现局部变量
+    没有持有引用，线程对象被 GC 会触发「QThread: Destroyed while thread is still
+    running」）；这里由单个后台线程按入队顺序依次发送，失败写自动化日志。
+    """
+
+    def __init__(self, send_fn=None):
+        self._send = send_fn or core.Engine.send_dingtalk
+        self._q: "queue_mod.Queue" = queue_mod.Queue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, webhook: str, secret: str, text: str) -> None:
+        webhook = str(webhook or "").strip()
+        if not webhook:
+            return
+        self._q.put((webhook, str(secret or "").strip(), str(text or "")))
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, name="dc-auto-notify", daemon=True)
+                self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                webhook, secret, text = item
+                cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": secret,
+                                        "enabled": True}}
+                try:
+                    r = self._send(cfg_tmp, text)
+                    if isinstance(r, tuple) and len(r) >= 2:
+                        ok, info = bool(r[0]), str(r[1])
+                    else:
+                        ok, info = bool(r), ""
+                except Exception as e:
+                    ok, info = False, str(e)
+                if not ok:
+                    try:
+                        automation.log.write("自动化通知发送失败：%s" % info, "WARN")
+                    except Exception:
+                        pass
+            finally:
+                self._q.task_done()
+
+    def pending(self) -> int:
+        return self._q.unfinished_tasks
+
+    def close(self, timeout: float = 2.0) -> None:
+        """退出时投递哨兵并有限等待（不等待未发出的积压消息）。"""
+        with self._lock:
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive():
+            self._q.put(None)
+            try:
+                t.join(timeout)
+            except Exception:
+                pass
 
 
 class NotifyWorker(QThread):
@@ -392,6 +470,12 @@ class MainWindow(QWidget):
                 core.save_config(self.cfg)
         except Exception as _e:
             print("[migrate] v1.10.22 failed: %r" % (_e,))
+        # v1.10.23 迁移：自动化通知升级（每步通知 + 队列通知 + 钉钉来源）
+        try:
+            if automation.migrate_notify_v11023(self.cfg):
+                core.save_config(self.cfg)
+        except Exception as _e:
+            print("[migrate] v1.10.23 failed: %r" % (_e,))
         # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
         core.cleanup_runtime()
 
@@ -403,6 +487,10 @@ class MainWindow(QWidget):
         self.last_result: dict | None = None
         self.check_worker = None
         self.notify_worker = None
+        self._auto_notify_sender = AutoNotifySender()
+        self._queue_notify_order: dict = {}
+        self._queue_notify_total = 0
+        self._queue_trigger = "manual"
         self.auto_worker = None
         self.queue_worker = None
         self.queue_win = None
@@ -643,9 +731,10 @@ class MainWindow(QWidget):
         self.nav_group.append(self.nav_settings)
         sl.addWidget(self.nav_settings)
         self._last_methods_key = "fm"
-        self._set_methods_expanded(False)
+        self._set_methods_expanded(True)
         self._last_auto_key = "chains"
-        self._set_auto_expanded(False)
+        self._set_auto_expanded(True)
+        self._nav_key = "home"
 
         sl.addStretch(1)
 
@@ -1003,20 +1092,38 @@ class MainWindow(QWidget):
         self.auto_sub_holder.setVisible(on)
         self.nav_auto.set_expanded(on)
 
+    def _highlight_collapsed_group(self, group_btn, sub_keys) -> None:
+        """收起二级菜单时，若当前仍停留在该组子页，让一级项保持高亮。"""
+        if self._nav_key not in sub_keys:
+            return
+        for nav in self.nav_group:
+            nav.set_active(nav is group_btn)
+
     def _on_nav(self, key: str) -> None:
-        if key == "methods":
-            # 点一级项：展开 / 收起二级菜单，并回到上次看的子页
-            on = not self.sub_holder.isVisible()
-            self._set_methods_expanded(on)
-            if not on:
-                return
-            key = self._last_methods_key
-        elif key == "automation":
-            on = not self.auto_sub_holder.isVisible()
-            self._set_auto_expanded(on)
-            if not on:
-                return
-            key = self._last_auto_key
+        if key in ("methods", "automation"):
+            sub_keys = (("fm", "rules", "game_rules") if key == "methods"
+                        else self.AUTO_SUB_KEYS)
+            visible = (self.sub_holder.isVisible() if key == "methods"
+                       else self.auto_sub_holder.isVisible())
+            setter = (self._set_methods_expanded if key == "methods"
+                      else self._set_auto_expanded)
+            last_key = (self._last_methods_key if key == "methods"
+                        else self._last_auto_key)
+            # 当前不在该组子页：点一级项直接展开并进入上次子页（不再只是把菜单藏起来）
+            if self._nav_key not in sub_keys:
+                if not visible:
+                    setter(True)
+                key = last_key
+            else:
+                # 已在组内：点一级项展开 / 收起，并回到上次看的子页
+                on = not visible
+                setter(on)
+                if not on:
+                    self._highlight_collapsed_group(
+                        self.nav_methods if key == "methods" else self.nav_auto,
+                        sub_keys)
+                    return
+                key = last_key
         if key in self.AUTO_SUB_KEYS:
             self._last_auto_key = key
             if not self.auto_sub_holder.isVisible():
@@ -1025,6 +1132,7 @@ class MainWindow(QWidget):
             self._last_methods_key = key
             if not self.sub_holder.isVisible():
                 self._set_methods_expanded(True)
+        self._nav_key = key
         self.stack.setCurrentIndex(self.PAGE_INDEX[key])
         for nav in self.nav_group:
             nav.set_active(nav.key == key)
@@ -1211,6 +1319,8 @@ class MainWindow(QWidget):
                 if ev.get("status") == "running":
                     self.page_auto.set_status(
                         "正在运行第 %d 步…" % (ev.get("index", 0) + 1))
+                elif ev.get("status") in ("done", "failed", "timeout"):
+                    self._auto_notify_chain_step(ev)
             elif kind == "chain" and ev.get("status") == "running":
                 self.page_auto.set_status("正在运行：%s" % ev.get("name", ""))
             # 链执行窗口同步（窗口开着才转发；窗口关闭期间事件丢弃即可，
@@ -1256,35 +1366,171 @@ class MainWindow(QWidget):
             self.toast.show_text(msg, ok=False)
             self._auto_notify(status, summary)
         if self._cli_quit_after and self._cli.get("run_chain"):
-            QTimer.singleShot(300, self.quit_app)
+            # CLI 单跑链：等排队中的自动化通知发完（最多 8 秒）再退出，避免进程退出丢通知
+            QTimer.singleShot(300, lambda: self._after_auto_notify_drain(self.quit_app))
+
+    def _auto_notify_chain_step(self, ev: dict) -> None:
+        """脚本链单步完成通知（v1.10.23：每步最终结果发钉钉，不发系统气泡）。"""
+        try:
+            status = str(ev.get("status") or "")
+            if status not in ("done", "failed", "timeout"):
+                return
+            worker = getattr(self, "auto_worker", None)
+            chain = getattr(worker, "chain", None) or {}
+            steps = chain.get("steps") or []
+            idx = int(ev.get("index") or 0)
+            total = max(len(steps), idx + 1)
+            sname = str(ev.get("name") or "").strip()
+            if not sname and 0 <= idx < len(steps):
+                sname = str((steps[idx] or {}).get("name") or "").strip()
+            if not sname:
+                sname = "步骤 %d" % (idx + 1)
+            elapsed = ev.get("elapsed")
+            if elapsed is None:
+                m = re.search(r"用时\s*(\d+):(\d+)", str(ev.get("detail") or ""))
+                if m:
+                    elapsed = int(m.group(1)) * 60 + int(m.group(2))
+            detail_txt = str(ev.get("detail") or "")
+            try:
+                if int(ev.get("attempts") or 0) > 1:
+                    detail_txt = (detail_txt + "；共尝试 %d 次"
+                                  % int(ev.get("attempts") or 0)).strip("；")
+            except (TypeError, ValueError):
+                pass
+            self._auto_notify_step(
+                "脚本链", str(chain.get("name") or "未命名链"),
+                "第 %d/%d 步「%s」" % (idx + 1, total, sname), sname,
+                status, elapsed, detail_txt,
+                index=idx + 1, attempt=ev.get("attempts"))
+        except Exception:
+            pass
+
+    def _auto_notify_ding(self, text: str, nf: dict) -> bool:
+        """按通知配置解析钉钉凭据并交给顺序发送器；未配置凭据返回 False。"""
+        try:
+            webhook, secret, _src = automation.notify_dingtalk_creds(self.cfg, nf)
+        except Exception:
+            return False
+        if not webhook:
+            return False
+        sender = getattr(self, "_auto_notify_sender", None)
+        if sender is None:
+            sender = AutoNotifySender()
+            self._auto_notify_sender = sender
+        sender.submit(webhook, secret, text)
+        return True
+
+    def _auto_notify_step(self, source: str, name: str, step_label: str,
+                          step_name: str, status: str, elapsed_sec=None,
+                          detail: str = "", index: int = 0, attempt=None,
+                          when: float | None = None) -> None:
+        """单步/单任务最终结果通知（v1.10.23）：只发钉钉，不发 Windows 气泡。"""
+        try:
+            nf = automation.notify_cfg(self.cfg)
+            if not nf.get("enabled"):
+                return
+            if not automation.notify_timing_allows(nf, status):
+                return
+            text = automation.render_step_notify_text(
+                self.cfg, source, name, step_label, step_name, status,
+                elapsed_sec, detail, when=when, index=index, attempt=attempt)
+            self._auto_notify_ding(text, nf)
+        except Exception:
+            pass
+
+    def _auto_notify_queue_step(self, entry: dict) -> None:
+        """队列单个任务最终结果通知（自动重跑只发最终结果，未执行的不发）。"""
+        try:
+            status = str(entry.get("status") or "")
+            if status not in ("done", "failed", "timeout"):
+                return
+            detail = str(entry.get("detail") or "")
+            if detail.startswith("未执行"):
+                return
+            nf = automation.notify_cfg(self.cfg)
+            if not nf.get("enabled"):
+                return
+            if not automation.notify_timing_allows(nf, status):
+                return
+            iid = str(entry.get("item_id") or "")
+            idx = int(getattr(self, "_queue_notify_order", {}).get(iid, 0) or 0)
+            total = int(getattr(self, "_queue_notify_total", 0) or 0)
+            name = str(entry.get("name") or "未命名任务")
+            if idx and total:
+                step_label = "第 %d/%d 项「%s」" % (idx, total, name)
+            elif idx:
+                step_label = "第 %d 项「%s」" % (idx, name)
+            else:
+                step_label = "「%s」" % name
+            trigger = str(getattr(self, "_queue_trigger", "") or
+                          getattr(self.queue_worker, "trigger", "manual"))
+            detail_txt = detail
+            try:
+                if int(entry.get("attempt") or 0) > 1:
+                    detail_txt = (detail_txt + "；共尝试 %d 次"
+                                  % int(entry.get("attempt") or 0)).strip("；")
+            except (TypeError, ValueError):
+                pass
+            text = automation.render_step_notify_text(
+                self.cfg, "队列执行", _queue_trigger_label(trigger),
+                step_label, name, status, entry.get("elapsed_sec"), detail_txt,
+                index=idx, attempt=entry.get("attempt"))
+            self._auto_notify_ding(text, nf)
+        except Exception:
+            pass
 
     def _auto_notify(self, status: str, summary: dict) -> None:
-        """自动化通知（v1.10.1）：独立钉钉配置 + 可选系统通知，按用户选的时机发。"""
+        """自动化脚本链汇总通知（v1.10.1；v1.10.23 支持起止时间与独立钉钉）。"""
         try:
             nf = automation.notify_cfg(self.cfg)
         except Exception:
             return
         if not nf.get("enabled"):
             return
-        timing = nf.get("timing") or "always"
-        if timing == "done" and status != "done":
+        if not automation.notify_timing_allows(nf, status):
             return
-        if timing == "failed" and status == "done":
-            return
+        name = str(summary.get("chain") or "")
+        elapsed = int(summary.get("elapsed") or 0)
+        ended = time.time()
+        results = summary.get("results") or []
+        if not results and summary.get("fatal"):
+            results = [{"index": 0, "name": "运行异常", "ok": False,
+                        "detail": str(summary.get("fatal"))}]
         text = automation.render_notify_text(
-            self.cfg, summary.get("chain") or "", status,
-            summary.get("elapsed") or 0, summary.get("results") or [])
-        if nf.get("webhook"):
-            w = TestDingWorker(core.Engine.send_dingtalk,
-                               {"dingtalk": {"webhook": nf.get("webhook") or "",
-                                             "secret": nf.get("secret") or "",
-                                             "enabled": True}},
-                               text)
-            w.start()          # 发完即走，不等回执（不阻塞链完成后的关机延迟）
+            self.cfg, name, status, elapsed, results,
+            started_ts=ended - max(0, elapsed), ended_ts=ended)
+        self._auto_notify_ding(text, nf)
         if nf.get("windows_toast"):
-            title = "自动化「%s」%s" % (summary.get("chain") or "",
-                                       {"done": "成功", "cancelled": "已停止"}.get(status, "失败"))
-            self._notify(title, text)
+            self._notify("自动化「%s」%s" % (name, _auto_status_label(status)), text)
+
+    def _auto_notify_queue_summary(self, summary: dict) -> None:
+        """队列整轮结束汇总通知（v1.10.23：钉钉 + 可选 Windows 系统通知）。"""
+        try:
+            nf = automation.notify_cfg(self.cfg)
+            if not nf.get("enabled"):
+                return
+            status = str(summary.get("status") or "failed")
+            if not automation.notify_timing_allows(nf, status):
+                return
+            now = time.time()
+            started = qe.parse_time(summary.get("started_at")) or now
+            ended = qe.parse_time(summary.get("ended_at")) or now
+            if ended < started:
+                ended = now
+            trigger = str(summary.get("trigger") or "manual")
+            label = _queue_trigger_label(trigger)
+            entries = summary.get("entries") or []
+            if not entries and summary.get("fatal"):
+                entries = [{"name": "队列运行异常", "status": "failed",
+                            "detail": str(summary.get("fatal"))}]
+            text = automation.render_queue_notify_text(
+                self.cfg, label, status, started, ended, entries)
+            self._auto_notify_ding(text, nf)
+            if nf.get("windows_toast"):
+                self._notify("队列执行「%s」%s" % (label, _auto_status_label(status)),
+                             text)
+        except Exception:
+            pass
 
     def _auto_post_action(self, summary: dict | None = None) -> None:
         """链级「结束后操作」优先；未配置时沿用全局 action_done（兼容旧版）。"""
@@ -1390,6 +1636,10 @@ class MainWindow(QWidget):
             if want else
             "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
         self.queue_win.begin_run(entries, "", trigger)
+        self._queue_notify_order = {str(e.get("item_id") or ""): i + 1
+                                    for i, e in enumerate(entries) if e.get("item_id")}
+        self._queue_notify_total = len(entries)
+        self._queue_trigger = trigger
         self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
         self.queue_worker.event.connect(self._on_queue_event)
         self.queue_worker.done.connect(self._on_queue_done)
@@ -1544,6 +1794,7 @@ class MainWindow(QWidget):
                         % (e.get("name") or "",
                            {"done": "已完成", "failed": "失败", "timeout": "超时"}.get(st, st),
                            e.get("detail") or ""))
+                    self._auto_notify_queue_step(e)
         except Exception:
             pass
 
@@ -1562,14 +1813,41 @@ class MainWindow(QWidget):
             msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad)
         self.page_queue.set_status(msg + "（日志：queue_logs/）")
         self.toast.show_text(msg, ok=(status == "done"))
+        self._auto_notify_queue_summary(summary)
         if self.queue_win is not None:
             self.queue_win.apply_event({"kind": "run_done", "status": status,
                                         "last_run": summary})
         if self._cli_seq_active:
             if status != "done":
                 self._cli_exit_code = 1
-            QTimer.singleShot(0, self._complete_cli_round)
+            # 先等已排队的自动化通知发完（无待发时立即继续，不增加延迟）
+            QTimer.singleShot(0, lambda: self._after_auto_notify_drain(
+                self._complete_cli_round))
         # 手动启动：执行窗口保留，由用户手动关；CLI 由顺序编排处理
+
+    def _after_auto_notify_drain(self, callback, timeout_ms: int = 8000) -> None:
+        """等待自动化钉钉队列排空后执行回调；无待发消息时同步继续。"""
+        sender = getattr(self, "_auto_notify_sender", None)
+        try:
+            pending = int(sender.pending()) if sender is not None else 0
+        except Exception:
+            pending = 0
+        if pending <= 0:
+            callback()
+            return
+        deadline = time.time() + max(0, int(timeout_ms)) / 1000.0
+
+        def _poll() -> None:
+            try:
+                left = int(sender.pending()) if sender is not None else 0
+            except Exception:
+                left = 0
+            if left <= 0 or time.time() >= deadline:
+                callback()
+            else:
+                QTimer.singleShot(120, _poll)
+
+        QTimer.singleShot(0, _poll)
 
     # ---------- CLI 顺序编排（--run-queue / --check 按参数顺序） ----------
     def _begin_cli_sequence(self, seq: list, tags: list, c: dict) -> None:
@@ -1611,6 +1889,10 @@ class MainWindow(QWidget):
                 self.page_queue.set_status(
                     "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
                 self.queue_win.begin_run(entries, "", "cli")
+                self._queue_notify_order = {str(e.get("item_id") or ""): i + 1
+                                            for i, e in enumerate(entries) if e.get("item_id")}
+                self._queue_notify_total = len(entries)
+                self._queue_trigger = "cli"
                 self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger="cli")
                 self.queue_worker.event.connect(self._on_queue_event)
                 self.queue_worker.done.connect(self._on_queue_done)
@@ -1745,6 +2027,12 @@ class MainWindow(QWidget):
                         # 通知线程最长可达 42s（4 条消息 + 停顿），仍在跑就销毁会崩溃，
                         # 延长等待，绝不静默放行
                         w.wait(40000)
+            sender = getattr(self, "_auto_notify_sender", None)
+            if sender is not None:
+                try:
+                    sender.close(timeout=1.5)
+                except Exception:
+                    pass
             qw = getattr(self, "queue_win", None)
             if qw is not None:
                 try:

@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.22"
+APP_VERSION = "1.10.23"
 
 # ==================== 监控配置 ====================
 
@@ -2200,23 +2200,34 @@ def migrate_check_rules_v11022(cfg: dict) -> bool:
     if not isinstance(ck, dict):
         return False
     changed = False
+    old_kw = "指令[ 活跃度奖励 ] 执行成功 返回状态 成功"
+    new_kw = "指令[ 一条龙 ] 执行成功 返回状态 全部结束|应用已完成 活跃度奖励"
+    old_name = "绝区零 · 活跃度奖励成功"
+    old_note = "ZZZ-onedragon 的指令执行结果"
+    new_note = ("ZZZ-onedragon 的真实日志在 .log\\log.txt（不是 .log 后缀）："
+                "一条龙整轮收尾写「指令[ 一条龙 ] 执行成功 返回状态 全部结束」，"
+                "活跃度奖励写完写「应用已完成 活跃度奖励」，任一命中即可。")
     for r in (ck.get("rules") or []):
         if not isinstance(r, dict) or r.get("id") != "r_zzz":
             continue
         kw = str(r.get("keyword") or "").strip()
-        old_kw = kw == "指令[ 活跃度奖励 ] 执行成功 返回状态 成功"
+        name = str(r.get("name") or "").strip()
+        note = str(r.get("note") or "").strip()
+        # 关键字、扫描范围、名称/说明各自独立判断：只升级仍是旧默认值的那部分，
+        # 用户自定义过的字段原样保留（旧实现只看关键字或范围，会连带覆盖名称/说明）
+        if kw == old_kw:
+            r["keyword"] = new_kw
+            if name in ("", old_name):
+                r["name"] = "绝区零 · 一条龙/活跃度完成"
+            if note in ("", old_note):
+                r["note"] = new_note
+            changed = True
         old_scope = (not r.get("advanced") and not str(r.get("ext") or "").strip()
                      and not str(r.get("scan_folder") or "").strip())
-        if old_kw or old_scope:
-            if old_kw:
-                r["keyword"] = "指令[ 一条龙 ] 执行成功 返回状态 全部结束|应用已完成 活跃度奖励"
+        if old_scope:
             r["ext"] = ".txt"
             r["advanced"] = True
             r["scan_folder"] = ".log"
-            r["name"] = "绝区零 · 一条龙/活跃度完成"
-            r["note"] = ("ZZZ-onedragon 的真实日志在 .log\\log.txt（不是 .log 后缀）："
-                         "一条龙整轮收尾写「指令[ 一条龙 ] 执行成功 返回状态 全部结束」，"
-                         "活跃度奖励写完写「应用已完成 活跃度奖励」，任一命中即可。")
             changed = True
     return changed
 
