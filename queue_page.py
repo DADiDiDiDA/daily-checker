@@ -336,7 +336,7 @@ class QueueItemDialog(ThemedDialog):
         self._apply_link_state()
 
     def _apply_link_state(self) -> None:
-        """按关联状态填充 / 锁定字段：关联时以程序库当前值为准。"""
+        """按关联状态填充字段：关联时以程序库当前值预填，修改会写回程序库。"""
         if self._linked:
             prog = automation.get_programs(self.cfg)
             hit = next((p for p in prog if p["name"] == self._linked), None)
@@ -351,14 +351,20 @@ class QueueItemDialog(ThemedDialog):
                 t = {"exe": "exe", "bat": "bat", "python": "py"}.get(
                     hit["type"], "exe") if hit["type"] != "py" else "py"
                 self.combo_type.set_value(t)
+                # 刷新时间留空且链里能推断出该程序的刷新点 → 自动预填
+                if not self.ed_refresh.text().strip():
+                    inferred = automation.infer_refresh_times(self.cfg).get(
+                        self._linked, "")
+                    if inferred:
+                        self.ed_refresh.setText(inferred)
                 self.lbl_link.setText(
-                    "已关联程序库「%s」：路径 / 参数 / 类型锁定，以程序库为准"
-                    "（程序库更新后自动跟随）" % self._linked)
+                    "已关联程序库「%s」：修改路径 / 参数 / 类型保存后会同步写回"
+                    "程序库（game_process 与解释器保持不变）" % self._linked)
                 self.lbl_link.setProperty("_fg_key", "accent")
                 tint(self.lbl_link, THEME.p.accent)
-            self.ed_path.setEnabled(False)
-            self.ed_args.setEnabled(False)
-            self.combo_type.setEnabled(False)
+            self.ed_path.setEnabled(True)
+            self.ed_args.setEnabled(True)
+            self.combo_type.setEnabled(True)
             self.btn_link_prog.setVisible(False)
             self.btn_unlink.setVisible(True)
         else:
@@ -455,6 +461,11 @@ class QueueItemDialog(ThemedDialog):
             "enabled": self.sw_enabled.isChecked(),
             "program": self._linked,
         }
+        # v1.10.12 双向同步：关联任务的路径/参数/类型改动写回程序库
+        if self._linked:
+            automation.sync_program_from_queue(
+                self.cfg, self._linked, path, self.data["args"],
+                self.data["type"])
         super().accept()
 
 
@@ -488,8 +499,8 @@ class _ProgPickDialog(ThemedDialog):
         self._progs = list(progs)
         self._picked: str = ""
         self.body.addWidget(_label(
-            "选择要关联的程序库条目：路径 / 参数 / 类型将以程序库为准（实时同步）。",
-            11, "text_muted", wrap=True))
+            "选择要关联的程序库条目：路径 / 参数 / 类型以程序库当前值预填，"
+            "保存后你的修改会写回程序库。", 11, "text_muted", wrap=True))
         holder = QWidget()
         v = QVBoxLayout(holder)
         v.setContentsMargins(0, 0, 0, 0)
@@ -544,10 +555,21 @@ class _ProgImportQueueDialog(ThemedDialog):
             already = p["name"] in imported
             self._rows.append((p, t, already))
         rows = self._rows
+        # v1.10.12：从链里推断各程序的每日刷新时刻（周期任务 / 更新除外）
+        self._refresh_map = automation.infer_refresh_times(cfg)
         self.body.addWidget(_label(
             "勾选要导入的程序：任务会引用程序库条目（路径/参数实时同步）。"
-            "填了「游戏 / 模拟器进程名」的程序自动打前台（特殊）标签逐个运行，"
-            "其余打后台标签可并发。", 11, "text_muted", wrap=True))
+            "填了「游戏 / 模拟器进程名」的程序视为模拟器类，默认打后台（普通）标签"
+            "可并发；其余默认打前台（特殊）标签逐个运行。", 11, "text_muted", wrap=True))
+        # 全选 / 全不选（v1.10.12）
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(8)
+        self.sw_all = ToggleSwitch(False)
+        self.sw_all.toggled.connect(self._toggle_all)
+        sel_row.addWidget(self.sw_all)
+        sel_row.addWidget(_label("全选可导入项", 12))
+        sel_row.addStretch(1)
+        self.body.addLayout(sel_row)
         holder = QWidget()
         v = QVBoxLayout(holder)
         v.setContentsMargins(0, 0, 0, 0)
@@ -565,7 +587,10 @@ class _ProgImportQueueDialog(ThemedDialog):
             rl.setContentsMargins(12, 8, 12, 8)
             rl.setSpacing(8)
             gp = str(p.get("game_process") or "").strip()
-            badge_txt = ("前台 · 模拟器（%s）" % gp) if gp else "后台 · 可并发"
+            rt = self._refresh_map.get(p["name"], "")
+            badge_txt = ("后台 · 模拟器（%s）" % gp) if gp else "前台 · 逐个运行"
+            if rt:
+                badge_txt += " · 刷新 %s" % rt
             info = _label("%s   ·   %s" % (p["name"], badge_txt), 12,
                           "text", bold=True)
             rl.addWidget(info, 1)
@@ -575,6 +600,7 @@ class _ProgImportQueueDialog(ThemedDialog):
                 rl.addWidget(_label("类型不支持", 11, "text_muted"))
             else:
                 sw = ToggleSwitch(False)
+                sw.toggled.connect(self._on_row_toggle)
                 sw.toggled.connect(lambda on, r=row: r.setStyleSheet(
                     f"QFrame{{background:{rgba(THEME.p.accent,0.16)};"
                     f"border-radius:9px;padding:2px;}}" if on else
@@ -592,16 +618,28 @@ class _ProgImportQueueDialog(ThemedDialog):
         self.body.addWidget(sc, 1)
         self.add_footer()
 
+    def _toggle_all(self, on: bool) -> None:
+        for sw in self._checks.values():
+            sw.setChecked(on, emit=True)
+
+    def _on_row_toggle(self, _on: bool) -> None:
+        """行开关变化后同步「全选」开关的勾选态。"""
+        vals = [sw.isChecked() for sw in self._checks.values()]
+        self.sw_all.blockSignals(True)
+        self.sw_all.setChecked(bool(vals) and all(vals))
+        self.sw_all.blockSignals(False)
+
     def selected(self) -> list:
         """返回勾选导入的程序条目列表。"""
         return [self._rows[i][0] for i in sw_idx(self._checks)]
 
     def planned_item(self, p: dict) -> dict:
-        """把程序条目转成 add_item 数据（含自动标签）。"""
+        """把程序条目转成 add_item 数据（含自动标签与推断的刷新时间）。"""
         gp = str(p.get("game_process") or "").strip()
         fg = qe.DEFAULT_FOREGROUND_TAG
         bg = qe.BUILTIN_TAG_IDS[1] if len(qe.BUILTIN_TAG_IDS) > 1 else ""
-        tags = [fg] if gp else ([bg] if bg else [])
+        # v1.10.12：模拟器类（填了游戏/模拟器进程名）→ 后台可并发；其余 → 前台
+        tags = [bg] if (gp and bg) else [fg]
         return {
             "name": p["name"],
             "path": p["path"],
@@ -609,7 +647,7 @@ class _ProgImportQueueDialog(ThemedDialog):
             "args": p["args"],
             "workdir": "",
             "timeout_min": 0,
-            "refresh_time": "",
+            "refresh_time": self._refresh_map.get(p["name"], ""),
             "tags": tags,
             "enabled": True,
             "program": p["name"],

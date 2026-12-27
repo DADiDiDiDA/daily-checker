@@ -372,6 +372,76 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
     return True
 
 
+def sync_program_from_queue(cfg: dict, name: str, path: str, args: str,
+                            type_: str) -> bool:
+    """队列任务改动写回程序库（v1.10.12 双向同步）：
+    更新指定条目的 path / args / 类型；game_process 与解释器保持不变。
+    py 类型映射回程序库的 python/py 原值；条目不存在返回 False。"""
+    name = str(name or "").strip()
+    if not name:
+        return False
+    a = automation_cfg(cfg)
+    progs = a.get("programs") if isinstance(a.get("programs"), list) else []
+    for d in progs:
+        if not (isinstance(d, dict)
+                and str(d.get("name") or "").strip() == name):
+            continue
+        if str(path or "").strip():
+            d["path"] = str(path).strip()
+        d["args"] = str(args or "").strip()
+        t = str(type_ or "").strip()
+        if t == "py":
+            cur = str(d.get("type") or "").strip()
+            if cur not in ("python", "py"):
+                d["type"] = "python"
+            # 库里本来就是 python/py：保持原值
+        elif t in ("exe", "bat"):
+            d["type"] = t
+        return True
+    return False
+
+
+def infer_refresh_times(cfg: dict) -> dict[str, str]:
+    """从脚本链推断各程序的每日刷新时刻（v1.10.12）。
+
+    规则：链里「等到每天 HH:MM」等待步骤之后的程序步骤，其每日刷新点即该
+    时刻（游戏日常过了刷新点才算新一天）；步骤名含「周期」或「更新」的除外，
+    链中未出现在等待步骤之后的程序不推断。同名程序取先出现的链。
+    返回 {程序名: "HH:MM"}。
+    """
+    progs = get_programs(cfg)
+    by_path: dict[str, str] = {}
+    for p in progs:
+        low = str(p.get("path") or "").strip().lower()
+        if low:
+            by_path.setdefault(os.path.normcase(low), p["name"])
+    out: dict[str, str] = {}
+    for c in automation_cfg(cfg).get("chains") or []:
+        if not isinstance(c, dict):
+            continue
+        anchor = ""
+        for s in (c.get("steps") or []):
+            if not isinstance(s, dict) or not s.get("enabled", True):
+                continue
+            if s.get("type") == "wait":
+                m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$",
+                             str(s.get("args") or ""))
+                if m:
+                    anchor = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
+                continue
+            name = str(s.get("name") or "").strip()
+            if not anchor or not name:
+                continue
+            if "周期" in name or "更新" in name:
+                continue
+            low = os.path.normcase(str(s.get("path") or "").strip().lower())
+            prog_name = by_path.get(low) or next(
+                (p["name"] for p in progs if p["name"] == name), "")
+            if prog_name and prog_name not in out:
+                out[prog_name] = anchor
+    return out
+
+
 def delete_program(cfg: dict, name: str) -> int:
     """删除程序；返回删除的条数。"""
     a = automation_cfg(cfg)

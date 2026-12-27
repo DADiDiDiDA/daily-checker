@@ -737,7 +737,7 @@ class MainWindow(QWidget):
         self.page_logs.load_tail()
 
         self.page_queue = QueuePage(self.cfg)
-        self.page_queue.config_changed.connect(self._save_cfg)
+        self.page_queue.config_changed.connect(self._on_queue_cfg_changed)
         self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
 
@@ -2740,6 +2740,12 @@ class MainWindow(QWidget):
             lr["suspicious"] = ({i.name: i.log_size for i in games if i.suspicious}
                                 if on else {})
         self.page_home.refresh_stats()
+
+    def _on_queue_cfg_changed(self) -> None:
+        """队列配置落盘；v1.10.12 起队列改动可能写回程序库，同步刷新程序库页。"""
+        self._save_cfg()
+        if getattr(self, "page_programs", None) is not None:
+            self.page_programs.reload()
 
     def _save_cfg(self) -> None:
         self.cfg.setdefault("ui", {})["preset"] = THEME.preset
