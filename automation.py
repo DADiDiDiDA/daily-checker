@@ -815,6 +815,8 @@ def notify_cfg(cfg: dict) -> dict:
         n = {}
         a["notify"] = n
     n.setdefault("enabled", False)
+    # v1.10.25 整轮结束汇总通知开关（每步/每任务单条钉钉通知不受影响）
+    n.setdefault("summary_enabled", True)
     n.setdefault("timing", "always")
     if n["timing"] not in NOTIFY_TIMINGS:
         n["timing"] = "always"
@@ -1049,11 +1051,16 @@ def migrate_notify_v11023(cfg: dict) -> bool:
         a["notify"] = {
             "enabled": True, "timing": "always", "dingtalk_source": "daily",
             "webhook": "", "secret": "", "windows_toast": True,
+            "summary_enabled": True,
             "template": DEFAULT_NOTIFY_TEMPLATE,
             "step_template": DEFAULT_STEP_NOTIFY_TEMPLATE,
         }
         return True
     changed = False
+    # v1.10.25：已有配置补「整轮结束汇总通知」开关（默认开启，保持旧行为）
+    if not isinstance(n.get("summary_enabled"), bool):
+        n["summary_enabled"] = True
+        changed = True
     if n.get("dingtalk_source") not in NOTIFY_DING_SOURCES:
         n["dingtalk_source"] = ("custom" if str(n.get("webhook") or "").strip()
                                 else "daily")

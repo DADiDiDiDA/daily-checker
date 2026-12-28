@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.24"
+APP_VERSION = "1.10.25"
 
 # ==================== 监控配置 ====================
 

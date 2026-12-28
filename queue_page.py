@@ -1006,9 +1006,19 @@ class GlobalSettingsDialog(ThemedDialog):
         qrow.addWidget(_label("队列执行结束后自动退出程序", 12))
         qrow.addStretch(1)
         self.body.addLayout(qrow)
+
+        arow = QHBoxLayout()
+        arow.setSpacing(10)
+        self.sw_auto_rerun = ToggleSwitch(bool(s.get("auto_rerun", True)))
+        arow.addWidget(self.sw_auto_rerun)
+        arow.addWidget(_label("结束后自动检查日志：未完成的任务自动重跑（每项每天 1 次）",
+                              12))
+        arow.addStretch(1)
+        self.body.addLayout(arow)
         self.body.addWidget(_label(
             "运行中可继续新增/启用/修改任务：新可执行的任务会立即加入当前轮次；"
-            "刷新时间到点的任务每 30 秒自动重估并入队。",
+            "刷新时间到点的任务每 30 秒自动重估并入队。没有可执行任务但当天还有"
+            "刷新点未到时，会原地等待到点后自动执行。",
             10, "text_muted", wrap=True))
 
         self.lbl_err = _label("", 11, "danger", wrap=True)
@@ -1031,6 +1041,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["finish_mode"] = self.combo_finish_mode.value()
         s["show_completed"] = bool(self.sw_show.isChecked())
         s["quit_after_run"] = bool(self.sw_quit_after.isChecked())
+        s["auto_rerun"] = bool(self.sw_auto_rerun.isChecked())
         super().accept()
 
 

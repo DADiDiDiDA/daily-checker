@@ -465,7 +465,7 @@ class AutomationSettingsDialog(ThemedDialog):
 
         # ---- 分组二：自动化通知（v1.10.1；v1.10.23 每步 + 汇总、队列 + 脚本链）----
         notify_card = _SectionCard("自动化通知", "notify",
-                                   "每步完成 + 整轮结束", pad=14)
+                                   "每步完成 + 可选整轮汇总", pad=14)
         nf = automation.notify_cfg(cfg)
 
         nrow = QHBoxLayout()
@@ -473,9 +473,20 @@ class AutomationSettingsDialog(ThemedDialog):
         self.sw_notify = ToggleSwitch(bool(nf.get("enabled", False)))
         self.sw_notify.toggled.connect(self._sync_notify)
         nrow.addWidget(self.sw_notify)
-        nrow.addWidget(_label("每步完成与整轮结束都通知（钉钉每步，系统通知仅汇总）", 12))
+        nrow.addWidget(_label("开启自动化通知（每步/每任务完成发钉钉；整轮汇总可选）", 12))
         nrow.addStretch(1)
         notify_card.lay.addLayout(nrow)
+
+        # v1.10.25：整轮结束后是否发送统一汇总通知（钉钉汇总 + 可选系统通知）
+        sumrow = QHBoxLayout()
+        sumrow.setSpacing(10)
+        self.sw_summary = ToggleSwitch(bool(nf.get("summary_enabled", True)))
+        self.sw_summary.toggled.connect(self._sync_notify)
+        sumrow.addWidget(self.sw_summary)
+        sumrow.addWidget(_label("整轮结束后发送汇总通知（钉钉汇总 + 可选系统通知）",
+                                11, "text_muted"))
+        sumrow.addStretch(1)
+        notify_card.lay.addLayout(sumrow)
 
         crow2 = QHBoxLayout()
         crow2.setSpacing(8)
@@ -569,10 +580,14 @@ class AutomationSettingsDialog(ThemedDialog):
 
     def _sync_notify(self) -> None:
         on = self.sw_notify.isChecked()
+        sum_on = on and self.sw_summary.isChecked()
         src = self.combo_ding_src.value()
-        for w in (self.combo_timing, self.combo_ding_src, self.btn_notify_test,
-                  self.sw_win_toast, self.ed_template, self.ed_step_template):
+        # 单步/定时/钉钉来源随总开关；汇总模板与系统气泡只在开启整轮汇总时可用
+        for w in (self.sw_summary, self.combo_timing, self.combo_ding_src,
+                  self.btn_notify_test, self.ed_step_template):
             w.setEnabled(on)
+        for w in (self.sw_win_toast, self.ed_template):
+            w.setEnabled(sum_on)
         custom = (src == "custom")
         self.ed_webhook.setEnabled(on and custom)
         self.ed_secret.setEnabled(on and custom)
@@ -653,6 +668,7 @@ class AutomationSettingsDialog(ThemedDialog):
         r["flag_dir"] = self.ed_flag_dir.text().strip() or chain_relay.FLAG_DIR_DEFAULT
         nf = automation.notify_cfg(self.cfg)
         nf["enabled"] = bool(self.sw_notify.isChecked())
+        nf["summary_enabled"] = bool(self.sw_summary.isChecked())
         nf["timing"] = self.combo_timing.value()
         nf["dingtalk_source"] = self.combo_ding_src.value()
         nf["webhook"] = self.ed_webhook.text().strip()

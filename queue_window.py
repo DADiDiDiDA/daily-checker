@@ -236,6 +236,12 @@ class QueueExecWindow(QWidget):
         self._trigger = ""
         self._run_status = ""
         self._slot_cards: dict = {}
+        # v1.10.25：无立即可执行任务、但当天还有刷新点未到时的原地等待状态
+        self._waiting = False
+        self._wait_items: list = []
+        self._wait_until = 0.0
+        self._wait_label = ""
+        self._wait_ph = None
         self._show_completed = bool(
             qe.queue_cfg(cfg)["settings"].get("show_completed", False))
         self._build_ui()
@@ -336,9 +342,80 @@ class QueueExecWindow(QWidget):
         self._trigger = trigger or ""
         self._run_status = "running"
         self._running = True
+        self._waiting = False
+        self._wait_items = []
+        self._wait_until = 0.0
+        self._wait_label = ""
+        self._wait_ph = None
         self.log_box.clear()
         self._rebuild()
         self._update_summary_status()
+
+    # ---------- 等待刷新点（v1.10.25） ----------
+    @staticmethod
+    def _fmt_countdown(sec) -> str:
+        sec = max(0, int(sec))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        return "%02d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
+    def _wait_deadline_text(self) -> str:
+        if not self._wait_until:
+            return "—"
+        return time.strftime("%H:%M", time.localtime(self._wait_until))
+
+    def _wait_remaining_text(self) -> str:
+        if not self._wait_until:
+            return "00:00"
+        return self._fmt_countdown(self._wait_until - time.time())
+
+    def _wait_placeholder_text(self) -> str:
+        n = len(self._wait_items)
+        tail = (" · " + self._wait_label) if self._wait_label else ""
+        return ("等待刷新点 %s · 剩余 %s · %d 项任务到点后自动执行%s"
+                % (self._wait_deadline_text(), self._wait_remaining_text(), n, tail))
+
+    def begin_wait(self, waits: list, label: str = "") -> None:
+        """进入等待刷新点状态：不执行任务，到最近刷新点后由主窗口重新评估。"""
+        self._entries = []
+        self._run_id = ""
+        self._trigger = ""
+        self._run_status = "waiting"
+        self._running = True
+        self._waiting = True
+        self._wait_items = [dict(w) for w in (waits or []) if isinstance(w, dict)]
+        self._wait_until = min(
+            [float(w.get("next_ts") or 0) for w in self._wait_items] or [0.0])
+        self._wait_label = label or ""
+        self.log_box.clear()
+        self._rebuild()
+        self._update_summary_status()
+
+    def update_wait(self, waits: list, label: str | None = None) -> None:
+        """等待期间任务/刷新点变化：刷新等待列表与最近到点时间。"""
+        self._wait_items = [dict(w) for w in (waits or []) if isinstance(w, dict)]
+        self._wait_until = min(
+            [float(w.get("next_ts") or 0) for w in self._wait_items] or [0.0])
+        if label is not None:
+            self._wait_label = label
+        self._waiting = bool(self._wait_items)
+        self._running = self._waiting
+        self._rebuild()
+        self._update_summary_status()
+
+    def end_wait(self, text: str = "") -> None:
+        """退出等待状态（取消等待 / 到点后没有可执行任务）。"""
+        self._waiting = False
+        self._wait_items = []
+        self._wait_until = 0.0
+        self._wait_label = ""
+        self._running = False
+        self._run_status = "stopped"
+        self._rebuild()
+        if text:
+            self.status_lbl.setText(text)
+        else:
+            self._update_summary_status()
 
     def apply_event(self, ev: dict) -> None:
         kind = ev.get("kind")
@@ -367,6 +444,9 @@ class QueueExecWindow(QWidget):
             self._update_summary_status()
         elif kind == "run_done":
             self._running = False
+            self._waiting = False
+            self._wait_items = []
+            self._wait_until = 0.0
             self._run_status = ev.get("status") or ""
             lr = ev.get("last_run") or {}
             if lr.get("entries"):
@@ -396,6 +476,11 @@ class QueueExecWindow(QWidget):
         self._entries = []
         self._running = False
         self._run_status = ""
+        self._waiting = False
+        self._wait_items = []
+        self._wait_until = 0.0
+        self._wait_label = ""
+        self._wait_ph = None
         if isinstance(lr, dict):
             self._entries = []
             for e in (lr.get("entries") or []):
@@ -459,6 +544,13 @@ class QueueExecWindow(QWidget):
     def _rebuild_slots(self) -> None:
         self._clear(self.slots_lay)
         self._slot_cards = {}
+        self._wait_ph = None
+        if self._waiting:
+            self._wait_ph = _label(self._wait_placeholder_text(), 12, "text_dim",
+                                   wrap=True)
+            self._wait_ph.setAlignment(Qt.AlignCenter)
+            self.slots_lay.addWidget(self._wait_ph, 1)
+            return
         running = [e for e in self._entries if e.get("status") == "running"]
         for e in running[:2]:
             card = SlotCard(e)
@@ -482,6 +574,19 @@ class QueueExecWindow(QWidget):
         self._clear(self._pend_lay)
         pending = [(i, e) for i, e in enumerate(self._entries)
                    if e.get("status") == "pending"]
+        if not pending and self._waiting and self._wait_items:
+            self.pending_lbl.setText("等待刷新点（%d）" % len(self._wait_items))
+            self.pending_lbl.setVisible(True)
+            self._pend_scroll.setVisible(True)
+            for i, w in enumerate(self._wait_items):
+                rt = str(w.get("refresh_time") or "")
+                self._pend_lay.addWidget(_PlanRow(
+                    i, w.get("kind") or qe.SCHED_FG,
+                    str(w.get("name") or "未命名任务"),
+                    ("刷新点 %s · 到点后自动执行" % rt) if rt else "到点后自动执行",
+                    "等待刷新", "text_muted"))
+            self._pend_lay.addStretch(1)
+            return
         self.pending_lbl.setText("待执行（%d）" % len(pending) if pending else "")
         self.pending_lbl.setVisible(bool(pending))
         self._pend_scroll.setVisible(bool(pending))
@@ -534,6 +639,12 @@ class QueueExecWindow(QWidget):
         self.done_lay.addStretch(1)
 
     def _update_summary_status(self, done: bool = False) -> None:
+        if self._waiting:
+            self.status_lbl.setText(
+                "等待刷新点 %s · 剩余 %s · 待执行 %d 项"
+                % (self._wait_deadline_text(), self._wait_remaining_text(),
+                   len(self._wait_items)))
+            return
         n = len(self._entries)
         n_done = sum(1 for e in self._entries if e.get("status") == "done")
         n_bad = sum(1 for e in self._entries
@@ -549,6 +660,11 @@ class QueueExecWindow(QWidget):
                                 % (state, n, n_done, n_bad))
 
     def _tick(self) -> None:
+        if self._waiting:
+            if self._wait_ph is not None:
+                self._wait_ph.setText(self._wait_placeholder_text())
+            self._update_summary_status()
+            return
         if not self._slot_cards:
             return
         now = time.time()
@@ -589,7 +705,15 @@ class QueueExecWindow(QWidget):
 
     # ---------- 关窗 ----------
     def closeEvent(self, e) -> None:
-        if self._running:
+        if self._waiting:
+            dlg = _ConfirmDialog(
+                self, "队列正在等待刷新点",
+                "关闭执行窗口将取消等待，刷新点到点后不会自动执行队列。确定关闭并取消等待？")
+            if not dlg.exec():
+                e.ignore()
+                return
+            self.stop_requested.emit()
+        elif self._running:
             dlg = _ConfirmDialog(
                 self, "队列正在运行",
                 "关闭执行窗口将停止正在运行的任务（未执行的任务记为失败，不自动重跑）。确定关闭并停止？")
