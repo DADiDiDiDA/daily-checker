@@ -1032,7 +1032,7 @@ class ForcePauseSettingsDialog(ThemedDialog):
 
     def accept(self) -> None:
         rules = []
-        seen = set()
+        seen = {}
         for e in self._rows:
             raw = e["ed"].text().strip()
             t = qe.norm_hhmm(raw)
@@ -1043,10 +1043,12 @@ class ForcePauseSettingsDialog(ThemedDialog):
             if act not in qe.PAUSE_ACTION_TEXT:
                 self.lbl_err.setText("动作无效")
                 return
-            key = (t, act)
-            if key in seen:
-                continue
-            seen.add(key)
+            if t in seen:
+                if seen[t] == act:
+                    continue
+                self.lbl_err.setText("同一时间点只能设置一个动作：%s" % t)
+                return
+            seen[t] = act
             rules.append({"time": t, "action": act})
         if len(rules) > qe.PAUSE_RULES_MAX:
             self.lbl_err.setText("最多设置 %d 条规则" % qe.PAUSE_RULES_MAX)

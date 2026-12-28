@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import shlex
 import shutil
@@ -108,7 +109,7 @@ def default_queue_cfg() -> dict:
     return {
         "tags": copy.deepcopy(DEFAULT_TAGS),
         "items": [],
-        "settings": dict(DEFAULT_SETTINGS),
+        "settings": copy.deepcopy(DEFAULT_SETTINGS),
     }
 
 
@@ -163,7 +164,9 @@ def latest_refresh_point(now: float, hhmm: str) -> float:
     lt = time.localtime(now)
     cand = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hm[0], hm[1], 0, 0, 0, -1))
     if cand > now:
-        cand -= 86400
+        # v1.10.29：用 mktime 的「日期 -1」归一化算昨天，不用 -86400（夏令时地区差一小时）
+        cand = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - 1,
+                            hm[0], hm[1], 0, 0, 0, -1))
     return cand
 
 
@@ -232,16 +235,20 @@ def _to_number(v, default=0):
         if isinstance(v, bool):
             return default
         n = float(v)
-        if n != n:          # NaN
+        # v1.10.29：拒绝 NaN / inf（json 默认接受 Infinity，int(inf) 会抛 OverflowError 把
+        # sanitize_queue / 配置加载打崩溃）
+        if not math.isfinite(n):
             return default
         return int(n) if n == int(n) else n
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _norm_timeout(v) -> float:
     n = _to_number(v, 0)
-    return n if n and n > 0 else 0
+    if not (n and n > 0):
+        return 0
+    return min(n, 1440)          # v1.10.29：单任务超时上限 1440 分钟（与界面步进器一致）
 
 
 def _norm_refresh(v) -> str:
@@ -391,6 +398,8 @@ def sanitize_queue(q: dict) -> bool:
             "program": (str(raw.get("program") or "").strip()
                         if isinstance(raw.get("program"), str) else ""),
         })
+        if not isinstance(raw.get("program"), str) and raw.get("program"):
+            changed = True
     q["items"] = items_out
 
     # ---- 全局设置 ----
@@ -404,10 +413,10 @@ def sanitize_queue(q: dict) -> bool:
         s_out["default_refresh_time"] = rt
     tmo = _to_number(raw_s.get("default_timeout_min"), 30)
     if tmo and tmo > 0:
-        s_out["default_timeout_min"] = tmo
+        s_out["default_timeout_min"] = max(1, min(1440, tmo))
     bgd = _to_number(raw_s.get("bg_delay_sec"), 3)
     if bgd >= 0:
-        s_out["bg_delay_sec"] = bgd
+        s_out["bg_delay_sec"] = max(0, min(60, bgd))
     brt = _to_number(raw_s.get("bg_ready_timeout_sec"), 60)
     if brt >= 0:
         s_out["bg_ready_timeout_sec"] = int(min(600, brt))
@@ -415,7 +424,7 @@ def sanitize_queue(q: dict) -> bool:
         s_out["bg_ready_timeout_sec"] = 60
     mr = _to_number(raw_s.get("max_retries"), 1)
     if mr >= 0:
-        s_out["max_retries"] = int(mr)
+        s_out["max_retries"] = max(0, min(10, int(mr)))
     rds = _to_number(raw_s.get("retry_delay_sec"), 30)
     if rds >= 0:
         s_out["retry_delay_sec"] = int(min(3600, rds))
@@ -443,7 +452,7 @@ def sanitize_queue(q: dict) -> bool:
             act = str(r.get("action") or "").strip().lower()
             if not t or act not in PAUSE_ACTION_TEXT:
                 continue
-            key = (t, act)
+            key = t
             if key in seen_rules:
                 continue
             seen_rules.add(key)
@@ -2147,6 +2156,8 @@ class QueueRunner:
         self._fg_log_ts = 0.0
         # v1.10.24 运行中热加入：GUI 线程投递新任务批次，主循环下一拍并入 pending
         self._inbox: List[List[dict]] = []
+        # v1.10.29 运行中取消待执行：GUI 线程投递 {item_id: 原因}，只影响 pending
+        self._skip_inbox: List[Tuple[str, str]] = []
         self._inbox_lock = threading.Lock()
         self._finished = False
         self.state = default_state()
@@ -2170,12 +2181,50 @@ class QueueRunner:
             self._inbox.append(batch)
         return True
 
+    def skip_pending(self, reasons: dict) -> bool:
+        """线程安全投递「取消待执行任务」（v1.10.29）。
+
+        运行中删除 / 停用任务或标签筛选变化时，把尚未启动的 pending 条目取消：
+        reasons: {item_id: 原因}。只影响 pending（已运行的不动）；主循环下一拍
+        由 _drain_inbox 处理：移出 pending，标 skipped，detail 以「未执行：」开头
+        （不参与本轮已执行统计与自动重跑）。已结束的轮次返回 False。"""
+        req = []
+        for k, v in (reasons or {}).items():
+            iid = str(k or "").strip()
+            if iid:
+                req.append((iid, str(v or "").strip()))
+        if not req:
+            return False
+        with self._inbox_lock:
+            if self._finished:
+                return False
+            self._skip_inbox.extend(req)
+        return True
+
     def _drain_inbox(self) -> int:
         with self._inbox_lock:
-            if not self._inbox:
-                return 0
             batches = self._inbox
             self._inbox = []
+            skip_req = self._skip_inbox
+            self._skip_inbox = []
+        skipped_now: List[dict] = []
+        if skip_req:
+            skip_map: Dict[str, str] = {}
+            for iid, reason in skip_req:
+                if iid not in skip_map or (not skip_map[iid] and reason):
+                    skip_map[iid] = reason
+            now_txt = format_time(time.time())
+            for e in list(self.pending):
+                iid = str(e.get("item_id") or "")
+                if e.get("status") != "pending" or iid not in skip_map:
+                    continue
+                self.pending.remove(e)
+                e["status"] = "skipped"
+                e["ended_at"] = now_txt
+                e["detail"] = "未执行：" + (skip_map[iid] or "任务已不可执行")
+                skipped_now.append(e)
+        if not batches and not skipped_now:
+            return 0
         known = {str(e.get("item_id") or "") for e in self.entries}
         added: List[dict] = []
         for batch in batches:
@@ -2195,7 +2244,15 @@ class QueueRunner:
                 self.entries.append(it)
                 self.pending.append(it)
                 added.append(it)
+        for it in skipped_now:
+            log.write("取消待执行任务「%s」：%s"
+                      % (it.get("name") or "", it.get("detail") or ""), "WARN")
+            self._entry_ev(it)
         if not added:
+            if skipped_now:
+                if self.last_run is not None:
+                    self.last_run["entries"] = [dict(e) for e in self.entries]
+                    self._save()
             return 0
         for it in added:
             log.write("运行中加入任务「%s」（%s，待执行共 %d 项）"
@@ -2203,8 +2260,9 @@ class QueueRunner:
                          {"fg": "前台", "bg": "后台", "solo": "单独运行"}.get(
                              it.get("kind"), it.get("kind") or ""),
                          len(self.pending)))
-        self.last_run["entries"] = [dict(e) for e in self.entries]
-        self._save()
+        if self.last_run is not None:
+            self.last_run["entries"] = [dict(e) for e in self.entries]
+            self._save()
         self._event(kind="plan", run_id=self.run_id,
                     entries=[dict(e) for e in self.entries],
                     added=[dict(e) for e in added])

@@ -1728,8 +1728,14 @@ class MainWindow(QWidget):
                 return False
             self.toast.show_text("按标签「%s」执行：%d 项" % (names, len(entries)))
         if not entries and not cli_mode:
-            self.page_queue.set_status("本周期日志均已完成，没有可执行任务")
-            self.toast.show_text("本周期日志均已完成，没有可执行任务", ok=False)
+            done_skips = [s for s in skipped
+                          if str(s.get("reason") or "").startswith("本周期日志已完成")]
+            if skipped and len(done_skips) < len(skipped):
+                msg = "没有可执行任务（%d 项已跳过，详见队列页原因）" % len(skipped)
+            else:
+                msg = "本周期日志均已完成，没有可执行任务"
+            self.page_queue.set_status(msg)
+            self.toast.show_text(msg, ok=False)
             return False
         status = ((("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
                    if want else
@@ -2094,10 +2100,15 @@ class MainWindow(QWidget):
             return
         # v1.10.25：结束后日志检查/自动重跑判定期间点停止 → 不再自动重跑
         if getattr(self, "_queue_post_state", "idle") == "checking":
+            was_final = (str(getattr(self, "_queue_post_mode", "") or "") == "final")
             self._queue_post_state = "idle"
+            self._queue_post_mode = ""
             qe.log.write("用户取消队列结束后的日志检查 / 自动重跑", "WARN")
             if self.queue_win is not None:
                 self.queue_win.append_log("[自动检查] 已取消（用户停止）")
+            msg = ("队列已结束（用户取消结束前日常检查）" if was_final
+                   else "队列已结束（用户取消日志检查 / 自动重跑）")
+            self.page_queue.set_status(msg)
             self._finalize_queue_session("stopped")
             return
         w = self.queue_worker
@@ -2159,8 +2170,14 @@ class MainWindow(QWidget):
         entries = summary.get("entries") or []
         n_done = sum(1 for e in entries if e.get("status") == "done")
         n_bad = sum(1 for e in entries if e.get("status") in ("failed", "timeout"))
+        n_skip = sum(1 for e in entries if e.get("status") == "skipped")
         if status == "done":
-            msg = ("队列执行完成：%d 项全部成功" % n_done) if entries else "没有可执行任务"
+            if not entries:
+                msg = "没有可执行任务"
+            elif n_done == 0 and n_bad == 0 and n_skip:
+                msg = "队列结束：%d 项已跳过，没有执行" % n_skip
+            else:
+                msg = "队列执行完成：%d 项全部成功" % n_done
         elif status == "stopped":
             msg = "队列已停止：完成 %d，失败/未执行 %d" % (n_done, n_bad)
         else:
@@ -2207,7 +2224,8 @@ class MainWindow(QWidget):
             QTimer.singleShot(120, self._start_queue_post_check)
             return
         # 2) v1.10.26：队列执行最后触发一次日常检查（不重跑时也刷新结果）
-        if status != "stopped" and final_on:
+        # v1.10.29：本轮没有任何条目（如 CLI --run-queue 时无可执行任务）不跑无意义的检查
+        if status != "stopped" and final_on and entries:
             self._queue_post_state = "checking"
             self._queue_post_mode = "final"
             self.page_queue.set_status("队列执行结束，正在触发一次日常检查（刷新结果）…")
@@ -3839,11 +3857,49 @@ class MainWindow(QWidget):
                                 if on else {})
         self.page_home.refresh_stats()
 
+    def _queue_skip_invalid_pending(self) -> None:
+        """运行中队列配置变更：取消已删除 / 已停用 / 不再满足标签筛选的待执行任务（v1.10.29）。
+
+        只影响主循环里尚未启动的 pending 条目（已运行 / 已完成的不管）；
+        由 QueueRunner.skip_pending 线程安全投递。"""
+        worker = getattr(self, "queue_worker", None)
+        if worker is None or not getattr(self, "_queue_running", False):
+            return
+        try:
+            q = qe.queue_cfg(self.cfg)
+            items = {str(it.get("id") or ""): it for it in q["items"]}
+            want = [str(t) for t in (getattr(self, "_queue_tag_filter", []) or []) if t]
+            req = {}
+            for iid in (getattr(self, "_queue_known_ids", set()) or set()):
+                iid = str(iid or "")
+                if not iid:
+                    continue
+                it = items.get(iid)
+                if it is None:
+                    req[iid] = "任务已删除"
+                elif not it.get("enabled", True):
+                    req[iid] = "任务已停用"
+                else:
+                    pn = str(it.get("program") or "").strip()
+                    prog = qe.resolve_program_ref(self.cfg, pn) if pn else None
+                    path = str(it.get("path") or "").strip() or str((prog or {}).get("path") or "").strip()
+                    if pn and prog is None:
+                        req[iid] = "程序库条目已不存在"
+                    elif not path:
+                        req[iid] = "未填写程序路径"
+                    elif want and not all(t in (it.get("tags") or []) for t in want):
+                        req[iid] = "不再满足标签筛选"
+            if req and hasattr(worker, "skip_pending"):
+                worker.skip_pending(req)
+        except Exception:
+            pass
+
     def _on_queue_cfg_changed(self) -> None:
         """队列配置落盘；v1.10.12 起队列改动可能写回程序库，同步刷新程序库页。
 
         v1.10.24：队列运行中编辑队列（新增/启用/修改）→ 立即按新配置重估并
-        把新可执行的任务热加入当前轮次。"""
+        把新可执行的任务热加入当前轮次。v1.10.29：运行中删除/停用/改标签的
+        待执行任务也会被取消（标 skipped，不执行）。"""
         self._save_cfg()
         if getattr(self, "page_programs", None) is not None:
             self.page_programs.reload()
@@ -3851,6 +3907,7 @@ class MainWindow(QWidget):
             self._refresh_queue_cycle_meta()
             self._queue_wait_replan()
         elif getattr(self, "_queue_running", False):
+            self._queue_skip_invalid_pending()
             self._refresh_queue_cycle_meta()
             self._hot_add_from_plan()
 
