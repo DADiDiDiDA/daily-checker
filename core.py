@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.29"
+APP_VERSION = "1.10.31"
 
 # ==================== 监控配置 ====================
 
@@ -74,6 +74,113 @@ DEFAULT_DING = {
     "webhook": "",
     "secret": "",
 }
+
+# ---------------------------------------------------------------- 额外通知（日常检查结束自动推送）
+# v1.10.31：由旧的「每天首次检查后自动发送」开关升级为三档。
+AUTO_NOTIFY_MODES = (
+    ("daily_first", "仅每日首次"),
+    ("always", "每次检查都发送"),
+    ("off", "不发送"),
+)
+AUTO_NOTIFY_MODE_KEYS = tuple(k for k, _ in AUTO_NOTIFY_MODES)
+
+# 通知渠道合并为一个下拉：替代原来两个独立开关（可多选组合）
+NOTIFY_CHANNEL_CHOICES = (
+    ("dingtalk", "仅钉钉机器人"),
+    ("windows", "仅 Windows 系统通知"),
+    ("both", "钉钉机器人 + 系统通知"),
+    ("none", "不通知"),
+)
+
+
+def auto_notify_mode(cfg: dict) -> str:
+    """日常检查结束后的自动推送档位；兼容旧 background.auto_notify 布尔值。"""
+    bg = (cfg or {}).get("background") or {}
+    mode = str(bg.get("auto_notify_mode") or "").strip()
+    if mode in AUTO_NOTIFY_MODE_KEYS:
+        return mode
+    return "off" if not bg.get("auto_notify", True) else "daily_first"
+
+
+def set_auto_notify_mode(cfg: dict, mode: str) -> str:
+    """写入三档模式并同步旧 auto_notify 布尔值（供尚未迁移的调用方读取）。"""
+    mode = str(mode or "").strip()
+    if mode not in AUTO_NOTIFY_MODE_KEYS:
+        mode = "daily_first"
+    bg = (cfg or {}).setdefault("background", {})
+    if not isinstance(bg, dict):
+        bg = {}
+        (cfg or {})["background"] = bg
+    bg["auto_notify_mode"] = mode
+    bg["auto_notify"] = mode != "off"
+    return mode
+
+
+def notify_channel_choice(chans) -> str:
+    """把渠道列表归一成下拉选项 key。"""
+    cs = {str(c) for c in (chans or []) if c in ("dingtalk", "windows")}
+    if cs == {"dingtalk", "windows"}:
+        return "both"
+    if "dingtalk" in cs:
+        return "dingtalk"
+    if "windows" in cs:
+        return "windows"
+    return "none"
+
+
+def channels_of_choice(choice: str) -> List[str]:
+    s = str(choice or "none")
+    if s == "both":
+        return ["dingtalk", "windows"]
+    if s in ("dingtalk", "windows"):
+        return [s]
+    return []
+
+
+def notify_separate(cfg: dict) -> bool:
+    """是否分别设置「自动化通知」与「日常检查通知」的渠道与钉钉凭据（v1.10.31）。
+
+    显式配置优先；旧配置若已给自动化单独配过 Webhook，默认视作已分离以保留原行为。
+    """
+    nf = (cfg or {}).get("notify")
+    if isinstance(nf, dict) and isinstance(nf.get("separate"), bool):
+        return nf["separate"]
+    an = ((cfg or {}).get("automation") or {}).get("notify")
+    if (isinstance(an, dict)
+            and str(an.get("dingtalk_source") or "") == "custom"
+            and str(an.get("webhook") or "").strip()):
+        return True
+    return False
+
+
+def set_notify_separate(cfg: dict, on: bool) -> None:
+    nf = (cfg or {}).setdefault("notify", {})
+    if not isinstance(nf, dict):
+        nf = {}
+        (cfg or {})["notify"] = nf
+    nf["separate"] = bool(on)
+
+
+def migrate_notify_v11031(cfg: dict) -> bool:
+    """v1.10.31 通知设置迁移：补齐三档额外通知与「分别设置通知方式」开关。"""
+    if not isinstance(cfg, dict):
+        return False
+    changed = False
+    bg = cfg.get("background")
+    if isinstance(bg, dict) and "auto_notify_mode" not in bg:
+        bg["auto_notify_mode"] = auto_notify_mode(cfg)
+        bg["auto_notify"] = bg["auto_notify_mode"] != "off"
+        changed = True
+    nf = cfg.get("notify")
+    if not isinstance(nf, dict):
+        nf = {}
+        cfg["notify"] = nf
+        changed = True
+    if not isinstance(nf.get("separate"), bool):
+        nf["separate"] = notify_separate(cfg)
+        changed = True
+    return changed
+
 
 # ---------------------------------------------------------------- 推送模板
 # 四条通知正文可在设置页「编辑推送信息」里自定义。模板用 {占位符} 插入动态清单，
@@ -1100,6 +1207,7 @@ def load_config() -> dict:
     _migrate_merge_m9a(cfg)
     _migrate_rule_advanced(cfg)
     _migrate_missing_program(cfg)
+    migrate_notify_v11031(cfg)
     _sanitize_check_cfg(cfg)
     return cfg
 
@@ -1378,14 +1486,17 @@ def notify_today_text(cfg: dict) -> str:
 
 
 def plan_notify(*, cli_mode: bool, cli_notify: bool, auto: bool,
-                cancelled: bool, channels, already_today: bool) -> Tuple[bool, str]:
+                cancelled: bool, channels, already_today: bool,
+                auto_mode: Optional[str] = None) -> Tuple[bool, str]:
     """这一轮检查结束后要不要推送、来源标记是什么。
 
-    规则（与设置页文案一致）：
+    规则（与设置页文案一致，v1.10.31 三档额外通知）：
     - 没有开启任何通知方式 → 不发（否则界面会说「正在推送」却什么都没发）
     - 检查被中途停止 → 不发
     - 命令行显式 --notify → 发，且不受「今天已推送」限制（用户明确要求）
-    - 其余（手动 / 定时 / 后台）→ 开关打开且今天还没推过才发
+    - 自动推送档位 off → 不发；always → 每次检查都发（忽略今日已推）；
+      daily_first → 今天还没推过才发
+    - auto_mode 省略时按旧 auto 布尔值推导（daily_first / off），兼容旧调用
     返回 (是否发送, 来源)；来源用于记录「今天这条是谁发的」。
     """
     source = "cli" if cli_mode else "auto"
@@ -1395,7 +1506,13 @@ def plan_notify(*, cli_mode: bool, cli_notify: bool, auto: bool,
         return False, source
     if cli_mode:
         return bool(cli_notify), "cli"
-    return (bool(auto) and not already_today), "auto"
+    mode = auto_mode if auto_mode in AUTO_NOTIFY_MODE_KEYS else (
+        "daily_first" if auto else "off")
+    if mode == "off":
+        return False, "auto"
+    if mode == "always":
+        return True, "auto"
+    return (not already_today), "auto"
 
 
 def rule_text_bare(rule: dict) -> str:

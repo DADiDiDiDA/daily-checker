@@ -815,8 +815,9 @@ def notify_cfg(cfg: dict) -> dict:
         n = {}
         a["notify"] = n
     n.setdefault("enabled", False)
-    # v1.10.25 整轮结束汇总通知开关（每步/每任务单条钉钉通知不受影响）
+    # v1.10.25 整轮结束汇总通知开关；v1.10.31 单步/单任务通知开关（粒度分段）
     n.setdefault("summary_enabled", True)
+    n.setdefault("step_enabled", True)
     n.setdefault("timing", "always")
     if n["timing"] not in NOTIFY_TIMINGS:
         n["timing"] = "always"
@@ -828,6 +829,21 @@ def notify_cfg(cfg: dict) -> dict:
     n.setdefault("webhook", "")
     n.setdefault("secret", "")
     n.setdefault("windows_toast", False)
+    # v1.10.31 自动化独立通知渠道：分别设置模式下由本字段决定；统一模式下沿用日常检查
+    raw_ch = n.get("channels")
+    if isinstance(raw_ch, str):
+        raw_ch = [raw_ch]
+    if isinstance(raw_ch, list):
+        n["channels"] = [c for c in raw_ch if c in ("dingtalk", "windows")]
+    else:
+        ch = []
+        if (n["dingtalk_source"] == "custom"
+                or str(n.get("webhook") or "").strip()
+                or not core.notify_separate(cfg)):
+            ch.append("dingtalk")
+        if n["windows_toast"]:
+            ch.append("windows")
+        n["channels"] = ch
     tpl = n.get("template")
     if not isinstance(tpl, str) or not tpl.strip():
         n["template"] = DEFAULT_NOTIFY_TEMPLATE
@@ -837,11 +853,31 @@ def notify_cfg(cfg: dict) -> dict:
     return n
 
 
+def notify_channels(cfg: dict, nf: Optional[dict] = None) -> List[str]:
+    """自动化通知实际使用的渠道列表（v1.10.31）。
+
+    统一模式 → 沿用日常检查的渠道；分别设置模式 → 用 automation.notify.channels。
+    """
+    if not core.notify_separate(cfg):
+        return core.get_notify_channels(cfg)
+    n = notify_cfg(cfg) if nf is None else (nf or {})
+    ch = n.get("channels")
+    if isinstance(ch, str):
+        ch = [ch]
+    if isinstance(ch, list):
+        return [c for c in ch if c in ("dingtalk", "windows")]
+    return (["dingtalk"] if str(n.get("dingtalk_source") or "daily") != "daily"
+            else []) + (["windows"] if n.get("windows_toast") else [])
+
+
 def notify_dingtalk_creds(cfg: dict, nf: Optional[dict] = None) -> Tuple[str, str, str]:
-    """自动化通知实际使用的钉钉凭据 (webhook, secret, 来源)。"""
-    n = notify_cfg(cfg) if nf is None else nf
-    source = str(n.get("dingtalk_source") or "daily")
-    if source == "daily":
+    """自动化通知实际使用的钉钉凭据 (webhook, secret, 来源)。
+
+    统一模式 → 沿用日常检查的钉钉机器人；分别设置模式 → 用自动化的独立凭据，
+    支持自动化与日常检查各用一个钉钉机器人。
+    """
+    n = notify_cfg(cfg) if nf is None else (nf or {})
+    if not core.notify_separate(cfg):
         d = cfg.get("dingtalk") if isinstance(cfg, dict) else None
         d = d if isinstance(d, dict) else {}
         return (str(d.get("webhook") or "").strip(),
@@ -1035,6 +1071,30 @@ def render_queue_notify_text(cfg: dict, name: str, status: str,
     return render_summary_notify_text(cfg, "队列执行", name or "队列执行",
                                       status, started_ts, ended_ts,
                                       _queue_result_lines(entries), "无任务记录")
+
+
+def migrate_notify_v11031(cfg: dict) -> bool:
+    """v1.10.31：把旧 windows_toast / dingtalk_source 同步成独立通知渠道。"""
+    n = automation_cfg(cfg).get("notify")
+    if not isinstance(n, dict):
+        return False
+    changed = False
+    old = n.get("channels")
+    ch = [c for c in old if c in ("dingtalk", "windows")] if isinstance(old, list) else None
+    if ch is None:
+        ch = []
+        src = str(n.get("dingtalk_source") or "daily")
+        is_sep = core.notify_separate(cfg)
+        if (is_sep and src == "custom") or (src == "custom" and str(n.get("webhook") or "").strip()):
+            ch.append("dingtalk")
+        if n.get("windows_toast"):
+            ch.append("windows")
+        n["channels"] = ch
+        changed = True
+    elif bool(n.get("windows_toast")) != ("windows" in ch):
+        n["windows_toast"] = "windows" in ch
+        changed = True
+    return changed
 
 
 def migrate_notify_v11023(cfg: dict) -> bool:

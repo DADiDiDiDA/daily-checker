@@ -15,9 +15,9 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEd
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from theme import GLYPH, THEME, glyph_font, icon_font_family, rgba, scoped, tint
-from widgets import (Card, Chip, ElideLabel, NumberStepper, ThemedCombo, ToggleSwitch,
-                     WrapLabel)
+from theme import GLYPH, THEME, flat, glyph_font, icon_font_family, rgba, scoped, tint
+from widgets import (Card, Chip, ElideLabel, NumberStepper, SegmentedControl,
+                     ThemedCombo, ToggleSwitch, WrapLabel)
 from pages import ThemedDialog, retint_subtree
 
 import core
@@ -985,11 +985,16 @@ class ForcePauseSettingsDialog(ThemedDialog):
         arow.addStretch(1)
         self.body.addLayout(arow)
 
+        delay_opts = [(str(v), "%d 秒" % v) for v in (5, 10, 15, 30, 60, 120, 300, 600)]
+        cur_delay = str(max(5, min(600, int(self.result_delay))))
+        if cur_delay not in [k for k, _ in delay_opts]:
+            delay_opts.append((cur_delay, cur_delay + " 秒"))
+            delay_opts.sort(key=lambda kv: int(kv[0]))
         drow = QHBoxLayout()
         drow.setSpacing(8)
         drow.addWidget(_label("动作前倒计时", 12), 1)
-        self.spin_delay = NumberStepper(max(5, int(self.result_delay)), 5, 600, 5, " 秒", 116)
-        drow.addWidget(self.spin_delay)
+        self.combo_delay = ThemedCombo(delay_opts, cur_delay, 118)
+        drow.addWidget(self.combo_delay)
         self.body.addLayout(drow)
         self.body.addWidget(_label(
             "到点后先停止并清理队列，再进入倒计时；倒计时结束自动执行动作，也可点「立即执行」或「取消」。",
@@ -1055,7 +1060,7 @@ class ForcePauseSettingsDialog(ThemedDialog):
             return
         self.lbl_err.setText("")
         self.result_rules = rules
-        self.result_delay = int(self.spin_delay.value())
+        self.result_delay = int(self.combo_delay.value() or 30)
         super().accept()
 
 
@@ -1074,70 +1079,83 @@ class GlobalSettingsDialog(ThemedDialog):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll.setMinimumHeight(360)
         self._scroll.setMaximumHeight(520)
-        wrap = QWidget()
-        form = QVBoxLayout(wrap)
-        form.setContentsMargins(0, 0, 6, 0)
-        form.setSpacing(8)
-        self._scroll.setWidget(wrap)
+        # 顶部分段切换：常用 / 高级，避免一长串配置挤满屏幕
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(10)
+        self.seg_tab = SegmentedControl([("common", "常用"), ("advanced", "高级")], "common")
+        self.seg_tab.changed.connect(self._switch_tab)
+        tab_row.addWidget(self.seg_tab)
+        tab_row.addStretch(1)
+        outer_body.addLayout(tab_row)
         outer_body.addWidget(self._scroll)
-        self.body = form
 
-        self.body.addWidget(_label("全局刷新时间（仅对未单独设置刷新时间的任务生效；HH:MM）",
-                                   11, "text_muted"))
-        self.ed_refresh = _line_edit("04:00", s.get("default_refresh_time", "04:00"))
-        self.body.addWidget(self.ed_refresh)
+        # 两页挂在同一容器里切换显隐：若用 QScrollArea.setWidget 反复替换，
+        # Qt 会析构旧页，切回「常用」时控件全部失效（C++ 对象已删除）。
+        self.page_common = QWidget()
+        flat(self.page_common)
+        self.page_advanced = QWidget()
+        flat(self.page_advanced)
+        holder = QWidget()
+        flat(holder)
+        holder_lay = QVBoxLayout(holder)
+        holder_lay.setContentsMargins(0, 0, 6, 0)
+        holder_lay.setSpacing(0)
+        holder_lay.addWidget(self.page_common)
+        holder_lay.addWidget(self.page_advanced)
+        self._scroll.setWidget(holder)
 
-        def _row(title: str, widget: QWidget, hint: str = ""):
+        common = QVBoxLayout(self.page_common)
+        common.setContentsMargins(0, 0, 0, 0)
+        common.setSpacing(8)
+        advanced = QVBoxLayout(self.page_advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.setSpacing(8)
+        self.body = common
+
+        def _row(lay: QVBoxLayout, title: str, widget: QWidget, hint: str = ""):
             row = QHBoxLayout()
             row.setSpacing(8)
             row.addWidget(_label(title, 12), 1)
             if hint:
                 row.addWidget(_label(hint, 10, "text_muted"))
             row.addWidget(widget)
-            self.body.addLayout(row)
+            lay.addLayout(row)
 
-        self.spin_timeout = NumberStepper(int(s.get("default_timeout_min") or 30),
-                                          1, 1440, 1, " 分钟", 116)
-        _row("默认超时时间", self.spin_timeout, "单任务留空/0 时使用")
-        self.spin_delay = NumberStepper(int(s.get("bg_delay_sec") or 0),
-                                        0, 60, 1, " 秒", 116)
-        _row("后台启动后延迟", self.spin_delay, "后台进程起成功后至少等多久再起前台")
-        self.spin_bg_ready = NumberStepper(
-            int(s.get("bg_ready_timeout_sec")
-                if s.get("bg_ready_timeout_sec") is not None else 60),
-            0, 600, 5, " 秒", 116)
-        _row("后台就绪等待上限", self.spin_bg_ready,
-             "等后台程序与游戏进程全部拉起再起前台；超时则继续")
-        self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
-                                          0, 10, 1, " 次", 116)
-        _row("失败自动重跑上限", self.spin_retries, "每次执行会话内")
-        self.spin_retry_delay = NumberStepper(
-            int(s.get("retry_delay_sec") if s.get("retry_delay_sec") is not None else 30),
-            0, 600, 5, " 秒", 116)
-        _row("重跑前等待", self.spin_retry_delay,
-             "失败后先等多久再二次启动（0 = 立即重跑）")
-        self.spin_conc = NumberStepper(int(s.get("concurrency") or 2),
-                                       1, 2, 1, " 个", 116)
-        _row("并发上限", self.spin_conc, "默认 2（预留可配）")
-        self.combo_finish_mode = ThemedCombo(
-            [(k, qe.FINISH_MODE_TEXT[k]) for k in qe.FINISH_MODES],
-            s.get("finish_mode", "script_closed"), 176)
-        _row("结束判定", self.combo_finish_mode, "任务何时算结束（同脚本链）")
+        self.body.addWidget(_label("全局刷新时间（仅对未单独设置刷新时间的任务生效；HH:MM）",
+                                   11, "text_muted"))
+        self.ed_refresh = _line_edit("04:00", s.get("default_refresh_time", "04:00"))
+        self.body.addWidget(self.ed_refresh)
+
+        # 合并原「结束后自动检查日志 / 队列结束时触发一次日常检查」两个开关
+        self.seg_end_check = SegmentedControl(
+            [("none", "不检查"), ("final", "仅日常检查"), ("rerun", "检查并自动重跑")],
+            "rerun" if s.get("auto_rerun", True)
+            else ("final" if s.get("final_check", True) else "none"))
+        self.seg_end_check.changed.connect(self._sync_end_check)
+        erow = QHBoxLayout()
+        erow.setSpacing(8)
+        erow.addWidget(_label("结束后检查", 12), 1)
+        erow.addWidget(self.seg_end_check)
+        self.body.addLayout(erow)
         self.body.addWidget(_label(
-            "结束判定与脚本链一致：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
-            "启动后秒退且返回码非 0 判失败）；游戏退出 = 盯游戏进程，程序运行时"
-            "游戏进程退出即算结束（至少运行 5 秒）；游戏或脚本进程退出 = 任一满足"
-            "即结束。任务结束（完成/失败/超时/停止）后都会关闭该任务对应的游戏或"
-            "模拟器（模拟器按 M9A 配置的多开号精确关闭）。",
+            "启动队列前按各任务刷新时间核对该周期日志：已完成跳过、未完成执行；"
+            "自动重跑每项每周期 1 次（最多），手动执行时所有未完成项全部再跑一次；"
+            "运行中可继续编辑，到刷新点的任务每 30 秒自动重估并入队。",
             10, "text_muted", wrap=True))
 
-        srow = QHBoxLayout()
-        srow.setSpacing(10)
-        self.sw_show = ToggleSwitch(bool(s.get("show_completed", False)))
-        srow.addWidget(self.sw_show)
-        srow.addWidget(_label("执行窗口默认显示已完成任务", 12))
-        srow.addStretch(1)
-        self.body.addLayout(srow)
+        frow = QHBoxLayout()
+        frow.setSpacing(10)
+        self.sw_final_notify = ToggleSwitch(bool(s.get("final_check_notify", False)))
+        self.sw_final_notify.toggled.connect(self._sync_end_check)
+        frow.addWidget(self.sw_final_notify)
+        frow.addWidget(_label("结束后发送通知（日常检查）", 12))
+        frow.addStretch(1)
+        self.body.addLayout(frow)
+        self.lbl_final_notify = _label(
+            "开启后队列结束时的日常检查会按「设置 → 通知」里的渠道与"
+            "「额外通知」档位发送一次日常检查结果；自动化的结束汇总通知不受影响。",
+            10, "text_muted", wrap=True)
+        self.body.addWidget(self.lbl_final_notify)
 
         qrow = QHBoxLayout()
         qrow.setSpacing(10)
@@ -1147,29 +1165,13 @@ class GlobalSettingsDialog(ThemedDialog):
         qrow.addStretch(1)
         self.body.addLayout(qrow)
 
-        arow = QHBoxLayout()
-        arow.setSpacing(10)
-        self.sw_auto_rerun = ToggleSwitch(bool(s.get("auto_rerun", True)))
-        arow.addWidget(self.sw_auto_rerun)
-        arow.addWidget(_label("结束后自动检查日志：未完成的任务自动重跑（每项每周期 1 次）",
-                              12))
-        arow.addStretch(1)
-        self.body.addLayout(arow)
-        self.body.addWidget(_label(
-            "启动队列前按各任务刷新时间核对该周期日志：已完成的任务跳过，未完成的才执行；"
-            "手动点「执行队列」时未完成项会全部再执行一次（不受自动重跑次数限制）。"
-            "运行中可继续新增/启用/修改任务：新可执行的任务会立即加入当前轮次；"
-            "刷新时间到点的任务每 30 秒自动重估并入队。没有可执行任务但当天还有"
-            "刷新点未到时，会原地等待到点后自动执行。",
-            10, "text_muted", wrap=True))
-
-        frow = QHBoxLayout()
-        frow.setSpacing(10)
-        self.sw_final_check = ToggleSwitch(bool(s.get("final_check", True)))
-        frow.addWidget(self.sw_final_check)
-        frow.addWidget(_label("队列结束时触发一次日常检查（静默刷新结果与历史）", 12))
-        frow.addStretch(1)
-        self.body.addLayout(frow)
+        srow = QHBoxLayout()
+        srow.setSpacing(10)
+        self.sw_show = ToggleSwitch(bool(s.get("show_completed", False)))
+        srow.addWidget(self.sw_show)
+        srow.addWidget(_label("执行窗口默认显示已完成任务", 12))
+        srow.addStretch(1)
+        self.body.addLayout(srow)
 
         self._pause_rules = [dict(r) for r in (s.get("force_pause_rules") or [])
                              if isinstance(r, dict)]
@@ -1186,10 +1188,60 @@ class GlobalSettingsDialog(ThemedDialog):
         self.body.addLayout(prow)
         self._refresh_pause_label()
 
+        # ---------- 高级：调度与重试参数 ----------
+        self.body = advanced
+        self.body.addWidget(_label("调度与超时（一般保持默认）", 11, "text_muted"))
+        self.spin_timeout = NumberStepper(int(s.get("default_timeout_min") or 30),
+                                          1, 1440, 1, " 分钟", 116)
+        _row(self.body, "默认超时时间", self.spin_timeout, "单任务留空/0 时使用")
+        self.spin_delay = NumberStepper(int(s.get("bg_delay_sec") or 0),
+                                        0, 60, 1, " 秒", 116)
+        _row(self.body, "后台启动后延迟", self.spin_delay, "后台进程起成功后至少等多久再起前台")
+        self.spin_bg_ready = NumberStepper(
+            int(s.get("bg_ready_timeout_sec")
+                if s.get("bg_ready_timeout_sec") is not None else 60),
+            0, 600, 5, " 秒", 116)
+        _row(self.body, "后台就绪等待上限", self.spin_bg_ready,
+             "等后台程序与游戏进程全部拉起再起前台；超时则继续")
+        self.spin_retries = NumberStepper(int(s.get("max_retries") or 0),
+                                          0, 10, 1, " 次", 116)
+        _row(self.body, "失败自动重跑上限", self.spin_retries, "每次执行会话内")
+        self.spin_retry_delay = NumberStepper(
+            int(s.get("retry_delay_sec") if s.get("retry_delay_sec") is not None else 30),
+            0, 600, 5, " 秒", 116)
+        _row(self.body, "重跑前等待", self.spin_retry_delay,
+             "失败后先等多久再二次启动（0 = 立即重跑）")
+        self.spin_conc = NumberStepper(int(s.get("concurrency") or 2),
+                                       1, 2, 1, " 个", 116)
+        _row(self.body, "并发上限", self.spin_conc, "默认 2（预留可配）")
+        self.combo_finish_mode = ThemedCombo(
+            [(k, qe.FINISH_MODE_TEXT[k]) for k in qe.FINISH_MODES],
+            s.get("finish_mode", "script_closed"), 176)
+        _row(self.body, "结束判定", self.combo_finish_mode, "任务何时算结束（同脚本链）")
+        self.body.addWidget(_label(
+            "结束判定与脚本链一致：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
+            "启动后秒退且返回码非 0 判失败）；游戏退出 = 盯游戏进程，程序运行时"
+            "游戏进程退出即算结束（至少运行 5 秒）；游戏或脚本进程退出 = 任一满足"
+            "即结束。任务结束（完成/失败/超时/停止）后都会关闭该任务对应的游戏或"
+            "模拟器（模拟器按 M9A 配置的多开号精确关闭）。",
+            10, "text_muted", wrap=True))
+
+        self._sync_end_check()
+        self._switch_tab("common")
         self.body = outer_body
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
+
+    def _switch_tab(self, key: str) -> None:
+        show_common = key == "common"
+        self.page_common.setVisible(show_common)
+        self.page_advanced.setVisible(not show_common)
+
+    def _sync_end_check(self, *_):
+        enabled = self.seg_end_check.value() != "none"
+        self.sw_final_notify.setEnabled(enabled)
+        self.lbl_final_notify.setEnabled(enabled)
 
     def _refresh_pause_label(self) -> None:
         if not self._pause_rules:
@@ -1227,8 +1279,11 @@ class GlobalSettingsDialog(ThemedDialog):
         s["finish_mode"] = self.combo_finish_mode.value()
         s["show_completed"] = bool(self.sw_show.isChecked())
         s["quit_after_run"] = bool(self.sw_quit_after.isChecked())
-        s["auto_rerun"] = bool(self.sw_auto_rerun.isChecked())
-        s["final_check"] = bool(self.sw_final_check.isChecked())
+        end_check = self.seg_end_check.value()
+        s["auto_rerun"] = end_check == "rerun"
+        s["final_check"] = end_check in ("final", "rerun")
+        s["final_check_notify"] = (end_check != "none"
+                                   and bool(self.sw_final_notify.isChecked()))
         s["force_pause_rules"] = [dict(r) for r in self._pause_rules]
         s["force_pause_delay_sec"] = int(self._pause_delay)
         super().accept()

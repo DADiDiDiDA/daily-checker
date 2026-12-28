@@ -72,6 +72,8 @@ DEFAULT_SETTINGS = {
     "auto_rerun": True,
     # v1.10.26 队列结束时触发一次日常检查（即使不自动重跑，也刷新检查结果/历史）
     "final_check": True,
+    # v1.10.31 队列结束后的日常检查是否发送日常检查通知（默认关闭，避免与自动化汇总重复）
+    "final_check_notify": False,
     # v1.10.26 定时强制暂停规则：[{"time": "HH:MM", "action": "stop|exit|reboot|shutdown|sleep"}]
     "force_pause_rules": [],
     # 定时强制暂停后，执行电源动作前的倒计时秒数（可取消）
@@ -438,6 +440,7 @@ def sanitize_queue(q: dict) -> bool:
     s_out["quit_after_run"] = bool(raw_s.get("quit_after_run", True))
     s_out["auto_rerun"] = bool(raw_s.get("auto_rerun", True))
     s_out["final_check"] = bool(raw_s.get("final_check", True))
+    s_out["final_check_notify"] = bool(raw_s.get("final_check_notify", False))
     # 定时强制暂停规则：时间合法 + 动作合法 + 去重，最多 30 条
     raw_rules = raw_s.get("force_pause_rules")
     rules_out = []
@@ -630,6 +633,39 @@ def tag_names_of_ids(tag_ids, tags: List[dict]) -> List[str]:
         if t is not None and t.get("name") not in out:
             out.append(str(t.get("name") or tid))
     return out
+
+
+def resolve_item_refs(cfg: dict, refs) -> Tuple[bool, List[str], str]:
+    """把命令行 --item 传入的任务名 / 任务 id 解析成队列 item_id 列表（v1.10.30）。"""
+    want = [str(r).strip() for r in (refs or []) if str(r or "").strip()]
+    if not want:
+        return True, [], ""
+    items = queue_cfg(cfg)["items"]
+    by_id = {str(it.get("id") or ""): it for it in items}
+    out: List[str] = []
+    unknown: List[str] = []
+    for ref in want:
+        if ref in by_id:
+            if ref not in out:
+                out.append(ref)
+            continue
+        hit = [str(it.get("id") or "") for it in items
+               if str(it.get("name") or "").strip() == ref]
+        if not hit:
+            hit = [str(it.get("id") or "") for it in items
+                   if str(it.get("name") or "").strip().lower() == ref.lower()]
+        if not hit:
+            unknown.append(ref)
+            continue
+        for iid in hit:
+            if iid and iid not in out:
+                out.append(iid)
+    if unknown:
+        avail = "、".join(str(it.get("name") or it.get("id") or "")
+                          for it in items) or "无"
+        return False, [], "未找到队列任务：%s（可用任务：%s）" % (
+            "、".join(unknown), avail)
+    return True, out, ""
 
 
 # ==================== 队列项 CRUD ====================
@@ -1113,7 +1149,8 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                          exclude_ids=None,
                          force_ids=None,
                          cycle_meta: Optional[dict] = None,
-                         manual: bool = False
+                         manual: bool = False,
+                         only_ids=None
                          ) -> Tuple[List[dict], List[dict]]:
     """生成执行列表（v1.10.26：按「当周期日志是否完成」判定跳过/执行）。
 
@@ -1141,6 +1178,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     checks = check_states or {}
     excl = {str(x) for x in (exclude_ids or []) if str(x or "").strip()}
     forced = {str(x) for x in (force_ids or []) if str(x or "").strip()}
+    only = {str(x) for x in (only_ids or []) if str(x or "").strip()}
     cycle_mode = cycle_meta is not None
     entries: List[dict] = []
     skipped: List[dict] = []
@@ -1149,6 +1187,8 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
         iid = it.get("id") or ""
         if iid and iid in excl:
             continue
+        if only and iid not in only:
+            continue          # v1.10.30：命令行 --item 指定的任务范围（其它任务不参与也不消耗状态）
         ist = item_state(st, iid)
         prog_name = str(it.get("program") or "").strip()
         prog = resolve_program_ref(cfg, prog_name) if prog_name else None

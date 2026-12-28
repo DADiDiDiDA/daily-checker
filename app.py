@@ -481,6 +481,15 @@ class MainWindow(QWidget):
                 core.save_config(self.cfg)
         except Exception as _e:
             print("[migrate] v1.10.23 failed: %r" % (_e,))
+        # v1.10.31 迁移：三档额外通知 + 分别设置通知方式 + 自动化独立渠道
+        try:
+            _m31 = core.migrate_notify_v11031(self.cfg)
+            if automation.migrate_notify_v11031(self.cfg):
+                _m31 = True
+            if _m31:
+                core.save_config(self.cfg)
+        except Exception as _e:
+            print("[migrate] v1.10.31 failed: %r" % (_e,))
         # 运行期日志/残留文件：只删超过 7 天没再写过的，不碰今天在用
         core.cleanup_runtime()
 
@@ -499,6 +508,7 @@ class MainWindow(QWidget):
         # v1.10.24 运行中热加入：本轮标签筛选、已在执行列表里的任务 id、定时重估
         self._queue_tag_filter: list = []
         self._queue_known_ids: set = set()
+        self._queue_only_ids: list = []      # v1.10.30：命令行 --item 限定的任务 id（UI 为空）
         self._queue_replan_timer = QTimer(self)
         self._queue_replan_timer.setInterval(30000)
         self._queue_replan_timer.timeout.connect(self._hot_add_from_plan)
@@ -511,6 +521,7 @@ class MainWindow(QWidget):
         self._queue_wait_timer.timeout.connect(self._on_queue_wait_tick)
         self._queue_post_state = "idle"     # idle / checking（等待日志检查结果）
         self._queue_post_mode = ""          # rerun（自动重跑判定）/ final（结束前日常检查）
+        self._queue_final_notified = False  # 本次队列会话是否已发过结束日常检查通知
         self._queue_last_entries: list = []
         self._queue_last_round_status = ""
         self._queue_cycle_meta_cache: dict = {}
@@ -553,7 +564,9 @@ class MainWindow(QWidget):
         self._cli_seq_tags: list = []
         self._cli_seq_ctx: dict = {}
         self._cli_seq_active = False
+        self._cli_seq_items: list = []
         self._cli_close_exec_on_done = False
+        self._cli_notify_after_check = False
         # 本进程由 --run-queue 启动（无常驻实例可转发）→ 顺序跑完后整个进程退出
         self._cli_owner_exit = bool(self._cli.get("run_queue"))
         self._cli_exit_code = 0
@@ -623,6 +636,8 @@ class MainWindow(QWidget):
             seq = list(self._cli.get("sequence") or ["run_queue"])
             tags = list(self._cli.get("tags") or [])
             QTimer.singleShot(500, lambda: self._begin_cli_sequence(seq, tags, self._cli))
+        elif self._cli.get("send_notify"):
+            QTimer.singleShot(500, self._cli_send_notify_now)
         elif self._cli.get("check"):
             QTimer.singleShot(500, lambda: self.start_check(silent=True))
         elif not start_hidden:
@@ -639,7 +654,11 @@ class MainWindow(QWidget):
         if not name:
             return
         chain_relay.clear_flag("", self.cfg)
-        self.start_automation_by_name(name, auto=True)
+        cf = self._cli.get("chain_from")
+        start_index = max(0, int(cf) - 1) if cf else None
+        self.start_automation_by_name(
+            name, resume=bool(self._cli.get("chain_resume")),
+            auto=True, start_index=start_index)
 
     def _boot_relay_check(self) -> None:
         """开机自启检测接力标记：有标记则弹倒计时窗。"""
@@ -1440,8 +1459,10 @@ class MainWindow(QWidget):
             pass
 
     def _auto_notify_ding(self, text: str, nf: dict) -> bool:
-        """按通知配置解析钉钉凭据并交给顺序发送器；未配置凭据返回 False。"""
+        """按通知配置解析钉钉凭据并交给顺序发送器；未选钉钉渠道或未配置凭据返回 False。"""
         try:
+            if "dingtalk" not in automation.notify_channels(self.cfg, nf):
+                return False
             webhook, secret, _src = automation.notify_dingtalk_creds(self.cfg, nf)
         except Exception:
             return False
@@ -1461,7 +1482,7 @@ class MainWindow(QWidget):
         """单步/单任务最终结果通知（v1.10.23）：只发钉钉，不发 Windows 气泡。"""
         try:
             nf = automation.notify_cfg(self.cfg)
-            if not nf.get("enabled"):
+            if not nf.get("enabled") or not nf.get("step_enabled", True):
                 return
             if not automation.notify_timing_allows(nf, status):
                 return
@@ -1482,7 +1503,7 @@ class MainWindow(QWidget):
             if detail.startswith("未执行"):
                 return
             nf = automation.notify_cfg(self.cfg)
-            if not nf.get("enabled"):
+            if not nf.get("enabled") or not nf.get("step_enabled", True):
                 return
             if not automation.notify_timing_allows(nf, status):
                 return
@@ -1536,7 +1557,7 @@ class MainWindow(QWidget):
             self.cfg, name, status, elapsed, results,
             started_ts=ended - max(0, elapsed), ended_ts=ended)
         self._auto_notify_ding(text, nf)
-        if nf.get("windows_toast"):
+        if "windows" in automation.notify_channels(self.cfg, nf):
             self._notify("自动化「%s」%s" % (name, _auto_status_label(status)), text)
 
     def _auto_notify_queue_summary(self, summary: dict) -> None:
@@ -1564,7 +1585,7 @@ class MainWindow(QWidget):
             text = automation.render_queue_notify_text(
                 self.cfg, label, status, started, ended, entries)
             self._auto_notify_ding(text, nf)
-            if nf.get("windows_toast"):
+            if "windows" in automation.notify_channels(self.cfg, nf):
                 self._notify("队列执行「%s」%s" % (label, _auto_status_label(status)),
                              text)
         except Exception:
@@ -1745,8 +1766,10 @@ class MainWindow(QWidget):
         return True
 
     def _begin_queue_round(self, entries: list, tag_filter: list, trigger: str,
-                           status_text: str = "") -> None:
+                           status_text: str = "", only_ids=None) -> None:
         """开始一轮实际执行：建执行窗/重置通知序号/启动 QueueWorker。"""
+        self._queue_final_notified = False
+        self._queue_post_check_ok = False
         self._queue_waiting = False
         self._queue_wait_items = []
         self._queue_wait_until = 0.0
@@ -1766,7 +1789,7 @@ class MainWindow(QWidget):
         self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
         self.queue_worker.event.connect(self._on_queue_event)
         self.queue_worker.done.connect(self._on_queue_done)
-        self._start_queue_watch(entries, tag_filter)
+        self._start_queue_watch(entries, tag_filter, only_ids=only_ids)
         self._queue_running = True
         self.queue_worker.start()
 
@@ -1785,6 +1808,7 @@ class MainWindow(QWidget):
                           trigger: str = "manual") -> None:
         self._stop_queue_watch()
         self._queue_tag_filter = [str(t) for t in (tag_filter or []) if t]
+        self._queue_only_ids = []
         self._queue_known_ids = set()
         self._queue_trigger = trigger
         self._queue_waiting = True
@@ -1929,9 +1953,10 @@ class MainWindow(QWidget):
                              "已没有可等待刷新点的任务")
 
     # ---------- 运行中热加入（v1.10.24） ----------
-    def _start_queue_watch(self, entries: list, tag_filter: list) -> None:
-        """记录本轮标签筛选与已入列任务，启动每 30 秒按刷新时间重估的定时器。"""
+    def _start_queue_watch(self, entries: list, tag_filter: list, only_ids=None) -> None:
+        """记录本轮标签筛选 / 命令行任务范围与已入列任务，启动每 30 秒重估定时器。"""
         self._queue_tag_filter = [str(t) for t in (tag_filter or []) if t]
+        self._queue_only_ids = [str(x) for x in (only_ids or []) if str(x or "").strip()]
         self._queue_known_ids = {str(e.get("item_id") or "")
                                  for e in (entries or []) if e.get("item_id")}
         self._queue_replan_timer.start()
@@ -1963,7 +1988,8 @@ class MainWindow(QWidget):
                 check_states=self._check_states(),
                 exclude_ids=known,
                 cycle_meta=self._queue_cycle_meta_cached(now),
-                manual=False)
+                manual=False,
+                only_ids=list(getattr(self, "_queue_only_ids", []) or []) or None)
         except Exception:
             return
         new_entries = [e for e in entries
@@ -2260,6 +2286,10 @@ class MainWindow(QWidget):
         self._queue_post_mode = ""
         status = self._queue_last_round_status or "failed"
         result = result if isinstance(result, dict) else {}
+        # 只有真正完成的结束前日常检查才允许触发「结束后发送通知」；
+        # 启动异常、取消、fatal 都不会走到这里的结果判定。
+        self._queue_post_check_ok = not (
+            bool(result.get("cancelled")) or bool(result.get("fatal")))
         win = self.queue_win
 
         def _log_line(text: str, level: str = "INFO") -> None:
@@ -2341,7 +2371,8 @@ class MainWindow(QWidget):
                 self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),
                 exclude_ids=all_ids - set(elig), force_ids=set(elig),
-                cycle_meta=cycle_meta, manual=False)
+                cycle_meta=cycle_meta, manual=False,
+                only_ids=list(getattr(self, "_queue_only_ids", []) or []) or None)
         except Exception as e:
             _log_line("生成自动重跑列表失败：%s，不自动重跑" % e, "WARN")
             self.page_queue.set_status("队列已结束（生成自动重跑列表失败）")
@@ -2372,7 +2403,54 @@ class MainWindow(QWidget):
                           "、".join(str(e.get("name") or "")
                                     for e in new_entries[:5])))
         self._begin_queue_round(new_entries, tag_filter, trigger,
-                                status_text=status_text)
+                                status_text=status_text,
+                                only_ids=list(self._queue_only_ids or []) or None)
+
+    def _maybe_queue_final_notify(self, status: str) -> bool:
+        """队列会话结束时是否发送一次日常检查通知（v1.10.31，final_check_notify）。
+
+        发送口径与日常检查完全一致：渠道、钉钉机器人与「额外通知」三档均遵循
+        「设置 → 通知」；不弹预览、不重复发（今日已推且档位为仅每日首次时跳过）。
+        """
+        if (status == "stopped" or getattr(self, "_force_pause_pending", None)
+                or getattr(self, "_queue_final_notified", False)
+                or not getattr(self, "_queue_post_check_ok", False)):
+            return False
+        try:
+            settings = qe.queue_cfg(self.cfg)["settings"]
+            if not settings.get("final_check_notify", False):
+                return False
+        except Exception:
+            return False
+        chans = core.get_notify_channels(self.cfg)
+        mode = core.auto_notify_mode(self.cfg)
+        already = core.notified_today(self.cfg)
+        ok, source = core.plan_notify(
+            cli_mode=False, cli_notify=False, auto=True,
+            cancelled=False, channels=chans, already_today=already,
+            auto_mode=mode)
+        if not ok or not getattr(self, "last_result", None):
+            return False
+        try:
+            nw = getattr(self, "notify_worker", None)
+            if "dingtalk" in chans and nw is not None and nw.isRunning():
+                # 已有日常检查通知在途，不抢占 worker，也不把本次标记成已发送
+                return False
+            self._notify_source = source
+            self._notify_win_sent = False
+            if "windows" in chans:
+                summary = self.engine.build_all_messages(self.last_result)[3][1]
+                self._notify_win_sent = self._notify("日常检查", summary)
+            self._queue_final_notified = True
+            if "dingtalk" in chans:
+                self._send_notify_worker(source)
+            elif self._notify_win_sent:
+                core.mark_notified(self.cfg, source, 1)
+            self._refresh_notify_ui()
+            return True
+        except Exception as e:
+            qe.log.write("队列结束日常检查通知失败：%s" % e, "WARN")
+            return False
 
     def _finalize_queue_session(self, status: str) -> None:
         """整个队列会话真正结束（含自动检查/自动重跑）：收尾界面、CLI 与自动退出。"""
@@ -2381,6 +2459,7 @@ class MainWindow(QWidget):
         self._queue_running = False
         self._stop_queue_watch()
         self.page_queue.set_running(False)
+        self._maybe_queue_final_notify(status)
         if getattr(self, "_force_pause_pending", None):
             if getattr(self, "_cli_seq_active", False):
                 self._cli_exit_code = 1
@@ -2553,13 +2632,18 @@ class MainWindow(QWidget):
             return True
 
     def _after_auto_notify_drain(self, callback, timeout_ms: int = 8000) -> None:
-        """等待自动化钉钉队列排空后执行回调；无待发消息时同步继续。"""
+        """等待自动化钉钉队列与日常检查通知 worker 排空后执行回调；无待发时同步继续。"""
         sender = getattr(self, "_auto_notify_sender", None)
+        nw = getattr(self, "notify_worker", None)
         try:
             pending = int(sender.pending()) if sender is not None else 0
         except Exception:
             pending = 0
-        if pending <= 0:
+        try:
+            nw_busy = bool(nw is not None and nw.isRunning())
+        except Exception:
+            nw_busy = False
+        if pending <= 0 and not nw_busy:
             callback()
             return
         deadline = time.time() + max(0, int(timeout_ms)) / 1000.0
@@ -2569,7 +2653,11 @@ class MainWindow(QWidget):
                 left = int(sender.pending()) if sender is not None else 0
             except Exception:
                 left = 0
-            if left <= 0 or time.time() >= deadline:
+            try:
+                busy = bool(nw is not None and nw.isRunning())
+            except Exception:
+                busy = False
+            if (left <= 0 and not busy) or time.time() >= deadline:
                 callback()
             else:
                 QTimer.singleShot(120, _poll)
@@ -2608,6 +2696,13 @@ class MainWindow(QWidget):
                     qe.log.write("CLI 队列执行：%s，已取消" % msg, "ERROR")
                     self._cli_exit_code = 2
                     continue
+                ok_items, only_ids, msg_items = qe.resolve_item_refs(
+                    self.cfg, self._cli_seq_ctx.get("items") or [])
+                if not ok_items:
+                    qe.log.write("CLI 队列执行：%s，已取消" % msg_items, "ERROR")
+                    self._cli_exit_code = 2
+                    continue
+                manual_flag = bool(self._cli_seq_ctx.get("queue_manual"))
                 q = qe.queue_cfg(self.cfg)
                 if not q["items"]:
                     qe.log.write("CLI 队列执行：没有任务")
@@ -2617,7 +2712,8 @@ class MainWindow(QWidget):
                 entries, skipped = qe.build_execution_plan(
                     self.cfg, now=now_cli, tag_ids=tag_ids or None,
                     check_states=self._check_states(),
-                    cycle_meta=cycle_meta, manual=False)
+                    cycle_meta=cycle_meta, manual=manual_flag,
+                    only_ids=only_ids or None)
                 self._queue_last_skipped = skipped
                 self._ensure_queue_window()
                 self.page_queue.set_running(True)
@@ -2631,7 +2727,8 @@ class MainWindow(QWidget):
                 self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger="cli")
                 self.queue_worker.event.connect(self._on_queue_event)
                 self.queue_worker.done.connect(self._on_queue_done)
-                self._start_queue_watch(entries, tag_ids or [])
+                self._start_queue_watch(entries, tag_ids or [],
+                                        only_ids=only_ids or None)
                 self._queue_running = True
                 self.queue_worker.start()
                 return
@@ -2663,10 +2760,22 @@ class MainWindow(QWidget):
         p = payload or {}
         c = dict(p.get("cli") or {})
         req_id = str(p.get("req_id") or "")
+        page = str(p.get("page") or "")
+        if c.get("stop_chain"):
+            self.stop_automation()
+            return
+        if c.get("stop_queue"):
+            self.stop_queue()
+            return
         if c.get("run_chain"):
             # 计划任务转发：常驻实例直接启动指定链；触发进程立即返回，不等回执
             chain_relay.clear_flag("", self.cfg)
-            self.start_automation_by_name(str(c.get("run_chain") or ""), auto=True)
+            cf = c.get("chain_from")
+            start_index = max(0, int(cf) - 1) if cf else None
+            self.start_automation_by_name(
+                str(c.get("run_chain") or ""),
+                resume=bool(c.get("chain_resume")), auto=True,
+                start_index=start_index)
             return
         if c.get("run_queue"):
             seq = list(c.get("sequence") or ["run_queue"])
@@ -2679,6 +2788,13 @@ class MainWindow(QWidget):
                 self._cli_waiters.append((conn, req_id))
             self._begin_cli_sequence(seq, c.get("tags") or [], c)
             return
+        if c.get("send_notify"):
+            if c.get("quit_after"):
+                self._cli_quit_after = True
+            if p.get("wait") and conn is not None:
+                self._cli_waiters.append((conn, req_id))
+            QTimer.singleShot(0, self._cli_send_notify_now)
+            return
         if c.get("check") or c.get("notify"):
             # --quit-after 强制生效：转发来的也照退出，不再保护常驻托盘。
             if c.get("quit_after"):
@@ -2690,6 +2806,9 @@ class MainWindow(QWidget):
                 QTimer.singleShot(0, lambda: self.start_check(silent=True))
             else:
                 QTimer.singleShot(0, self._cli_send_notify)
+            return
+        if page:
+            self.show_main(page)
             return
         if p.get("show") or not p.get("hidden"):
             self.show_main()
@@ -2987,6 +3106,8 @@ class MainWindow(QWidget):
             if post:
                 self._queue_post_check_done(result)
                 return
+            if getattr(self, "_cli_notify_after_check", False):
+                self._cli_notify_after_check = False
             self.toast.show_text("检查已停止")
             self._complete_cli_round()
             return
@@ -2996,6 +3117,8 @@ class MainWindow(QWidget):
             if post:
                 self._queue_post_check_done(result)
                 return
+            if getattr(self, "_cli_notify_after_check", False):
+                self._cli_notify_after_check = False
             self.toast.show_text(f"检查出错：{result['fatal']}", ok=False)
             self._complete_cli_round()
             return
@@ -3058,19 +3181,25 @@ class MainWindow(QWidget):
             self._cli.pop(_k, None)
         cancelled = bool(result.get("cancelled"))
         cli_mode = bool(cli.get("check") or cli.get("notify"))
-        auto = bool((self.cfg.get("background") or {}).get("auto_notify", True))
+        mode = core.auto_notify_mode(self.cfg)
+        auto = mode != "off"
         chans = core.get_notify_channels(self.cfg)
-        # 每天只自动推送一次：今天已经推过（自动 / 手动 / 命令行都算）就不再发，
-        # 否则每 12 小时的定时检查会把同样的内容反复刷进群里。
+        # 每天首次 / 每次检查都发送 / 不发送，由 background.auto_notify_mode 决定；
+        # 「每次检查都发送」忽略今日已推，手动「发送通知」始终可用。
         already = core.notified_today(self.cfg)
 
-        # 命令行 --notify 不受「今天已推送」限制；其余检查当天只自动发一次。
         # 判定集中在 core.plan_notify，便于单独测各种组合。
         should_notify, source = core.plan_notify(
             cli_mode=cli_mode, cli_notify=bool(cli.get("notify")), auto=auto,
-            cancelled=cancelled, channels=chans, already_today=already)
+            cancelled=cancelled, channels=chans, already_today=already,
+            auto_mode=mode)
         if post:
-            # 队列结束后的内部日志检查：只更新结果与页面，不重复发日常检查通知
+            # 队列结束后的内部日志检查：通知统一由 _finalize_queue_session 按
+            # 「结束后发送通知（日常检查）」与日常通知档位判断，避免重复发送
+            should_notify = False
+            self._queue_post_check_ok = not (cancelled or bool(result.get("fatal")))
+        if getattr(self, "_cli_notify_after_check", False):
+            # CLI --send-notify 正在等这轮检查：由后面统一发送一次（避免再自动推一遍）
             should_notify = False
 
         if not cli_mode and not self._silent_check:
@@ -3114,6 +3243,12 @@ class MainWindow(QWidget):
                 # 只开系统通知：没有 worker 回调来记状态，这里直接记
                 core.mark_notified(self.cfg, source, 1)
         self._refresh_notify_ui()
+
+        if getattr(self, "_cli_notify_after_check", False):
+            self._cli_notify_after_check = False
+            QTimer.singleShot(0, self._send_notify_no_preview)
+            if not post:
+                return
 
         if post:
             # 队列结束后的内部检查：把结果交给自动重跑判定，不走 CLI 收尾
@@ -3188,6 +3323,31 @@ class MainWindow(QWidget):
                     fn()
                 except Exception:
                     pass
+
+    def _send_notify_no_preview(self) -> None:
+        """命令行 --send-notify：不弹预览对话框，其余同手动发送。"""
+        old = os.environ.get("DC_NO_PREVIEW")
+        os.environ["DC_NO_PREVIEW"] = "1"
+        try:
+            self.send_notify(source="cli")
+        finally:
+            if old is None:
+                os.environ.pop("DC_NO_PREVIEW", None)
+            else:
+                os.environ["DC_NO_PREVIEW"] = old
+        if not (self.notify_worker and self.notify_worker.isRunning()):
+            self._complete_cli_round()
+
+    def _cli_send_notify_now(self) -> None:
+        """CLI --send-notify：有最近结果直接发；无结果时先静默检查一轮再发（v1.10.30）。"""
+        if not self.last_result:
+            self._cli_notify_after_check = True
+            cw = getattr(self, "check_worker", None)
+            if cw is not None and cw.isRunning():
+                return          # 等当前这轮检查结束，由 _on_check_finished 继续发送
+            self.start_check(silent=True)
+            return
+        self._send_notify_no_preview()
 
     def _cli_send_notify(self) -> None:
         """CLI 转发过来的纯 --notify：没结果/没渠道也要回执，别让触发进程干等。"""
@@ -3958,30 +4118,418 @@ def resource_path(name: str) -> str:
     return os.path.join(base, name)
 
 
+def _cli_out(text: str = "") -> None:
+    """命令行文本输出（v1.10.30）：源码/有控制台时直接写 stdout；打包为窗口程序
+    （console=False）没有 stdout 时尽量附到父控制台（cmd / PowerShell）再写。"""
+    s = str(text)
+    try:
+        out = sys.stdout
+        if out is not None:
+            out.write(s + "\n")
+            out.flush()
+            return
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            ctypes.windll.kernel32.AttachConsole(-1)     # ATTACH_PARENT_PROCESS
+            enc = "utf-8"
+            try:
+                enc = "cp%d" % int(ctypes.windll.kernel32.GetOEMCP())
+            except Exception:
+                pass
+            with open("CONOUT$", "w", encoding=enc, errors="replace") as f:
+                f.write(s + "\n")
+                f.flush()
+        except Exception:
+            pass
+
+
+PAGE_ALIASES = {
+    "home": "home", "总览": "home", "首页": "home",
+    "games": "games", "游戏列表": "games", "游戏": "games",
+    "fm": "fm", "文件夹映射": "fm", "文件夹关键词映射": "fm",
+    "rules": "rules", "规则库": "rules", "规则": "rules",
+    "game_rules": "game_rules", "程序检查规则": "game_rules",
+    "chains": "chains", "automation": "chains", "自动化": "chains", "脚本链": "chains",
+    "programs": "programs", "程序库": "programs",
+    "logs": "logs", "运行日志": "logs", "日志": "logs",
+    "queue": "queue", "队列": "queue", "队列执行": "queue",
+    "settings": "settings", "设置": "settings",
+}
+
+LIST_FLAGS = (
+    ("list_games", "games"), ("list_rules", "rules"), ("list_queue", "queue"),
+    ("list_tags", "tags"), ("list_chains", "chains"),
+    ("list_programs", "programs"), ("list_history", "history"),
+)
+
+
+def _norm_page(raw) -> str:
+    t = str(raw or "").strip()
+    if not t:
+        return ""
+    return PAGE_ALIASES.get(t.lower()) or PAGE_ALIASES.get(t) or ""
+
+
+def _cli_list_data(cfg: dict, kind: str):
+    """命令行 --list-* 的结构化数据（v1.10.30）。"""
+    if kind == "games":
+        excluded = set(core.get_excluded(cfg))
+        out = []
+        for g in core.all_games(cfg):
+            rule = core.rule_of(cfg, g.name)
+            out.append({
+                "name": g.name,
+                "folder": g.folder,
+                "program_dir": core.program_dir_of(g.folder, cfg),
+                "excluded": g.name in excluded,
+                "rule_id": core.rule_id_for(cfg, g.name),
+                "rule_name": rule.get("name") or "",
+                "methods": list(rule.get("methods") or []),
+                "keyword": core.rule_keyword(rule, g),
+                "note": rule.get("note") or "",
+            })
+        return out
+    if kind == "rules":
+        dr = core.get_default_rule(cfg)
+        return [{
+            "id": r.get("id") or "", "name": r.get("name") or "",
+            "methods": list(r.get("methods") or []),
+            "keyword": r.get("keyword") or "",
+            "file_target": r.get("file_target") or "",
+            "ext": r.get("ext") or "",
+            "advanced": bool(r.get("advanced")),
+            "scan_folder": r.get("scan_folder") or "",
+            "note": r.get("note") or "",
+            "default": bool(dr and r.get("id") == dr),
+        } for r in core.get_rules(cfg)]
+    if kind == "queue":
+        q = qe.queue_cfg(cfg)
+        st = qe.load_queue_state()
+        try:
+            meta = qe.check_queue_cycles(cfg)
+        except Exception:
+            meta = {}
+        tag_names = {t["id"]: t["name"] for t in q["tags"]}
+        out = []
+        for idx, it in enumerate(q["items"]):
+            iid = str(it.get("id") or "")
+            ist = qe.item_state(st, iid)
+            m = (meta or {}).get(iid)
+            try:
+                ok, reason = qe.describe_item_status(
+                    cfg, it, ist, q["settings"], meta=m if m else None)
+            except Exception:
+                ok, reason = False, "状态判定失败"
+            out.append({
+                "index": idx + 1, "id": iid, "name": it.get("name") or "",
+                "enabled": bool(it.get("enabled", True)),
+                "path": it.get("path") or "",
+                "program": it.get("program") or "",
+                "refresh_time": qe.item_refresh_time(it, q["settings"]),
+                "tags": [tag_names.get(t, t) for t in (it.get("tags") or [])],
+                "tag_ids": list(it.get("tags") or []),
+                "kind": qe.item_sched_kind(it.get("tags") or [], q["tags"]),
+                "executable": bool(ok), "reason": reason,
+                "last_success": ist.get("last_success") or "",
+                "last_failure": ist.get("last_failure") or "",
+                "auto_rerun_cycle": ist.get("auto_rerun_cycle") or "",
+            })
+        return out
+    if kind == "tags":
+        return [dict(t) for t in qe.queue_cfg(cfg)["tags"]]
+    if kind == "chains":
+        a = automation.automation_cfg(cfg)
+        st_name = str(automation.load_state().get("chain") or "")
+        out = []
+        for c in (a.get("chains") or []):
+            if not isinstance(c, dict):
+                continue
+            steps = [s for s in (c.get("steps") or []) if isinstance(s, dict)]
+            out.append({
+                "name": c.get("name") or "",
+                "step_count": len(steps),
+                "current_state": st_name == str(c.get("name") or ""),
+                "steps": [{
+                    "index": i + 1, "name": s.get("name") or "",
+                    "type": s.get("type") or "exe",
+                    "enabled": bool(s.get("enabled", True)),
+                } for i, s in enumerate(steps)],
+            })
+        return out
+    if kind == "programs":
+        return [dict(p) for p in automation.get_programs(cfg)]
+    if kind == "history":
+        return history.recent(10)
+    return []
+
+
+def _cli_print_list(cfg: dict, kinds: list, as_json: bool = False) -> int:
+    data = {k: _cli_list_data(cfg, k) for k in kinds}
+    if as_json:
+        _cli_out(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    for k in kinds:
+        rows = data.get(k) or []
+        if k == "games":
+            _cli_out("== 检查清单（%d 款）==" % len(rows))
+            for g in rows:
+                _cli_out("%s\t%s\t规则:%s\t%s%s" % (
+                    g["name"], g["folder"], g["rule_name"] or g["rule_id"] or "未绑定",
+                    "已排除" if g["excluded"] else "正常",
+                    ("\t关键字:" + g["keyword"]) if g["keyword"] else ""))
+        elif k == "rules":
+            _cli_out("== 规则库（%d 条）==" % len(rows))
+            for r in rows:
+                _cli_out("%s\t%s\t%s\t%s%s" % (
+                    r["id"], r["name"], ",".join(r["methods"]),
+                    r["keyword"] or r["file_target"], "\t[默认]" if r["default"] else ""))
+        elif k == "queue":
+            _cli_out("== 队列任务（%d 项）==" % len(rows))
+            for r in rows:
+                _cli_out("%d\t%s\t%s\t%s\t%s\t刷新:%s\t%s\t%s\t%s" % (
+                    r["index"], r["id"], r["name"],
+                    "启用" if r["enabled"] else "停用",
+                    "、".join(r["tags"]) or "无标签", r["refresh_time"],
+                    "可执行" if r["executable"] else "不可执行",
+                    r["reason"], r["path"] or r["program"]))
+        elif k == "tags":
+            _cli_out("== 队列标签（%d 个）==" % len(rows))
+            for t in rows:
+                _cli_out("%s\t%s\t%s\t%s" % (
+                    t.get("id"), t.get("name"), t.get("kind"),
+                    "内置" if t.get("builtin") else "自定义"))
+        elif k == "chains":
+            _cli_out("== 自动化脚本链（%d 条）==" % len(rows))
+            for c in rows:
+                _cli_out("%s\t%d 步%s" % (c["name"], c["step_count"],
+                                        "\t[有断点/当前链]" if c["current_state"] else ""))
+                for s in c["steps"]:
+                    _cli_out("  %02d %s %s (%s)" % (
+                        s["index"], "→" if s["enabled"] else "×",
+                        s["name"], s["type"]))
+        elif k == "programs":
+            _cli_out("== 程序库（%d 项）==" % len(rows))
+            for p in rows:
+                _cli_out("%s\t%s\t%s\t%s" % (
+                    p.get("name") or "", p.get("type") or "exe",
+                    p.get("path") or "", p.get("args") or ""))
+        elif k == "history":
+            _cli_out("== 最近检查历史（最多 10 条）==")
+            for r in rows:
+                _cli_out("%s\t%s\t完成%d 未完成%d 存疑%d 异常%d" % (
+                    r.get("time") or "", history.fmt_elapsed(r.get("elapsed")),
+                    len(history._names(r.get("success"))),
+                    len(history._names(r.get("failed"))),
+                    len(history._names(r.get("suspicious"))),
+                    len(history._names(r.get("folder_errors")))))
+    return 0
+
+
+def _cli_paths(as_json: bool = False) -> int:
+    data = {
+        "config_dir": core.config_dir(),
+        "config_path": core.config_path(),
+        "config_cache_dir": core.cache_dir(),
+        "data_root": core.default_cache_root(),
+        "queue_state": qe.state_path(),
+        "queue_log_dir": qe.log.log_dir(),
+        "automation_state": automation.state_path(),
+        "automation_log_dir": automation.log.log_dir(),
+        "check_history": history.history_path(),
+    }
+    if as_json:
+        _cli_out(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        _cli_out("\n".join("%s: %s" % (k, v) for k, v in data.items()))
+    return 0
+
+
+def _cli_queue_status(as_json: bool = False) -> int:
+    st = qe.load_queue_state()
+    lr = st.get("last_run") if isinstance(st.get("last_run"), dict) else {}
+    entries = []
+    for e in (lr.get("entries") or []):
+        if not isinstance(e, dict):
+            continue
+        entries.append({k: e.get(k) for k in (
+            "item_id", "name", "status", "attempt", "started_at", "ended_at",
+            "elapsed_sec", "detail")})
+    data = {
+        "last_run": {
+            "run_id": lr.get("run_id") or "", "trigger": lr.get("trigger") or "",
+            "started_at": lr.get("started_at") or "",
+            "ended_at": lr.get("ended_at") or "",
+            "status": lr.get("status") or "", "entries": entries,
+        },
+        "items": {k: v for k, v in (st.get("items") or {}).items() if isinstance(v, dict)},
+    }
+    if as_json:
+        _cli_out(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        if not lr:
+            _cli_out("队列尚未执行过（无 last_run 记录）")
+        else:
+            _cli_out("上次队列：%s（%s）%s ~ %s · %s" % (
+                lr.get("run_id") or "-", lr.get("trigger") or "-",
+                lr.get("started_at") or "-", lr.get("ended_at") or "-",
+                lr.get("status") or "-"))
+            for e in entries:
+                _cli_out("  %s\t%s\t%s\t%s" % (
+                    e.get("name") or "", e.get("status") or "",
+                    e.get("elapsed_sec") or 0, e.get("detail") or ""))
+    return 0
+
+
+def _cli_handle_standalone(parsed: dict):
+    """不启动 GUI / 不走单实例的命令行功能；返回退出码，未命中返回 None。"""
+    if parsed.get("version"):
+        _cli_out("%s v%s" % (core.APP_NAME, core.APP_VERSION))
+        return 0
+    kinds = [k for flag, k in LIST_FLAGS if parsed.get(flag)]
+    as_json = bool(parsed.get("json"))
+    if kinds or parsed.get("paths") or parsed.get("queue_status"):
+        try:
+            cfg = core.load_config()
+        except Exception as e:
+            _cli_out("读取配置失败：%s" % e)
+            return 2
+        if kinds:
+            _cli_print_list(cfg, kinds, as_json)
+        if parsed.get("paths"):
+            _cli_paths(as_json)
+        if parsed.get("queue_status"):
+            _cli_queue_status(as_json)
+        return 0
+    if parsed.get("run_program"):
+        name = str(parsed["run_program"]).strip()
+        try:
+            cfg = core.load_config()
+            progs = automation.get_programs(cfg)
+        except Exception as e:
+            _cli_out("读取配置失败：%s" % e)
+            return 2
+        p = next((x for x in progs if str(x.get("name") or "") == name), None)
+        if p is None:
+            _cli_out("未找到程序库条目「%s」（可用：%s）" % (
+                name, "、".join(str(x.get("name") or "") for x in progs) or "无"))
+            return 2
+        ok, info, pid = automation.launch_program(p)
+        _cli_out(info + (("（PID=%d）" % pid) if pid else ""))
+        return 0 if ok else 1
+    if parsed.get("autostart"):
+        on = parsed["autostart"] == "on"
+        try:
+            cfg = core.load_config()
+            ok = autostart.set_enabled(on, silent=True)
+            cfg.setdefault("background", {})["run_at_startup"] = bool(on and ok)
+            core.save_config(cfg)
+        except Exception as e:
+            _cli_out("设置开机自启失败：%s" % e)
+            return 1
+        _cli_out("开机自启已%s" % ("开启" if (on and ok) else ("关闭" if not on else "设置失败")))
+        return 0 if (ok if on else True) else 1
+    return None
+
+
 def parse_cli(argv: list) -> dict:
     """保序解析命令行：--check / --run-queue 的先后顺序保留在 sequence 中。
 
     兼容旧版：未知参数忽略（与旧的集合解析一致）；--notify 仍绑定 --check。
+    v1.10.30：新增信息查询 / 队列筛选 / 链断点 / 停止 / 页面 / 自启等参数（旧参数行为不变）。
     """
     out = {"check": False, "notify": False, "run_queue": False, "quit_after": False,
            "hidden": False, "show": False, "help": False, "tags": [],
-           "run_chain": "", "sequence": [], "error": ""}
+           "run_chain": "", "sequence": [], "error": "",
+           "version": False, "json": False, "paths": False,
+           "list_games": False, "list_rules": False, "list_queue": False,
+           "list_tags": False, "list_chains": False, "list_programs": False,
+           "list_history": False, "queue_status": False,
+           "items": [], "queue_manual": False,
+           "stop_queue": False, "stop_chain": False,
+           "chain_resume": False, "chain_from": None,
+           "run_program": "", "send_notify": False,
+           "page": "", "autostart": ""}
+
+    def _need(i: int, flag: str, what: str):
+        if i + 1 >= n:
+            out["error"] = "参数 %s 缺少%s" % (flag, what)
+            return None
+        return str(argv[i + 1])
+
     i = 0
     n = len(argv)
     while i < n:
         low = str(argv[i]).lower()
         if low == "--run-chain":
-            if i + 1 >= n:
-                out["error"] = "参数 --run-chain 缺少链名"
+            v = _need(i, "--run-chain", "链名")
+            if v is None:
                 return out
-            out["run_chain"] = str(argv[i + 1])
+            out["run_chain"] = v
             i += 2
             continue
         if low == "--tag":
-            if i + 1 >= n:
-                out["error"] = "参数 --tag 缺少标签名"
+            v = _need(i, "--tag", "标签名")
+            if v is None:
                 return out
-            out["tags"].append(str(argv[i + 1]))
+            out["tags"].append(v)
+            i += 2
+            continue
+        if low == "--item":
+            v = _need(i, "--item", "任务名或任务 ID")
+            if v is None:
+                return out
+            out["items"].append(v)
+            i += 2
+            continue
+        if low == "--chain-from":
+            v = _need(i, "--chain-from", "步骤序号")
+            if v is None:
+                return out
+            try:
+                step_no = int(str(v).strip())
+            except (TypeError, ValueError):
+                out["error"] = "参数 --chain-from 需要正整数步骤序号（从 1 开始）"
+                return out
+            if step_no < 1:
+                out["error"] = "参数 --chain-from 需要正整数步骤序号（从 1 开始）"
+                return out
+            out["chain_from"] = step_no
+            i += 2
+            continue
+        if low == "--run-program":
+            v = _need(i, "--run-program", "程序库条目名称")
+            if v is None:
+                return out
+            out["run_program"] = v
+            i += 2
+            continue
+        if low == "--page":
+            v = _need(i, "--page", "页面名称")
+            if v is None:
+                return out
+            key = _norm_page(v)
+            if not key:
+                out["error"] = ("未知页面：%s（可用：home / games / fm / rules / "
+                                "game_rules / chains / programs / logs / queue / settings，"
+                                "也可用中文名如 总览 / 设置 / 队列执行）" % v)
+                return out
+            out["page"] = key
+            i += 2
+            continue
+        if low == "--autostart":
+            v = _need(i, "--autostart", "on / off")
+            if v is None:
+                return out
+            raw = str(v).strip().lower()
+            if raw in ("on", "1", "true", "enable", "yes"):
+                out["autostart"] = "on"
+            elif raw in ("off", "0", "false", "disable", "no"):
+                out["autostart"] = "off"
+            else:
+                out["error"] = "参数 --autostart 只接受 on / off"
+                return out
             i += 2
             continue
         if low == "--check":
@@ -3994,6 +4542,38 @@ def parse_cli(argv: list) -> dict:
                 out["sequence"].append("run_queue")
         elif low == "--notify":
             out["notify"] = True
+        elif low == "--send-notify":
+            out["send_notify"] = True
+        elif low == "--queue-manual":
+            out["queue_manual"] = True
+        elif low == "--stop-queue":
+            out["stop_queue"] = True
+        elif low == "--stop-chain":
+            out["stop_chain"] = True
+        elif low == "--chain-resume":
+            out["chain_resume"] = True
+        elif low == "--version":
+            out["version"] = True
+        elif low == "--json":
+            out["json"] = True
+        elif low == "--paths":
+            out["paths"] = True
+        elif low == "--queue-status":
+            out["queue_status"] = True
+        elif low == "--list-games":
+            out["list_games"] = True
+        elif low == "--list-rules":
+            out["list_rules"] = True
+        elif low == "--list-queue":
+            out["list_queue"] = True
+        elif low == "--list-tags":
+            out["list_tags"] = True
+        elif low == "--list-chains":
+            out["list_chains"] = True
+        elif low == "--list-programs":
+            out["list_programs"] = True
+        elif low == "--list-history":
+            out["list_history"] = True
         elif low == "--quit-after":
             out["quit_after"] = True
         elif low in ("--hidden", "--tray", "--silent", "--background", "-t"):
@@ -4005,6 +4585,12 @@ def parse_cli(argv: list) -> dict:
         i += 1
     if out["tags"] and not out["run_queue"]:
         out["error"] = "参数 --tag 只能与 --run-queue 一起使用"
+    elif out["items"] and not out["run_queue"]:
+        out["error"] = "参数 --item 只能与 --run-queue 一起使用"
+    elif out["queue_manual"] and not out["run_queue"]:
+        out["error"] = "参数 --queue-manual 只能与 --run-queue 一起使用"
+    elif (out["chain_resume"] or out["chain_from"] is not None) and not out["run_chain"]:
+        out["error"] = "参数 --chain-resume / --chain-from 只能与 --run-chain 一起使用"
     return out
 
 
@@ -4013,7 +4599,7 @@ def main() -> int:
     autostart.migrate_legacy_value()
     parsed = parse_cli(sys.argv[1:])
     if parsed["help"]:
-        print("用法: DailyChecker.exe [选项]\n"
+        _cli_out("用法: DailyChecker.exe [选项]\n"
               "  --check       启动后立即执行一轮检查\n"
               "  --notify      检查完成后发送钉钉通知（配合 --check）\n"
               "  --run-queue   运行当前可执行队列（不显示主窗口，只弹执行窗口）\n"
@@ -4025,11 +4611,43 @@ def main() -> int:
               "示例: DailyChecker.exe --check --notify --quit-after --hidden\n"
               "      DailyChecker.exe --run-chain 01 --quit-after --hidden\n"
               "      DailyChecker.exe --run-queue --tag 后台标签 --quit-after\n"
-              "      DailyChecker.exe --show")
+              "      DailyChecker.exe --show\n"
+              "\n新增参数（v1.10.30，旧参数行为不变）:\n"
+              "  --version             打印版本号并退出\n"
+              "  --paths               打印配置 / 状态 / 日志路径（可配 --json）\n"
+              "  --json                配合 --list-* / --paths / --queue-status 输出 JSON\n"
+              "  --list-games          列出检查清单游戏与规则（不启动 GUI）\n"
+              "  --list-rules          列出判定规则库\n"
+              "  --list-queue          列出队列任务、可执行状态与原因\n"
+              "  --list-tags           列出队列标签\n"
+              "  --list-chains         列出自动化脚本链与步骤\n"
+              "  --list-programs       列出程序库条目\n"
+              "  --list-history        列出最近 10 次检查历史\n"
+              "  --queue-status        打印队列上次执行结果与各项状态\n"
+              "  --run-program <名称>  单独启动程序库条目（不经过脚本链）\n"
+              "  --autostart on|off    开启 / 关闭开机自启\n"
+              "  --send-notify         发送最近一次检查结果通知；无结果时先静默检查一轮\n"
+              "  --item <任务名|ID>    配合 --run-queue 只跑指定队列任务（可多次传入）\n"
+              "  --queue-manual        配合 --run-queue 按手动口径（本周期未完成全部重跑）\n"
+              "  --stop-queue          停止正在运行的队列（转发给已运行实例）\n"
+              "  --stop-chain          停止正在运行的脚本链（转发给已运行实例）\n"
+              "  --chain-resume        配合 --run-chain 从断点继续\n"
+              "  --chain-from <N>      配合 --run-chain 从第 N 步（1 开始）开始\n"
+              "  --page <页面>         配合 --show 跳到指定页面（home/games/fm/rules/\n"
+              "                        game_rules/chains/programs/logs/queue/settings）\n"
+              "示例: DailyChecker.exe --list-queue --json\n"
+              "      DailyChecker.exe --run-queue --item 天地劫 --queue-manual --quit-after\n"
+              "      DailyChecker.exe --run-chain 01 --chain-resume --quit-after --hidden\n"
+              "      DailyChecker.exe --show --page queue\n"
+              "      DailyChecker.exe --send-notify --quit-after")
         return 0
     if parsed["error"]:
-        print("参数错误：%s" % parsed["error"])
+        _cli_out("参数错误：%s" % parsed["error"])
         return 2
+    # 不启动 GUI 的信息 / 维护类命令（version / list-* / paths / queue-status / run-program / autostart）
+    standalone_rc = _cli_handle_standalone(parsed)
+    if standalone_rc is not None:
+        return standalone_rc
     # 便携自愈：程序被移动后，新路径启动时把 Run 键里的旧路径改回来
     try:
         autostart.repair()
@@ -4040,23 +4658,31 @@ def main() -> int:
     cli = {"check": parsed["check"], "notify": parsed["notify"],
            "quit_after": parsed["quit_after"], "run_queue": parsed["run_queue"],
            "run_chain": parsed["run_chain"],
-           "tags": list(parsed["tags"]), "sequence": list(parsed["sequence"])}
+           "tags": list(parsed["tags"]), "sequence": list(parsed["sequence"]),
+           "items": list(parsed["items"]), "queue_manual": parsed["queue_manual"],
+           "stop_queue": parsed["stop_queue"], "stop_chain": parsed["stop_chain"],
+           "chain_resume": parsed["chain_resume"], "chain_from": parsed["chain_from"],
+           "send_notify": parsed["send_notify"], "page": parsed["page"]}
     if cli["run_chain"]:
         start_hidden = True
     if cli["run_queue"]:
         # --run-queue 不启动主 GUI，只弹执行窗口（带 --check 时主窗口按 --check 规则）
         if not cli["check"] and not show:
             start_hidden = True
-        # 校验 --tag（未知标签 → 报错退出码 2）
+        # 校验 --tag / --item（未知标签 / 任务 → 报错退出码 2）
         try:
             cfg_cli = core.load_config()
             ok_tags, _tag_ids, _unknown, msg = qe.resolve_tag_names(cfg_cli, cli["tags"])
+            ok_items, _item_ids, msg_items = qe.resolve_item_refs(cfg_cli, cli["items"])
         except Exception as e:
-            print("参数错误：读取配置失败：%s" % e)
+            _cli_out("参数错误：读取配置失败：%s" % e)
             return 2
         if not ok_tags:
             avail = "、".join(t["name"] for t in qe.queue_cfg(cfg_cli)["tags"])
-            print("参数错误：%s（可用标签：%s）" % (msg, avail or "无"))
+            _cli_out("参数错误：%s（可用标签：%s）" % (msg, avail or "无"))
+            return 2
+        if not ok_items:
+            _cli_out("参数错误：%s" % msg_items)
             return 2
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -4098,8 +4724,10 @@ def main() -> int:
         # 带 --check/--notify 时留下的触发进程要等到那轮检查+通知全部结束才退出，
         # 调用方靠「进程退出」判断这步完成，不能提前返回（后面就是强制重启）。
         req_id = f"{os.getpid()}-{int(time.time() * 1000)}"
-        want_wait = bool(cli.get("check") or cli.get("notify") or cli.get("run_queue"))
+        want_wait = bool(cli.get("check") or cli.get("notify") or cli.get("run_queue")
+                         or cli.get("send_notify"))
         payload = {"show": not start_hidden, "hidden": start_hidden,
+                   "page": str(cli.get("page") or ""),
                    "cli": cli, "req_id": req_id, "wait": want_wait}
         try:
             probe.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
@@ -4107,6 +4735,9 @@ def main() -> int:
             probe.waitForBytesWritten(400)
         except Exception:
             pass
+        if cli.get("stop_queue") or cli.get("stop_chain"):
+            probe.disconnectFromServer()
+            return 0
         if want_wait:
             deadline = time.monotonic() + 3600
             buf = b""
@@ -4139,6 +4770,10 @@ def main() -> int:
             return code
         probe.disconnectFromServer()
         return 0
+
+    if cli.get("stop_queue") or cli.get("stop_chain"):
+        _cli_out("没有正在运行的实例，无法执行停止操作")
+        return 1
 
     QLocalServer.removeServer(ipc_key)
     server = QLocalServer()
@@ -4177,7 +4812,10 @@ def main() -> int:
     server.newConnection.connect(_on_second_instance)
 
     if not start_hidden:
-        win.show()
+        if cli.get("page"):
+            win.show_main(str(cli.get("page")))
+        else:
+            win.show()
     rc = app.exec()
     if cli.get("run_queue"):
         return int(getattr(win, "_cli_exit_code", 0) or 0)

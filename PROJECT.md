@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.29"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.31"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -800,3 +800,20 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **第 4 轮（统计 / 自动重跑口径）**：`skipped` 不进入 `failed/timeout` 统计（`_finish` 仍可置 done）、`_queue_after_round` 的已执行筛选与 `auto_rerun_item_ids_cycle` 都要求 done/failed/timeout 且 detail 不以「未执行」开头，被跳过项不会触发自动重跑；`_on_queue_done()` 对「全部 skipped」给出「队列结束：N 项已跳过，没有执行」而不是「0 项全部成功」。
 - **第 5 轮（定时强制暂停规则）**：`due_pause_rules()` 同一分钟本来就只触发第一条，但配置清洗按 `(time, action)` 去重、弹窗也允许同一时间点加多个动作（后加的永不生效）。改为清洗按时间点去重（保留第一条）、`ForcePauseSettingsDialog.accept()` 对同一时间点不同动作直接报错「同一时间点只能设置一个动作」。
 - **验证**：新增 `_test/verify_dc_v19129.py` 38 项全过；既有队列 / 调度 / 热加入 / 模拟器设备感知等回归全套通过。
+
+## v1.10.30 补记：扩展启动参数（旧参数行为不变）
+
+- **信息 / 维护类（不启动 GUI、不走单实例）**：`--version`；`--paths`（打印 config_dir / config_path / cache_dir / data_root / queue_state / queue_log_dir / automation_state / automation_log_dir / check_history，可 `--json`）；`--list-games` / `--list-rules` / `--list-queue` / `--list-tags` / `--list-chains` / `--list-programs` / `--list-history`（`_cli_list_data()` 生成结构化数据，`--json` 输出 JSON；`--list-queue` 用 `check_queue_cycles` + `describe_item_status` 给出每项可执行状态与原因）；`--queue-status`（读 `queue_state.json` 打印上次执行与各项状态）；`--run-program <名称>`（`automation.launch_program` 单独启动程序库条目）；`--autostart on|off`（`autostart.set_enabled` + `background.run_at_startup` 落盘）。输出统一走 `_cli_out()`（打包窗口程序无 stdout 时尝试 AttachConsole 写父控制台）。
+- **队列 CLI 扩展**：`--item <任务名或ID>` 可多次传入（`queue_engine.resolve_item_refs()` 解析 id / 名称忽略大小写，未知任务报错退出码 2；`build_execution_plan(..., only_ids=...)` 只纳入指定任务且不消耗其它任务状态）；`--queue-manual` 让 `--run-queue` 走手动口径（`manual=True`）；两者与 `--tag` AND 兼容；`_queue_only_ids` 会随热加入 / 结束检查 / 自动重跑保留，热加入与自动重跑计划都带 `only_ids`；`--stop-queue` / `--stop-chain` 转发给已运行实例调用 `stop_queue()` / `stop_automation()`（无实例时退出码 1、不启动新窗口）。
+- **脚本链 / 通知 / 窗口**：`--chain-resume`（断点续跑）、`--chain-from <N>`（1 基，转为 `start_index`，优先于 resume）在首次启动 `_boot_run_chain()` 与转发 `dispatch_payload()` 均透传；`--send-notify`（有 `last_result` 直接发送且不弹预览——临时置 `DC_NO_PREVIEW=1` 并恢复；无结果先静默检查一轮，`_on_check_finished` 里 `_cli_notify_after_check` 钩子补发，取消/出错不挂起；转发时登记 waiter/quit_after）；`--page <页面>`（中英文别名 → `show_main(page)`，转发 payload 带 `page`）。
+- **兼容性**：旧参数 `--check / --notify / --run-queue / --tag / --run-chain / --quit-after / --hidden(--tray/--silent/--background/-t) / --show / --help(-h)` 解析与语义不变（`parse_cli` 仅新增字段与校验）；旧版无 `page` 字段的 payload 兼容。
+- **文档与版本**：README 命令行参数表 / update.md / PROJECT.md 同步；`core.APP_VERSION="1.10.30"`。
+- **验证**：新增 `_test/verify_dc_v19130.py` 71 项全过（旧参数回归 / 新参数解析与校验 / `resolve_item_refs` / `only_ids` 计划 / 信息命令 / `--run-program` 未知条目 / `--autostart` 落盘 / dispatch 各新分支 / `_boot_run_chain` 透传 / `--send-notify` 接线）；既有 CLI 回归通过。
+
+## v1.10.31 补记：通知设置重构与五处设置 UI 合并
+
+- **额外通知三档（core.py）**：`AUTO_NOTIFY_MODES = daily_first / always / off`、`AUTO_NOTIFY_MODE_KEYS`、`auto_notify_mode(cfg)`（兼容旧 `background.auto_notify` 布尔）、`set_auto_notify_mode(cfg, mode)`（同步旧布尔）、`plan_notify(..., auto_mode=None)`（off 不发 / always 忽略今日已推 / daily_first 今日未推才发；cancelled 与无渠道优先；cli_mode 不受三档限制）；`NOTIFY_CHANNEL_CHOICES = dingtalk / windows / both / none`、`notify_channel_choice(chans)`、`channels_of_choice(choice)`；`notify_separate(cfg)` / `set_notify_separate(cfg, on)` / `migrate_notify_v11031(cfg)`（旧配置显式独立 Webhook 视作已分离，自动补齐 `background.auto_notify_mode` 与 `notify.separate`）。`load_config()` 与 `MainWindow.__init__` 均执行迁移。
+- **自动化独立通知（automation.py）**：`notify_cfg` 补 `step_enabled`、`summary_enabled` 与 `channels` 默认值；新增 `notify_channels(cfg, nf=None)`（统一模式 → `core.get_notify_channels`；分别模式 → `automation.notify.channels`）、`notify_dingtalk_creds(cfg, nf=None)`（统一模式始终取日常 `dingtalk` 凭据，分别模式取 `automation.notify` 凭据）、`migrate_notify_v11031(cfg)`（同步 `channels` 与 `windows_toast`）。
+- **队列结束通知（queue_engine.py / app.py）**：`DEFAULT_SETTINGS["final_check_notify"] = False`，`sanitize_queue` 归一化；`_maybe_queue_final_notify(status)` 在 `_finalize_queue_session` 调用，仅当非 stopped、非强制暂停、未发过、末次日常检查成功、`final_check_notify` 开启且 `core.plan_notify` 放行时发一次日常检查通知（渠道/凭据/档位遵循「设置 → 通知」）；`_queue_post_check_ok` 由 `_queue_post_check_done` 按结果有效性统一置位（启动异常 / 取消 / fatal 不触发）；钉钉 worker 在途时不抢发、不误标已发；`_after_auto_notify_drain` 同时等待 `AutoNotifySender.pending()` 与 `notify_worker.isRunning()`；`_auto_notify_ding` 先校验 `"dingtalk" in automation.notify_channels(...)`，避免仅系统通知时误发钉钉。
+- **五处设置 UI**：`pages.py` 新增 `DingtalkCredsDialog` 并重写 `SettingsPage._build_dingtalk`（渠道下拉 / 额外通知分段 / 通知方式分段 / 凭据与测试合并）；`automation_page.py` 通知节段改为粒度分段 + 沿用/分别分段 + 渠道下拉 + 凭据弹窗，链设置延迟改下拉；`queue_page.py` 全局设置拆「常用 / 高级」分段页（同容器显隐切换，避免 `QScrollArea.setWidget` 替换析构控件），新增「结束后发送通知（日常检查）」，强制暂停倒计时改下拉。
+- **验证**：新增 `_test/verify_dc_v19131.py` 90 项全过；全套既有回归通过。

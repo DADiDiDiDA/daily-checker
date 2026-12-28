@@ -2675,6 +2675,57 @@ class NotifyTemplateDialog(ThemedDialog):
         return {k: e.toPlainText().strip() for k, e in self._edits.items()}
 
 
+class DingtalkCredsDialog(ThemedDialog):
+    """钉钉机器人凭据配置（Webhook + 加签密钥 + 测试），设置页与自动化设置共用。"""
+
+    def __init__(self, parent, webhook: str = "", secret: str = "",
+                 title: str = "钉钉机器人配置", hint: str = "",
+                 on_test=None):
+        super().__init__(parent, title, 560)
+        self._on_test = on_test
+        self.body.addWidget(_label(
+            hint or "填写群机器人的 Webhook 与加签密钥；留空加签表示机器人未开启加签。",
+            11, "text_muted", wrap=True))
+
+        self.ed_webhook = QLineEdit(webhook)
+        self.ed_webhook.setPlaceholderText("https://oapi.dingtalk.com/robot/send?access_token=…")
+        self.ed_webhook.setMinimumWidth(420)
+        self.body.addWidget(_label("Webhook 端点", 12, "text", bold=True))
+        self.body.addWidget(self.ed_webhook)
+
+        self.ed_secret = QLineEdit(secret)
+        self.ed_secret.setPlaceholderText("SEC…（安全设置里选择「加签」后获取）")
+        self.body.addWidget(_label("加签密钥", 12, "text", bold=True))
+        self.body.addWidget(self.ed_secret)
+
+        self.lbl_test = _label("", 11, "text_muted", wrap=True)
+        trow = QHBoxLayout()
+        trow.setSpacing(10)
+        self.btn_test = QPushButton("发送测试")
+        self.btn_test.setObjectName("soft")
+        self.btn_test.setCursor(Qt.PointingHandCursor)
+        self.btn_test.setFixedHeight(30)
+        self.btn_test.clicked.connect(self._test)
+        trow.addWidget(self.btn_test)
+        trow.addWidget(self.lbl_test, 1)
+        self.body.addLayout(trow)
+        self.add_footer()
+
+    def values(self) -> tuple[str, str]:
+        return self.ed_webhook.text().strip(), self.ed_secret.text().strip()
+
+    def set_test_result(self, ok: bool, info: str) -> None:
+        if ok is None:
+            self.lbl_test.setText(info)
+            return
+        self.lbl_test.setText(("✅ 测试消息已发送，去群里看看" if ok
+                               else f"❌ 发送失败：{info}") if info else "")
+
+    def _test(self) -> None:
+        if callable(self._on_test):
+            self._on_test(self)
+
+
 # ---------------------------------------------------------------- 设置页
 
 class SettingsPage(QWidget):
@@ -2869,8 +2920,6 @@ class SettingsPage(QWidget):
             bg["interval_min"] = int(self.interval_combo.value() or 720)
         except Exception:
             bg["interval_min"] = 720
-        if hasattr(self, "auto_toggle"):
-            bg["auto_notify"] = self.auto_toggle.isChecked()
         self.interval_combo.setEnabled(bg["check_enabled"])
         self._refresh_bg_hint()
         self.config_changed.emit()
@@ -2883,59 +2932,58 @@ class SettingsPage(QWidget):
     # ---------- 通知 ----------
     def _build_dingtalk(self, lay: QVBoxLayout) -> None:
         ding = self.cfg.setdefault("dingtalk", {})
-        bg = self.cfg.setdefault("background", {})
         self._group(lay, "通知")
+        self._creds = {"webhook": str(ding.get("webhook") or ""),
+                       "secret": str(ding.get("secret") or "")}
+        self._creds_dlg = None
+        ch = core.notify_channel_choice(core.get_notify_channels(self.cfg))
 
-        chans = core.get_notify_channels(self.cfg)
-        # 可多选：钉钉机器人 / Windows 系统通知，全不选即不通知
-        holder = QWidget()
-        flat(holder)
-        hl = QHBoxLayout(holder)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(18)
-        self.ding_toggle = ToggleSwitch("dingtalk" in chans)
-        self.win_toggle = ToggleSwitch("windows" in chans)
-        self.ding_toggle.toggled.connect(self._save_ding)
-        self.win_toggle.toggled.connect(self._save_ding)
-        for lbl, tgl in (("钉钉机器人", self.ding_toggle),
-                         ("Windows 系统通知", self.win_toggle)):
-            cell = QWidget()
-            flat(cell)
-            cl = QHBoxLayout(cell)
-            cl.setContentsMargins(0, 0, 0, 0)
-            cl.setSpacing(7)
-            cl.addWidget(_label(lbl, 12, "text"))
-            cl.addWidget(tgl)
-            hl.addWidget(cell)
-        hl.addStretch(1)
-        self._row(lay, "notify", "通知方式",
-                  "检查结果推送到哪里，可同时开启多种；全关即不通知",
-                  holder)
+        # 合并原来的钉钉/Windows 两个开关为一个下拉（支持多选组合）
+        self.combo_channels = ThemedCombo(
+            list(core.NOTIFY_CHANNEL_CHOICES), ch, 178)
+        self.combo_channels.changed.connect(self._save_ding)
+        self.chan_row = self._row(
+            lay, "notify", "通知渠道",
+            "日常检查推送到哪里；未开启「分别设置」时自动化也沿用这套渠道",
+            self.combo_channels)
 
-        # 以下行按通知方式条件显示
-        self.auto_toggle = ToggleSwitch(bool(bg.get("auto_notify", True)))
-        self.auto_toggle.toggled.connect(self._save_ding)
-        self.auto_toggle.setToolTip(
-            "自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
+        # v1.10.31：三档额外通知，替代原「每天首次检查后自动发送」开关
+        self.auto_seg = self._segmented(
+            list(core.AUTO_NOTIFY_MODES), core.auto_notify_mode(self.cfg),
+            self._on_auto_mode)
         self.auto_row = self._row(
-            lay, "clock", "每天首次检查后自动发送",
-            "每天只自动推送一次；今天还没推送，下次检查结束后会自动发送",
-            self.auto_toggle)
-        self.auto_row.setToolTip(
-            "自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
+            lay, "clock", "额外通知",
+            "日常检查结束后自动推送的频率；总览页「发送通知」始终可手动发送",
+            self.auto_seg)
+        self.auto_row.setToolTip("自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
 
-        self.webhook_edit = SecretEdit(ding.get("webhook", ""),
-                                       "https://oapi.dingtalk.com/robot/send?access_token=…")
-        self.webhook_edit.edit.editingFinished.connect(self._save_ding)
-        self.webhook_row = self._row(lay, "link", "Webhook 端点",
-                                     "在钉钉群机器人设置里获取 access_token 链接",
-                                     self.webhook_edit)
+        # v1.10.31：统一 / 分别设置通知方式
+        self.separate_seg = self._segmented(
+            [("unified", "统一配置"), ("separate", "分别设置")],
+            "separate" if core.notify_separate(self.cfg) else "unified",
+            self._on_separate)
+        self.sep_row = self._row(
+            lay, "settings", "通知方式",
+            "分别设置后，自动化与日常检查可各用一套渠道与钉钉机器人（如两个不同的群机器人）；"
+            "自动化的渠道与机器人到「自动化 → 定时与通知」配置",
+            self.separate_seg)
 
-        self.secret_edit = SecretEdit(ding.get("secret", ""), "SEC…（加签密钥）")
-        self.secret_edit.edit.editingFinished.connect(self._save_ding)
-        self.secret_row = self._row(lay, "save", "加签密钥",
-                                    "安全设置里选择「加签」后得到的 SEC 开头字符串",
-                                    self.secret_edit)
+        # 合并 Webhook / 加签密钥 / 连通性测试到一个「钉钉机器人」按钮
+        self.btn_creds = QPushButton("配置…")
+        self.btn_creds.setObjectName("soft")
+        self.btn_creds.setCursor(Qt.PointingHandCursor)
+        self.btn_creds.setFixedHeight(30)
+        self.btn_creds.clicked.connect(self._open_creds)
+        self.lbl_creds = _label("", 10, "text_muted", wrap=True)
+        cbox = QWidget()
+        flat(cbox)
+        cl = QHBoxLayout(cbox)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(10)
+        cl.addWidget(self.btn_creds)
+        cl.addWidget(self.lbl_creds, 1)
+        self.creds_row = self._row(lay, "link", "钉钉机器人",
+                                   "Webhook 与加签密钥集中配置，支持发送测试", cbox)
 
         self.test_lbl = _label("", 11, "text_muted", wrap=True)
         test_btn = QPushButton("发送测试")
@@ -2953,38 +3001,86 @@ class SettingsPage(QWidget):
         tpl_btn.clicked.connect(self.templates_requested.emit)
         self.tpl_row = self._row(
             lay, "notify", "推送信息模板",
-            "自定义四条通知的正文，支持 {占位符} 插入动态清单", tpl_btn)
+            "自定义四条日常检查通知的正文，支持 {占位符} 插入动态清单", tpl_btn)
 
-        self._ding_rows = (self.webhook_row, self.secret_row, self.test_row, self.tpl_row)
-        self._notify_rows = (self.auto_row,) + self._ding_rows
+        self._ding_rows = (self.creds_row, self.test_row)
+        self._notify_rows = (self.auto_row, self.sep_row, self.tpl_row)
         self._update_ding_visible()
+        self._style_segmented()
+
+    def _open_creds(self) -> None:
+        def _test(dlg):
+            self._commit_creds_from(dlg)
+            self._commit_ding()
+            self._creds_dlg = dlg
+            self.test_ding_requested.emit()
+        dlg = DingtalkCredsDialog(
+            self.window(), self._creds["webhook"], self._creds["secret"],
+            "日常检查 · 钉钉机器人",
+            "日常检查的钉钉机器人凭据；开启「分别设置」后可与自动化通知用不同机器人。",
+            on_test=_test)
+        if dlg.exec():
+            self._commit_creds_from(dlg)
+            self._commit_ding()
+            self.config_changed.emit()
+        if self._creds_dlg is dlg:
+            self._creds_dlg = None
+
+    def _commit_creds_from(self, dlg: DingtalkCredsDialog) -> None:
+        self._creds["webhook"], self._creds["secret"] = dlg.values()
+        self._refresh_creds_label()
+
+    def _refresh_creds_label(self) -> None:
+        w = self._creds.get("webhook") or ""
+        self.lbl_creds.setText(
+            ("已配置 · " + w[:38] + ("…" if len(w) > 38 else "")) if w
+            else "未配置 Webhook（仅系统通知时可不填）")
 
     def _update_ding_visible(self) -> None:
         chans = core.get_notify_channels(self.cfg)
         ding = "dingtalk" in chans
         for row in self._ding_rows:
             row.setVisible(ding)
-        self.auto_row.setVisible(bool(chans))
+        self.auto_row.setVisible(True)
+        self.sep_row.setVisible(True)
+        self.tpl_row.setVisible(bool(chans))
+        self._refresh_creds_label()
         self.refresh_notify_state()
 
+    def _on_auto_mode(self, _key: str) -> None:
+        self._commit_ding()
+        self._update_ding_visible()
+        self.config_changed.emit()
+
+    def _on_separate(self, _key: str) -> None:
+        self._commit_ding()
+        self._update_ding_visible()
+        self.config_changed.emit()
+
     def refresh_notify_state(self) -> None:
-        """「自动发送」这一行的说明跟着实际状态走：关闭 / 今日已推 / 今天还没推。"""
+        """「额外通知」这一行的说明跟着实际状态走：关闭 / 今日已推 / 今天还没推。"""
         row = getattr(self, "auto_row", None)
         if row is None:
             return
-        if not self.auto_toggle.isChecked():
-            row.set_desc("已关闭：检查结束后不会自动发送；需要时到总览页点「发送通知」")
+        mode = core.auto_notify_mode(self.cfg)
+        if mode == "off":
+            row.set_desc("不发送：检查结束后不会自动推送；需要时到总览页点「发送通知」")
+            return
+        if mode == "always":
+            row.set_desc("每次检查都发送：每轮检查结束后自动推送，不受「今日已推送」限制")
             return
         st = core.load_notify_state(self.cfg)
         if st.get("last_date") == core.today_str():
             t = str(st.get("last_time") or "")
             src = core.NOTIFY_SOURCE_LABEL.get(str(st.get("last_source") or ""), "已推送")
-            row.set_desc(f"每天只自动推送一次；今日 {t} 已推送（{src}），"
+            row.set_desc(f"仅每日首次：今日 {t} 已推送（{src}），"
                          f"需要再发请点总览页的「发送通知」")
             return
-        row.set_desc("每天只自动推送一次；今天还没推送，下次检查结束后会自动发送")
+        row.set_desc("仅每日首次：今天还没推送，下次检查结束后会自动发送")
 
     def set_test_result(self, ok: bool, info: str) -> None:
+        if self._creds_dlg is not None:
+            self._creds_dlg.set_test_result(ok, info)
         if ok is None:                       # 发送中
             self.test_lbl.setText(info)
             return
@@ -2994,14 +3090,14 @@ class SettingsPage(QWidget):
     def _commit_ding(self) -> None:
         """把通知设置从控件写进 cfg（不发信号、不刷新界面）。"""
         ding = self.cfg.setdefault("dingtalk", {})
-        chans = [c for c, on in (("dingtalk", self.ding_toggle.isChecked()),
-                                 ("windows", self.win_toggle.isChecked())) if on]
+        chans = core.channels_of_choice(self.combo_channels.value())
         ding["channels"] = chans
         ding["enabled"] = "dingtalk" in chans
         ding["channel"] = chans[0] if chans else "none"
-        ding["webhook"] = self.webhook_edit.text().strip()
-        ding["secret"] = self.secret_edit.text().strip()
-        self.cfg.setdefault("background", {})["auto_notify"] = self.auto_toggle.isChecked()
+        ding["webhook"] = self._creds["webhook"]
+        ding["secret"] = self._creds["secret"]
+        core.set_auto_notify_mode(self.cfg, self.auto_seg.value())
+        core.set_notify_separate(self.cfg, self.separate_seg.value() == "separate")
 
     def _save_ding(self, *_):
         self._commit_ding()
