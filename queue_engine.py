@@ -1370,13 +1370,16 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
 def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
                             tag_ids: Optional[List[str]] = None,
                             check_states: Optional[dict] = None,
-                            cycle_meta: Optional[dict] = None) -> List[dict]:
+                            cycle_meta: Optional[dict] = None,
+                            only_ids=None,
+                            include_future_days: bool = False) -> List[dict]:
     """当天稍后到刷新点、到点后会自动变为可执行的任务（v1.10.25）。
 
     只在「没有任何可执行任务」且仍希望等待时使用：可执行列表为空但存在这类
     任务时，队列原地等待最近刷新点到点再重新评估执行（不提示失败、不退出）。
-    只统计今天尚未到达的刷新点（今天 hh:mm）；下一次刷新在明天的（今天已跑完）
-    不算，避免把队列挂到第二天。
+    默认只统计今天尚未到达的刷新点（今天 hh:mm）；下一次刷新在明天的（今天已跑完）
+    不算，避免把队列挂到第二天。include_future_days=True 时允许跨日刷新点
+    （--force-queue 强制等待模式用；实际由 07:20 定时强制暂停截断）。
 
     返回 [{item_id, name, kind, refresh_time, next_ts}]，按 next_ts 升序（同时间
     保持任务顺序）。
@@ -1386,12 +1389,15 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
     now = time.time() if now is None else now
     settings = q["settings"]
     want = [t for t in (tag_ids or []) if isinstance(t, str) and t]
+    only = {str(x) for x in (only_ids or []) if str(x or "").strip()}
     checks = check_states or {}
     today = time.strftime("%Y-%m-%d", time.localtime(now))
     out: List[dict] = []
     for it in q["items"]:
         iid = str(it.get("id") or "")
         if not iid or not it.get("enabled", True):
+            continue
+        if only and iid not in only:
             continue
         prog_name = str(it.get("program") or "").strip()
         prog = resolve_program_ref(cfg, prog_name) if prog_name else None
@@ -1433,7 +1439,7 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
                     or reason.startswith("本周期已执行过")):
                 continue        # 停用/无路径之外的其他不可执行原因不等待
         nxt = next_refresh_point(now, rt)
-        if time.strftime("%Y-%m-%d", time.localtime(nxt)) != today:
+        if not include_future_days and time.strftime("%Y-%m-%d", time.localtime(nxt)) != today:
             continue        # 今天的刷新点已过（下一次是明天）→ 不等待
         check_failed = _check_failed_for(checks, it, prog_name, prog)
         if (not cycle_mode and check_failed

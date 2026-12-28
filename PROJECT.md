@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.31"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.32"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -817,3 +817,10 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **队列结束通知（queue_engine.py / app.py）**：`DEFAULT_SETTINGS["final_check_notify"] = False`，`sanitize_queue` 归一化；`_maybe_queue_final_notify(status)` 在 `_finalize_queue_session` 调用，仅当非 stopped、非强制暂停、未发过、末次日常检查成功、`final_check_notify` 开启且 `core.plan_notify` 放行时发一次日常检查通知（渠道/凭据/档位遵循「设置 → 通知」）；`_queue_post_check_ok` 由 `_queue_post_check_done` 按结果有效性统一置位（启动异常 / 取消 / fatal 不触发）；钉钉 worker 在途时不抢发、不误标已发；`_after_auto_notify_drain` 同时等待 `AutoNotifySender.pending()` 与 `notify_worker.isRunning()`；`_auto_notify_ding` 先校验 `"dingtalk" in automation.notify_channels(...)`，避免仅系统通知时误发钉钉。
 - **五处设置 UI**：`pages.py` 新增 `DingtalkCredsDialog` 并重写 `SettingsPage._build_dingtalk`（渠道下拉 / 额外通知分段 / 通知方式分段 / 凭据与测试合并）；`automation_page.py` 通知节段改为粒度分段 + 沿用/分别分段 + 渠道下拉 + 凭据弹窗，链设置延迟改下拉；`queue_page.py` 全局设置拆「常用 / 高级」分段页（同容器显隐切换，避免 `QScrollArea.setWidget` 替换析构控件），新增「结束后发送通知（日常检查）」，强制暂停倒计时改下拉。
 - **验证**：新增 `_test/verify_dc_v19131.py` 90 项全过；全套既有回归通过。
+
+## v1.10.32 补记：刷新时间校正 + CLI 等待刷新点统一 + --force-queue
+
+- **刷新时间校正（部署配置）**：依据 `D:/Automate/OneDragon ScriptChainer\config\script_chain\01.yml`～`04.yml` 首次执行时段与联网核实官方日常/合约刷新时刻（多时点按最晚节点），逐项写入 20 项 `queue.items[].refresh_time`：00:00 坎公骑冠剑/饼干人王国/梦幻模拟战/剑与远征启程/潮汐守望者/铃兰之剑；02:00 卡厄思梦境；03:00 第七史诗；04:00 原神/星铁/绝区零/崩坏三/明日方舟/FGO；05:00 1999/钢岚/天地劫/雷索纳斯/龙息神迹；08:00 众神派对。`default_refresh_time` 仍为 04:00（新增任务兜底）。
+- **CLI 等待刷新点统一（queue_engine.py / app.py）**：`refresh_wait_candidates` 新增 `only_ids`、`include_future_days`；`_begin_queue_wait` 新增 `only_ids`、`manual`、`force` 并保存 `_queue_wait_force`；`_queue_resume_from_wait` / `_queue_wait_replan` 继承 `_queue_only_ids` 与 `_queue_wait_manual`；`_begin_queue_round` 未显式传 `only_ids` 时继承 `_queue_only_ids`；`_advance_cli_sequence` run_queue 分支在 `entries=[]` 且存在等待项时进入 `_begin_queue_wait`（而非 `begin_run([])` 立即结束），保留后续 CLI 步骤与 `--quit-after`；等待态已有 `_on_force_pause_tick` → `_trigger_force_pause` → `_finalize_queue_session("stopped")` 链路，不会提前回执。
+- **`--force-queue` 启动参数（app.py）**：`parse_cli` 新增 `force_queue`（仅可与 `--run-queue` 联用），payload 传递；CLI 强制等待模式传 `include_future_days=True` 与 `force=True`，允许跨日刷新点，实际生命周期上限为全局设置 `force_pause_rules`（07:20 reboot），不新增独立超时数值。计划任务建议 `--run-queue --force-queue --check --quit-after`。
+- **验证**：新增 `_test/verify_dc_v19132.py` 覆盖刷新时间清单、01:00:30 周期边界、only_ids 过滤、CLI 空计划等待、强制暂停与退出保护、`--force-queue` 解析与跨日等待。

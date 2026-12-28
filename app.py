@@ -1768,6 +1768,8 @@ class MainWindow(QWidget):
     def _begin_queue_round(self, entries: list, tag_filter: list, trigger: str,
                            status_text: str = "", only_ids=None) -> None:
         """开始一轮实际执行：建执行窗/重置通知序号/启动 QueueWorker。"""
+        if only_ids is None:
+            only_ids = list(getattr(self, "_queue_only_ids", []) or [])
         self._queue_final_notified = False
         self._queue_post_check_ok = False
         self._queue_waiting = False
@@ -1805,12 +1807,16 @@ class MainWindow(QWidget):
         return ("标签：" + "、".join(names)) if names else ""
 
     def _begin_queue_wait(self, waits: list, tag_filter: list,
-                          trigger: str = "manual") -> None:
+                          trigger: str = "manual", only_ids=None,
+                          manual=None, force: bool = False) -> None:
         self._stop_queue_watch()
         self._queue_tag_filter = [str(t) for t in (tag_filter or []) if t]
-        self._queue_only_ids = []
+        self._queue_only_ids = [str(x) for x in (only_ids or []) if str(x or "").strip()]
         self._queue_known_ids = set()
         self._queue_trigger = trigger
+        self._queue_wait_manual = (bool(manual) if manual is not None
+                                   else trigger == "manual")
+        self._queue_wait_force = bool(force)
         self._queue_waiting = True
         self._queue_wait_items = [dict(w) for w in (waits or [])]
         self._queue_wait_until = min(
@@ -1858,6 +1864,9 @@ class MainWindow(QWidget):
         if not getattr(self, "_queue_waiting", False):
             return
         tag_filter = list(getattr(self, "_queue_tag_filter", []) or [])
+        only_ids = list(getattr(self, "_queue_only_ids", []) or [])
+        manual = bool(getattr(self, "_queue_wait_manual",
+                              getattr(self, "_queue_trigger", "manual") == "manual"))
         try:
             now = time.time()
             cycle_meta = self._refresh_queue_cycle_meta(now)
@@ -1865,7 +1874,8 @@ class MainWindow(QWidget):
             entries, skipped = qe.build_execution_plan(
                 self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),
-                cycle_meta=cycle_meta, manual=(trig == "manual"))
+                cycle_meta=cycle_meta, manual=manual,
+                only_ids=only_ids or None)
         except Exception as e:
             self._end_queue_wait("重新评估执行计划失败：%s" % e)
             return
@@ -1879,11 +1889,13 @@ class MainWindow(QWidget):
             self._begin_queue_round(
                 entries, tag_filter,
                 getattr(self, "_queue_trigger", "manual") or "manual",
-                status_text=status)
+                status_text=status, only_ids=only_ids)
             return
         waits = qe.refresh_wait_candidates(
             self.cfg, now=now, tag_ids=tag_filter or None,
-            check_states=self._check_states(), cycle_meta=cycle_meta)
+            check_states=self._check_states(), cycle_meta=cycle_meta,
+            only_ids=only_ids or None,
+            include_future_days=getattr(self, "_queue_wait_force", False))
         if waits:
             self._queue_wait_items = [dict(w) for w in waits]
             self._queue_wait_until = min(float(w.get("next_ts") or 0) for w in waits)
@@ -1917,6 +1929,9 @@ class MainWindow(QWidget):
         if not getattr(self, "_queue_waiting", False):
             return
         tag_filter = list(getattr(self, "_queue_tag_filter", []) or [])
+        only_ids = list(getattr(self, "_queue_only_ids", []) or [])
+        manual = bool(getattr(self, "_queue_wait_manual",
+                              getattr(self, "_queue_trigger", "manual") == "manual"))
         try:
             now = time.time()
             cycle_meta = self._queue_cycle_meta_cached(now)
@@ -1924,7 +1939,8 @@ class MainWindow(QWidget):
             entries, skipped = qe.build_execution_plan(
                 self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),
-                cycle_meta=cycle_meta, manual=(trig == "manual"))
+                cycle_meta=cycle_meta, manual=manual,
+                only_ids=only_ids or None)
         except Exception:
             return
         if entries:
@@ -1937,11 +1953,14 @@ class MainWindow(QWidget):
                 entries, tag_filter,
                 getattr(self, "_queue_trigger", "manual") or "manual",
                 status_text="队列配置已更新：开始执行 %d 项（跳过 %d 项）…"
-                            % (len(entries), len(skipped)))
+                            % (len(entries), len(skipped)),
+                only_ids=only_ids)
             return
         waits = qe.refresh_wait_candidates(
             self.cfg, now=now, tag_ids=tag_filter or None,
-            check_states=self._check_states(), cycle_meta=cycle_meta)
+            check_states=self._check_states(), cycle_meta=cycle_meta,
+            only_ids=only_ids or None,
+            include_future_days=getattr(self, "_queue_wait_force", False))
         if waits:
             self._queue_wait_items = [dict(w) for w in waits]
             self._queue_wait_until = min(float(w.get("next_ts") or 0) for w in waits)
@@ -2703,6 +2722,7 @@ class MainWindow(QWidget):
                     self._cli_exit_code = 2
                     continue
                 manual_flag = bool(self._cli_seq_ctx.get("queue_manual"))
+                force_flag = bool(self._cli_seq_ctx.get("force_queue"))
                 q = qe.queue_cfg(self.cfg)
                 if not q["items"]:
                     qe.log.write("CLI 队列执行：没有任务")
@@ -2715,6 +2735,26 @@ class MainWindow(QWidget):
                     cycle_meta=cycle_meta, manual=manual_flag,
                     only_ids=only_ids or None)
                 self._queue_last_skipped = skipped
+                # v1.10.32：CLI 与 GUI 统一——0 项可执行但当天仍有刷新点未到时，
+                # 不立即结束队列，保持运行等待最近刷新点并热加入；由 07:20 强制暂停
+                # 或全部任务完成收尾，--quit-after 不会在等待态提前退出。
+                # --force-queue：强制等待模式，允许跨日刷新点，直到 07:20 定时强制暂停。
+                if not entries:
+                    waits = qe.refresh_wait_candidates(
+                        self.cfg, now=now_cli, tag_ids=tag_ids or None,
+                        check_states=self._check_states(), cycle_meta=cycle_meta,
+                        only_ids=only_ids or None,
+                        include_future_days=force_flag)
+                    if waits:
+                        self._begin_queue_wait(
+                            waits, tag_ids or [], "cli",
+                            only_ids=only_ids or None, manual=manual_flag,
+                            force=force_flag)
+                        qe.log.write("CLI 队列执行%s：暂无可执行任务，等待刷新点 %s（%d 项）"
+                                     % ("（强制等待）" if force_flag else "",
+                                        time.strftime("%H:%M", time.localtime(
+                                            self._queue_wait_until)), len(waits)))
+                        return
                 self._ensure_queue_window()
                 self.page_queue.set_running(True)
                 self.page_queue.set_status(
@@ -4446,7 +4486,7 @@ def parse_cli(argv: list) -> dict:
            "list_games": False, "list_rules": False, "list_queue": False,
            "list_tags": False, "list_chains": False, "list_programs": False,
            "list_history": False, "queue_status": False,
-           "items": [], "queue_manual": False,
+           "items": [], "queue_manual": False, "force_queue": False,
            "stop_queue": False, "stop_chain": False,
            "chain_resume": False, "chain_from": None,
            "run_program": "", "send_notify": False,
@@ -4546,6 +4586,8 @@ def parse_cli(argv: list) -> dict:
             out["send_notify"] = True
         elif low == "--queue-manual":
             out["queue_manual"] = True
+        elif low == "--force-queue":
+            out["force_queue"] = True
         elif low == "--stop-queue":
             out["stop_queue"] = True
         elif low == "--stop-chain":
@@ -4589,6 +4631,8 @@ def parse_cli(argv: list) -> dict:
         out["error"] = "参数 --item 只能与 --run-queue 一起使用"
     elif out["queue_manual"] and not out["run_queue"]:
         out["error"] = "参数 --queue-manual 只能与 --run-queue 一起使用"
+    elif out["force_queue"] and not out["run_queue"]:
+        out["error"] = "参数 --force-queue 只能与 --run-queue 一起使用"
     elif (out["chain_resume"] or out["chain_from"] is not None) and not out["run_chain"]:
         out["error"] = "参数 --chain-resume / --chain-from 只能与 --run-chain 一起使用"
     return out
@@ -4629,6 +4673,8 @@ def main() -> int:
               "  --send-notify         发送最近一次检查结果通知；无结果时先静默检查一轮\n"
               "  --item <任务名|ID>    配合 --run-queue 只跑指定队列任务（可多次传入）\n"
               "  --queue-manual        配合 --run-queue 按手动口径（本周期未完成全部重跑）\n"
+              "  --force-queue         配合 --run-queue 强制等待日常刷新点，逐档热加入执行，\n"
+              "                        直到全部完成或 07:20 定时强制暂停（设置里的暂停规则）\n"
               "  --stop-queue          停止正在运行的队列（转发给已运行实例）\n"
               "  --stop-chain          停止正在运行的脚本链（转发给已运行实例）\n"
               "  --chain-resume        配合 --run-chain 从断点继续\n"
@@ -4637,6 +4683,7 @@ def main() -> int:
               "                        game_rules/chains/programs/logs/queue/settings）\n"
               "示例: DailyChecker.exe --list-queue --json\n"
               "      DailyChecker.exe --run-queue --item 天地劫 --queue-manual --quit-after\n"
+              "      DailyChecker.exe --run-queue --force-queue --check --quit-after\n"
               "      DailyChecker.exe --run-chain 01 --chain-resume --quit-after --hidden\n"
               "      DailyChecker.exe --show --page queue\n"
               "      DailyChecker.exe --send-notify --quit-after")
@@ -4660,6 +4707,7 @@ def main() -> int:
            "run_chain": parsed["run_chain"],
            "tags": list(parsed["tags"]), "sequence": list(parsed["sequence"]),
            "items": list(parsed["items"]), "queue_manual": parsed["queue_manual"],
+           "force_queue": parsed["force_queue"],
            "stop_queue": parsed["stop_queue"], "stop_chain": parsed["stop_chain"],
            "chain_resume": parsed["chain_resume"], "chain_from": parsed["chain_from"],
            "send_notify": parsed["send_notify"], "page": parsed["page"]}
