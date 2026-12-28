@@ -4,7 +4,9 @@
 职责（与 automation.py 同模式：只依赖标准库 + core）：
 - 队列配置 config.json["queue"]：标签、手动添加列表、全局设置 + sanitize；
 - 标签模型：内置标签锁死、普通/特殊类型互斥校验、前后台归类；
-- 可执行判定：刷新点、上次成功/失败时间、标签筛选；
+- 可执行判定：按刷新周期日志（check_queue_cycles + build_execution_plan，
+  v1.10.26 起）判断已完成跳过 / 未完成执行；对应不到日志项目的任务退回
+  刷新点 + 上次成功/失败时间（judge_executable）兜底；支持标签筛选；
 - 运行状态 cache_dir()/queue_state.json：原子写、损坏备份 .corrupt；
 - 队列日志 cache_dir()/queue_logs/queue-YYYY-MM-DD.log（追加写，保留 30 天）；
 - 调度器 QueueRunner 见文件后半部分。
@@ -1026,7 +1028,10 @@ def check_queue_cycles(cfg: dict, now: Optional[float] = None,
         prog = resolve_program_ref(cfg, prog_name) if prog_name else None
         cands = [it.get("name"), prog_name,
                  (prog or {}).get("name") if isinstance(prog, dict) else ""]
-        gname = core.match_game_name(cfg, cands)
+        # v1.10.27：任务名 / 程序名与检查项目不同名时，按程序路径兜底匹配
+        paths = [it.get("path"),
+                 (prog or {}).get("path") if isinstance(prog, dict) else ""]
+        gname = core.match_game_name(cfg, cands, paths=paths)
         if not gname or eng is None:
             out[iid] = {"source": "state", "rp": rp}
             continue
@@ -1053,7 +1058,7 @@ def describe_item_status(cfg: dict, item: dict, st: dict, settings: dict,
                          meta: Optional[dict] = None) -> Tuple[bool, str]:
     """队列卡片上的「可执行」状态与原因（v1.10.26，按手动点击执行口径）。
 
-    有日志周期信息时：当日日志已完成的显示不可执行；日志未完成的显示可执行
+    有日志周期信息时：本周期日志已完成的显示不可执行；日志未完成的显示可执行
     （已执行过但日志仍未完成 → 手动重跑）；没有日志信息时退回旧 judge_executable。
     """
     now = time.time() if now is None else now
@@ -1078,14 +1083,14 @@ def describe_item_status(cfg: dict, item: dict, st: dict, settings: dict,
         match_ts = float(meta.get("match_ts") or 0.0)
         if match_ts >= rp:
             hit = time.strftime("%m-%d %H:%M", time.localtime(match_ts))
-            return False, "当日日志已完成（命中 %s，刷新点 %s）" % (hit, rp_txt)
+            return False, "本周期日志已完成（命中 %s，刷新点 %s）" % (hit, rp_txt)
         last_success = parse_time((st or {}).get("last_success", ""))
         last_failure = parse_time((st or {}).get("last_failure", ""))
         executed = max([t for t in (last_success, last_failure) if t is not None],
                        default=0.0) >= rp
         if executed:
-            return True, "手动重跑 · 当日日志未完成"
-        return True, "当日日志未完成 · 待执行"
+            return True, "手动重跑 · 本周期日志未完成"
+        return True, "本周期日志未完成 · 待执行"
     ok, reason = judge_executable({**item, "path": path}, st, settings, now)
     if not ok and reason.startswith("本周期已执行过"):
         return True, "手动重跑 · " + reason
@@ -1198,7 +1203,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                 if match_ts >= rp:
                     hit_txt = time.strftime("%m-%d %H:%M", time.localtime(match_ts))
                     skipped.append({"item_id": iid, "name": it.get("name", ""),
-                                    "reason": "当日日志已完成（命中 %s，刷新点 %s）" % (hit_txt, rp_txt),
+                                    "reason": "本周期日志已完成（命中 %s，刷新点 %s）" % (hit_txt, rp_txt),
                                     "executable": False})
                     continue
                 last_success = parse_time(ist.get("last_success", ""))
@@ -1214,15 +1219,15 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                     forced_here = True
                     reason = "日志检查未完成 · 自动重跑"
                 elif manual:
-                    reason = ("手动重跑 · 当日日志未完成" if executed_this_cycle
-                              else "当日日志未完成 · 待执行")
+                    reason = ("手动重跑 · 本周期日志未完成" if executed_this_cycle
+                              else "本周期日志未完成 · 待执行")
                 elif executed_this_cycle:
                     skipped.append({"item_id": iid, "name": it.get("name", ""),
-                                    "reason": "本周期已执行过（当日日志未完成，等待重跑）",
+                                    "reason": "本周期已执行过（本周期日志未完成，可手动重跑）",
                                     "executable": False})
                     continue
                 else:
-                    reason = "当日日志未完成 · 待执行"
+                    reason = "本周期日志未完成 · 待执行"
             else:
                 ok, reason = judge_executable(
                     {**it, "path": str(it.get("path") or "").strip()
@@ -2108,13 +2113,15 @@ class QueueRunner:
         """线程安全投递新任务（队列运行中编辑/刷新点到点自动加入）。
 
         只入 inbox，由主循环 `_drain_inbox()` 并入 entries/pending；已结束的
-        轮次返回 False（由调用方等下轮）。"""
-        if self._finished or self.cancel.is_set():
-            return False
+        轮次返回 False（由调用方等下轮）。
+        v1.10.27：`_finished` 判定与入队放在同一把锁内，并与主循环收尾置
+        `_finished` 的锁配对，避免「刚判定没结束、任务已结束」时被吞掉。"""
         batch = [dict(e) for e in (entries or []) if isinstance(e, dict)]
         if not batch:
             return False
         with self._inbox_lock:
+            if self._finished or self.cancel.is_set():
+                return False
             self._inbox.append(batch)
         return True
 
@@ -2239,10 +2246,17 @@ class QueueRunner:
                 # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
                 self._drain_inbox()
                 if not self.pending and not self.running:
-                    break
+                    # v1.10.27：在锁内置结束标志并确认 inbox 为空，消除与
+                    # add_entries() 的竞态（要么它被拒绝，要么下面继续收）
+                    with self._inbox_lock:
+                        if not self._inbox:
+                            self._finished = True
+                            break
+                    self._drain_inbox()
             self.cancel.wait(self.tick_sec)
 
-        self._finished = True
+        with self._inbox_lock:
+            self._finished = True
         if stopped:
             self._stop(time.time())
         else:

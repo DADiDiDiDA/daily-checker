@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.26"
+APP_VERSION = "1.10.27"
 
 # ==================== 监控配置 ====================
 
@@ -354,11 +354,83 @@ def all_games(cfg: Optional[dict] = None) -> List[GameConfig]:
 
 
 
-def match_game_name(cfg: Optional[dict], names) -> str:
+def _game_dir_of_path(raw: str) -> str:
+    """把任务 / 程序路径归一成「程序所在目录」：带后缀的文件取 dirname，目录原样。"""
+    p = str(raw or "").strip().strip('"').strip("'")
+    if not p:
+        return ""
+    try:
+        p = os.path.normpath(p)
+    except Exception:
+        return ""
+    try:
+        if os.path.isdir(p):
+            return p
+    except OSError:
+        pass
+    base = os.path.basename(p)
+    return os.path.dirname(p) if os.path.splitext(base)[1] else p
+
+
+def match_game_by_path(cfg: Optional[dict], paths) -> str:
+    """按程序路径 / 所在文件夹反查检查清单里的游戏名（v1.10.27）。
+
+    队列任务的显示名和检查项目不一定同名（用户可能把任务叫「原神日常」，
+    程序库条目也可能用自己的命名），此时用路径兜底：
+      1) 路径落在某款游戏的程序目录之下 → 取最长（最具体）的游戏目录；
+      2) 否则从程序目录向上找 1~2 层文件夹名套「文件夹关键词映射」
+         （容器目录如 My-maawork 跳过，避免把未知子目录误挂到「明日方舟」）。
+    找不到返回空串。
+    """
+    if not cfg or not paths:
+        return ""
+    games = all_games(cfg)
+    names = {g.name for g in games}
+    if not names:
+        return ""
+    dirs = []
+    for g in games:
+        for f in (g.folder, program_dir_of(g.folder, cfg)):
+            s = str(f or "").strip()
+            if s:
+                dirs.append((os.path.normcase(os.path.normpath(s)), g.name))
+    folder_map = get_folder_map(cfg)
+    excludes = get_scan_excludes(cfg)
+    for raw in paths:
+        d = _game_dir_of_path(str(raw or ""))
+        if not d:
+            continue
+        dn = os.path.normcase(d)
+        best = None
+        for base, gname in dirs:
+            if dn == base or dn.startswith(base + os.sep):
+                if best is None or len(base) > len(best[0]):
+                    best = (base, gname)
+        if best is not None:
+            return best[1]
+        cur = d
+        for _ in range(2):
+            base_name = os.path.basename(cur)
+            if not base_name:
+                break
+            if not _has_hit_subdir(cur, folder_map, excludes):
+                mapped = resolve_folder_name(base_name, folder_map)
+                if mapped in names:
+                    return mapped
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return ""
+
+
+def match_game_name(cfg: Optional[dict], names, paths=None) -> str:
     """在检查清单里按候选名（任务名 / 关联程序名 / 程序库条目名）找匹配的游戏名。
 
     v1.10.26：队列用日志判定当日是否完成时，需要把队列任务对应到检查项目。
-    先精确匹配（去首尾空白），再忽略大小写与首尾空白匹配；找不到返回空串。
+    先精确匹配（去首尾空白），再忽略大小写与首尾空白匹配；
+    v1.10.27：名字都匹配不上时按程序路径 / 文件夹关键词映射兜底（见
+    `match_game_by_path`），找不到返回空串。
     """
     games = all_games(cfg)
     by_name = {g.name: g.name for g in games}
@@ -371,7 +443,7 @@ def match_game_name(cfg: Optional[dict], names) -> str:
         hit = low.get(c.lower())
         if hit:
             return hit
-    return ""
+    return match_game_by_path(cfg, paths) if paths else ""
 
 def _norm_rule(raw: dict) -> dict:
     """补齐一条规则的字段，丢掉不认识的判定方式。"""

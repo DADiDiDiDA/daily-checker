@@ -292,6 +292,9 @@ class QueueItemDialog(ThemedDialog):
         mrow.addWidget(_label("刷新时间", 11, "text_muted"))
         self.ed_refresh = _line_edit("HH:MM（留空=全局默认）", it.get("refresh_time", ""))
         self.ed_refresh.setMaximumWidth(170)
+        self.ed_refresh.setToolTip(
+            "每日刷新时刻（HH:MM）：决定任务属于哪个日常周期——启动队列前按该周期"
+            "日志判断是否已完成；自动重跑每项每周期最多 1 次。留空使用全局默认刷新时间。")
         mrow.addWidget(self.ed_refresh)
         mrow.addStretch(1)
         self.body.addLayout(mrow)
@@ -742,6 +745,8 @@ class _PlanPreviewDialog(ThemedDialog):
             "按真实调度规则模拟（并发上限 %d、后台优先启动并等游戏进程拉起后配前台"
             "（至少 %d 秒）、前台结束接下一个、后台结束等前台结束再起下一个、"
             "无前台时不同设备/游戏后台可并发）；"
+            "执行列表按「手动执行」口径生成：已按各任务刷新时间核对该周期日志，"
+            "已完成的任务跳过，本周期未完成的任务全部参与（含本周期已执行过的）；"
             "用时按上次运行估算，没有记录的任务按超时上限估算。"
             % (max(1, min(2, int(settings.get("concurrency") or 2))),
                max(0, int(settings.get("bg_delay_sec")
@@ -1144,11 +1149,13 @@ class GlobalSettingsDialog(ThemedDialog):
         arow.setSpacing(10)
         self.sw_auto_rerun = ToggleSwitch(bool(s.get("auto_rerun", True)))
         arow.addWidget(self.sw_auto_rerun)
-        arow.addWidget(_label("结束后自动检查日志：未完成的任务自动重跑（每项每天 1 次）",
+        arow.addWidget(_label("结束后自动检查日志：未完成的任务自动重跑（每项每周期 1 次）",
                               12))
         arow.addStretch(1)
         self.body.addLayout(arow)
         self.body.addWidget(_label(
+            "启动队列前按各任务刷新时间核对该周期日志：已完成的任务跳过，未完成的才执行；"
+            "手动点「执行队列」时未完成项会全部再执行一次（不受自动重跑次数限制）。"
             "运行中可继续新增/启用/修改任务：新可执行的任务会立即加入当前轮次；"
             "刷新时间到点的任务每 30 秒自动重估并入队。没有可执行任务但当天还有"
             "刷新点未到时，会原地等待到点后自动执行。",

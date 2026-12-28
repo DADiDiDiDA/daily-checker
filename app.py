@@ -514,6 +514,7 @@ class MainWindow(QWidget):
         self._queue_last_entries: list = []
         self._queue_last_round_status = ""
         self._queue_cycle_meta_cache: dict = {}
+        self._queue_cycle_meta_ts: float = 0.0    # v1.10.27：缓存时间（热加入每 60 秒重新核对日志）
         # v1.10.26：定时强制暂停（到点强停队列并执行动作）
         self._force_pause_pending: dict | None = None
         self._force_pause_fired: set = set()
@@ -1636,14 +1637,24 @@ class MainWindow(QWidget):
                 pass
             meta = {}
         self._queue_cycle_meta_cache = meta
+        self._queue_cycle_meta_ts = now
         return meta
 
     def _queue_cycle_meta_for_ui(self) -> dict:
         return self._refresh_queue_cycle_meta()
 
-    def _queue_cycle_meta_cached(self, now: Optional[float] = None) -> dict:
+    def _queue_cycle_meta_cached(self, now: Optional[float] = None,
+                                 max_age: float = 60.0) -> dict:
+        """缓存复用周期日志元信息；超过 max_age 秒自动重扫（v1.10.27）。
+
+        运行中热加入定时器每 30 秒重估一次，以前一直拿启动那一刻的缓存
+        （长队列跨刷新点后元信息过期）；现在缓存 60 秒过期，保证刷新点过去
+        后新周期的日志状态能及时反映出来。
+        """
+        now = time.time() if now is None else now
         meta = getattr(self, "_queue_cycle_meta_cache", None)
-        if isinstance(meta, dict) and meta:
+        ts = float(getattr(self, "_queue_cycle_meta_ts", 0.0) or 0.0)
+        if isinstance(meta, dict) and ts > 0 and (now - ts) < max_age:
             return meta
         return self._refresh_queue_cycle_meta(now)
 
@@ -1679,7 +1690,7 @@ class MainWindow(QWidget):
         if not want and filter_tag_id:
             want = [filter_tag_id]
         now = time.time()
-        # v1.10.26：启动前先按各任务刷新时间核对当周期日志：当日已完成跳过、
+        # v1.10.26：启动前先按各任务刷新时间核对当周期日志：本周期已完成跳过、
         # 未完成才执行；手动执行时未完成项全部再重试一次（不受自动重跑限制）
         cycle_meta = self._refresh_queue_cycle_meta(now)
         entries, skipped = qe.build_execution_plan(
@@ -1717,12 +1728,12 @@ class MainWindow(QWidget):
                 return False
             self.toast.show_text("按标签「%s」执行：%d 项" % (names, len(entries)))
         if not entries and not cli_mode:
-            self.page_queue.set_status("当日日志均已完成，没有可执行任务")
-            self.toast.show_text("当日日志均已完成，没有可执行任务", ok=False)
+            self.page_queue.set_status("本周期日志均已完成，没有可执行任务")
+            self.toast.show_text("本周期日志均已完成，没有可执行任务", ok=False)
             return False
         status = ((("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
                    if want else
-                   "正在执行队列：当日未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+                   "正在执行队列：本周期未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
                   + "运行中可编辑队列；到刷新点的任务会自动加入。")
         self._begin_queue_round(entries, want, trigger, status_text=status)
         return True
@@ -2161,7 +2172,7 @@ class MainWindow(QWidget):
             self.queue_win.apply_event({"kind": "run_done", "status": status,
                                         "last_run": summary})
         # v1.10.25：每轮结束（非用户停止）自动检查日志，未完成且本轮执行过的
-        # 任务自动重跑一轮（每任务每天最多 1 次）；没有后续动作时再收尾
+        # 任务自动重跑一轮（v1.10.26 起每任务每周期最多 1 次）；没有后续动作时再收尾
         self._queue_after_round(summary)
 
     def _queue_after_round(self, summary: dict) -> None:
@@ -2593,7 +2604,7 @@ class MainWindow(QWidget):
                 self._ensure_queue_window()
                 self.page_queue.set_running(True)
                 self.page_queue.set_status(
-                    "正在执行队列：当日未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+                    "正在执行队列：本周期未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
                 self.queue_win.begin_run(entries, "", "cli")
                 self._queue_notify_order = {str(e.get("item_id") or ""): i + 1
                                             for i, e in enumerate(entries) if e.get("item_id")}
