@@ -1852,6 +1852,47 @@ def _is_emulator_proc_name(name: str) -> bool:
             "aow_exe", "emulator", "leidian", "xiaoyao"))
 
 
+_MUMU_STATE_TTL = 2.0        # 多开设备状态查询节流（秒，v1.10.28）
+
+
+def _emu_target_of_entry(entry: dict):
+    """任务对应的 MuMu 多开设备 (MuMuManager.exe, 多开号) | None（v1.10.28）。
+
+    只有「游戏进程是模拟器、且能从 M9A 实例配置严格读到目标和多开号」时才返回；
+    读不到返回 None（调用方回退到按进程名判定，不用默认 0 号设备猜）。
+    """
+    names = parse_proc_names((entry or {}).get("game_process"))
+    if not names or not any(_is_emulator_proc_name(n) for n in names):
+        return None
+    try:
+        import automation as _auto
+        t = _auto.mumu_target_for_program(str(entry.get("path") or ""),
+                                          str(entry.get("args") or ""))
+        if t:
+            return (str(t[0]), int(t[1]))
+    except Exception:
+        pass
+    return None
+
+
+def _emu_device_flags(target) -> Tuple[Optional[bool], Optional[bool]]:
+    """返回 (设备是否在运行, 设备是否已就绪启动安卓)；读不到 -> (None, None)。"""
+    if not target:
+        return None, None
+    try:
+        import automation as _auto
+        st = _auto.mumu_device_state(target[0], target[1])
+    except Exception:
+        return None, None
+    if not isinstance(st, dict):
+        return None, None
+    p = st.get("is_process_started")
+    a = st.get("is_android_started")
+    started = (bool(p) or bool(a)) if (p is not None or a is not None) else None
+    ready = bool(a) if a is not None else (bool(p) if p is not None else None)
+    return started, ready
+
+
 def kill_game_names(names) -> list:
     """按进程名强制结束游戏进程（v1.10.19 任务结束后关闭游戏用）。"""
     try:
@@ -2098,6 +2139,10 @@ class QueueRunner:
         self._gate_deadline = 0.0
         self._gate_bg_name = ""
         self._gate_gp_ready = False
+        # v1.10.28：模拟器后台按「对应的 MuMu 多开设备」判断就绪（同进程名多开互不干扰）
+        self._gate_emu_target = None
+        self._gate_emu_next = 0.0
+        self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
         # v1.10.24 运行中热加入：GUI 线程投递新任务批次，主循环下一拍并入 pending
@@ -2208,6 +2253,9 @@ class QueueRunner:
         self._gate_deadline = 0.0
         self._gate_bg_name = ""
         self._gate_gp_ready = False
+        self._gate_emu_target = None
+        self._gate_emu_next = 0.0
+        self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
         self.status = "running"
@@ -2238,7 +2286,7 @@ class QueueRunner:
                 break
             self._drain_inbox()
             now = time.time()
-            self._track_games()
+            self._track_games(now)
             self._reap(now)
             self._fill(now)
             self._guard_fg_windows(now)
@@ -2289,7 +2337,7 @@ class QueueRunner:
                         rc = None
                 self._complete(slot, now, rc=rc, timeout=True)
                 continue
-            act, detail = self._judge_finish(slot, rc, elapsed)
+            act, detail = self._judge_finish(slot, rc, elapsed, now)
             if act in ("done", "fail"):
                 self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
 
@@ -2366,33 +2414,58 @@ class QueueRunner:
             break
 
     def _arm_gate_ready(self, bg_entry: dict, now: float) -> None:
-        """记录前台门控要等的后台游戏进程（v1.10.17）。"""
+        """记录前台门控要等的后台游戏进程（v1.10.17）。
+
+        v1.10.28：模拟器游戏进程名（MuMuNxDevice.exe 等）是多开共用的，光看
+        进程名会被「另一台设备已经开着」提前放行；能读到 M9A 配置里的目标
+        多开号时改为按该设备自己的状态判定就绪。"""
         self._gate_gp = parse_proc_names(bg_entry.get("game_process"))
         self._gate_deadline = now + self.bg_ready_timeout
         self._gate_bg_name = str(bg_entry.get("name") or "")
         self._gate_gp_ready = False
+        self._gate_emu_target = _emu_target_of_entry(bg_entry)
+        self._gate_emu_next = 0.0
+        self._gate_emu_flags = (None, None)
 
     def _fg_gate_open(self, now: float, bg_running: bool) -> bool:
         """前台门控放行判定：最小延迟到点，且后台任务的游戏进程已拉起。
 
         - 后台任务没填「游戏进程名」→ 只看最小延迟（老行为）；
         - 后台已退出 → 不再等它的游戏进程；
+        - 模拟器后台且读得到目标多开号（v1.10.28）：按该 MuMu 设备的
+          is_android_started 判定，不再被其它多开共用的模拟器进程名误放行；
+          设备状态查询失败时仍回退到进程名判定；
         - 等满 bg_ready_timeout_sec 仍没检测到 → 放行并写日志（不死等）。
         """
         if now < self.gate_until:
             return False
         if not self._gate_gp or self._gate_gp_ready or not bg_running:
             return True
-        if _any_process_running(self._gate_gp):
+        ready = None
+        if self._gate_emu_target:
+            if now >= self._gate_emu_next:
+                self._gate_emu_next = now + _MUMU_STATE_TTL
+                self._gate_emu_flags = _emu_device_flags(self._gate_emu_target)
+            ready = self._gate_emu_flags[1] if self._gate_emu_flags else None
+        if ready is None:
+            ready = _any_process_running(self._gate_gp)
+            if ready:
+                self._gate_gp_ready = True
+                log.write("后台「%s」已全部拉起（游戏进程运行中：%s）→ 启动前台配对"
+                          % (self._gate_bg_name, ", ".join(self._gate_gp)))
+                return True
+        elif ready:
             self._gate_gp_ready = True
-            log.write("后台「%s」已全部拉起（游戏进程运行中：%s）→ 启动前台配对"
-                      % (self._gate_bg_name, ", ".join(self._gate_gp)))
+            log.write("后台「%s」已全部拉起（MuMu 多开设备 %d 已启动）→ 启动前台配对"
+                      % (self._gate_bg_name, self._gate_emu_target[1]))
             return True
         if now >= self._gate_deadline:
             self._gate_gp_ready = True
+            exp = (", ".join(self._gate_gp)
+                   + ("（MuMu 多开设备 %d）" % self._gate_emu_target[1]
+                      if self._gate_emu_target else ""))
             log.write("等待后台「%s」游戏进程超时（%g 秒，期望：%s）→ 继续启动前台配对"
-                      % (self._gate_bg_name, self.bg_ready_timeout,
-                         ", ".join(self._gate_gp)), "WARN")
+                      % (self._gate_bg_name, self.bg_ready_timeout, exp), "WARN")
             return True
         return False
 
@@ -2454,6 +2527,10 @@ class QueueRunner:
             "game_seen": False,
             "script_seen": False,
             "proc_rc": None,
+            # v1.10.28：模拟器任务按对应 MuMu 多开设备判游戏是否在跑
+            "emu_target": _emu_target_of_entry(entry),
+            "emu_next": 0.0,
+            "emu_running": None,
         }
         log.write("启动任务「%s」（%s，第 %d 次尝试）PID=%s"
                   % (entry["name"], kind_txt, entry["attempt"], pid))
@@ -2464,19 +2541,42 @@ class QueueRunner:
         """任务条目的「游戏进程」名（结束判定 / 结束后关闭游戏用，与脚本链一致）。"""
         return parse_proc_names(entry.get("game_process"))
 
-    def _track_games(self) -> None:
+    def _slot_game_running(self, slot: dict, now: float) -> bool:
+        """运行中的任务对应游戏/模拟器实例是否在跑（v1.10.28）。
+
+        模拟器任务能读到目标 MuMu 多开设备时按该设备状态判定（避免把另一台
+        多开共用的 MuMuNxDevice.exe 当成自己的）；读不到 / 查询失败回退进程名
+        快照。设备状态查询按 _MUMU_STATE_TTL 节流，不会每个 tick 起子进程。"""
+        names = slot.get("game_names") or []
+        if not names:
+            return False
+        target = slot.get("emu_target")
+        if target:
+            if now >= float(slot.get("emu_next") or 0.0):
+                slot["emu_next"] = now + _MUMU_STATE_TTL
+                started, _ready = _emu_device_flags(target)
+                slot["emu_running"] = started
+            if slot.get("emu_running") is not None:
+                return bool(slot.get("emu_running"))
+        try:
+            return bool(_any_process_running(names))
+        except Exception:
+            return False
+
+    def _track_games(self, now: Optional[float] = None) -> None:
         """运行期间标记「游戏/脚本出现过」（结束判定用，同脚本链 seen_game / seen_script）。"""
+        now = time.time() if now is None else now
         for slot in self.running.values():
             names = slot.get("game_names") or []
             if names and not slot.get("game_seen"):
                 try:
-                    if _any_process_running(names):
+                    if self._slot_game_running(slot, now):
                         slot["game_seen"] = True
                 except Exception:
                     pass
             try:
                 if (slot.get("proc_rc") is None
-                        and (time.time() - slot["started_at"]) >= SCRIPT_CONFIRM_SECONDS):
+                        and (now - slot["started_at"]) >= SCRIPT_CONFIRM_SECONDS):
                     slot["script_seen"] = True
             except Exception:
                 pass
@@ -2600,7 +2700,8 @@ class QueueRunner:
             except Exception as e:
                 log.write("任务「%s」关闭 MuMu 设备异常：%s" % (name, e), "WARN")
 
-    def _judge_finish(self, slot: dict, rc, elapsed: float) -> Tuple[str, str]:
+    def _judge_finish(self, slot: dict, rc, elapsed: float,
+                      now: Optional[float] = None) -> Tuple[str, str]:
         """按结束判定口径判断任务是否该结束（与脚本链 _run_step 的判定一致）。
 
         返回 ("run"|"done"|"fail", 说明)。三种口径：
@@ -2608,7 +2709,10 @@ class QueueRunner:
           game_closed             盯游戏进程：运行中→退出即完成（至少运行过 5 秒）；
           game_or_script_closed   两者任一满足即完成（脚本虽秒退但游戏起来过也算完成）。
         未填游戏进程名时 game_closed / game_or_script_closed 退化为 script_closed。
+        v1.10.28：模拟器游戏若读得到目标 MuMu 多开设备，按该设备状态判在跑
+        （不再被另一台多开共用的模拟器进程名误判）。
         """
+        now = time.time() if now is None else now
         entry = slot["entry"]
         names = slot.get("game_names") or []
         proc_rc = slot.get("proc_rc")
@@ -2616,7 +2720,7 @@ class QueueRunner:
         game_running = False
         if names:
             try:
-                game_running = bool(_any_process_running(names))
+                game_running = bool(self._slot_game_running(slot, now))
             except Exception:
                 game_running = False
             if game_running:
