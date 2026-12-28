@@ -1850,11 +1850,11 @@ class RuleDialog(ThemedDialog):
         self.name_edit = _edit("规则名，如「MAA 系 · 任务已全部完成！」", r.get("name", ""))
         self._field("规则名", self.name_edit)
 
-        self.body.addWidget(_label("判定方式（可多选，任一满足即算完成）", 11, "text"))
+        self.body.addWidget(_label("判定方式（可多选，任一满足即算完成；均只核对当天修改的日志/文件）", 11, "text"))
         grid = QGridLayout()
         grid.setSpacing(6)
         self._btns: list[tuple[str, QPushButton]] = []
-        cur = r.get("methods") or [core.DEFAULT_METHOD]
+        cur = [core.canonical_method(m) for m in (r.get("methods") or [core.DEFAULT_METHOD])]
         for i, (key, label, desc) in enumerate(core.METHODS):
             b = QPushButton(label)
             b.setCursor(Qt.PointingHandCursor)

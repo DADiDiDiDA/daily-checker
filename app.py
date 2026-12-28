@@ -26,7 +26,7 @@ import core
 import autostart
 import automation
 import chain_relay
-from relay_dialog import RelayDialog
+from relay_dialog import PowerActionDialog, RelayDialog
 import history
 import queue_engine as qe
 from queue_window import QueueExecWindow
@@ -510,8 +510,18 @@ class MainWindow(QWidget):
         self._queue_wait_timer.setInterval(1000)
         self._queue_wait_timer.timeout.connect(self._on_queue_wait_tick)
         self._queue_post_state = "idle"     # idle / checking（等待日志检查结果）
+        self._queue_post_mode = ""          # rerun（自动重跑判定）/ final（结束前日常检查）
         self._queue_last_entries: list = []
         self._queue_last_round_status = ""
+        self._queue_cycle_meta_cache: dict = {}
+        # v1.10.26：定时强制暂停（到点强停队列并执行动作）
+        self._force_pause_pending: dict | None = None
+        self._force_pause_fired: set = set()
+        self._force_pause_day = ""
+        self._force_pause_timer = QTimer(self)
+        self._force_pause_timer.setInterval(1000)
+        self._force_pause_timer.timeout.connect(self._on_force_pause_tick)
+        self._force_pause_timer.start()
         self.auto_worker = None
         self.queue_worker = None
         self.queue_win = None
@@ -884,6 +894,7 @@ class MainWindow(QWidget):
 
         self.page_queue = QueuePage(self.cfg)
         self.page_queue.check_states_provider = self._check_states
+        self.page_queue.cycle_meta_provider = self._queue_cycle_meta_for_ui
         self.page_queue.config_changed.connect(self._on_queue_cfg_changed)
         self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
@@ -1613,6 +1624,29 @@ class MainWindow(QWidget):
                 continue
         return out
 
+    def _refresh_queue_cycle_meta(self, now: Optional[float] = None) -> dict:
+        """按各任务刷新时间核对当周期日志（v1.10.26），并缓存供热加入/等待复用。"""
+        now = time.time() if now is None else now
+        try:
+            meta = qe.check_queue_cycles(self.cfg, now=now)
+        except Exception as e:
+            try:
+                qe.log.write("核对当周期日志失败：%s" % e, "WARN")
+            except Exception:
+                pass
+            meta = {}
+        self._queue_cycle_meta_cache = meta
+        return meta
+
+    def _queue_cycle_meta_for_ui(self) -> dict:
+        return self._refresh_queue_cycle_meta()
+
+    def _queue_cycle_meta_cached(self, now: Optional[float] = None) -> dict:
+        meta = getattr(self, "_queue_cycle_meta_cache", None)
+        if isinstance(meta, dict) and meta:
+            return meta
+        return self._refresh_queue_cycle_meta(now)
+
     def _start_queue_from_page(self) -> None:
         """队列页「执行队列」：带上页面当前选中的标签筛选（空 = 全部）。"""
         self.start_queue(False, filter_tag_id=self.page_queue.current_filter_tag_id())
@@ -1644,9 +1678,14 @@ class MainWindow(QWidget):
         want = list(tag_ids or [])
         if not want and filter_tag_id:
             want = [filter_tag_id]
+        now = time.time()
+        # v1.10.26：启动前先按各任务刷新时间核对当周期日志：当日已完成跳过、
+        # 未完成才执行；手动执行时未完成项全部再重试一次（不受自动重跑限制）
+        cycle_meta = self._refresh_queue_cycle_meta(now)
         entries, skipped = qe.build_execution_plan(
-            self.cfg, tag_ids=want or None,
-            check_states=self._check_states())
+            self.cfg, now=now, tag_ids=want or None,
+            check_states=self._check_states(),
+            cycle_meta=cycle_meta, manual=(trigger == "manual"))
         if not want:
             self._queue_last_skipped = skipped
         else:
@@ -1656,8 +1695,8 @@ class MainWindow(QWidget):
         # v1.10.25：没有任何可执行任务，但当天还有任务的刷新点未到 → 原地等待
         if not entries and not cli_mode:
             waits = qe.refresh_wait_candidates(
-                self.cfg, tag_ids=want or None,
-                check_states=self._check_states())
+                self.cfg, now=now, tag_ids=want or None,
+                check_states=self._check_states(), cycle_meta=cycle_meta)
             if waits:
                 self._begin_queue_wait(waits, want, trigger)
                 names = ("、".join(qe.tag_names_of_ids(want, q["tags"]))
@@ -1677,9 +1716,13 @@ class MainWindow(QWidget):
                                      % names, ok=False)
                 return False
             self.toast.show_text("按标签「%s」执行：%d 项" % (names, len(entries)))
+        if not entries and not cli_mode:
+            self.page_queue.set_status("当日日志均已完成，没有可执行任务")
+            self.toast.show_text("当日日志均已完成，没有可执行任务", ok=False)
+            return False
         status = ((("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
                    if want else
-                   "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+                   "正在执行队列：当日未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
                   + "运行中可编辑队列；到刷新点的任务会自动加入。")
         self._begin_queue_round(entries, want, trigger, status_text=status)
         return True
@@ -1775,9 +1818,13 @@ class MainWindow(QWidget):
             return
         tag_filter = list(getattr(self, "_queue_tag_filter", []) or [])
         try:
+            now = time.time()
+            cycle_meta = self._refresh_queue_cycle_meta(now)
+            trig = getattr(self, "_queue_trigger", "manual") or "manual"
             entries, skipped = qe.build_execution_plan(
-                self.cfg, tag_ids=tag_filter or None,
-                check_states=self._check_states())
+                self.cfg, now=now, tag_ids=tag_filter or None,
+                check_states=self._check_states(),
+                cycle_meta=cycle_meta, manual=(trig == "manual"))
         except Exception as e:
             self._end_queue_wait("重新评估执行计划失败：%s" % e)
             return
@@ -1794,7 +1841,8 @@ class MainWindow(QWidget):
                 status_text=status)
             return
         waits = qe.refresh_wait_candidates(
-            self.cfg, tag_ids=tag_filter or None, check_states=self._check_states())
+            self.cfg, now=now, tag_ids=tag_filter or None,
+            check_states=self._check_states(), cycle_meta=cycle_meta)
         if waits:
             self._queue_wait_items = [dict(w) for w in waits]
             self._queue_wait_until = min(float(w.get("next_ts") or 0) for w in waits)
@@ -1829,9 +1877,13 @@ class MainWindow(QWidget):
             return
         tag_filter = list(getattr(self, "_queue_tag_filter", []) or [])
         try:
+            now = time.time()
+            cycle_meta = self._queue_cycle_meta_cached(now)
+            trig = getattr(self, "_queue_trigger", "manual") or "manual"
             entries, skipped = qe.build_execution_plan(
-                self.cfg, tag_ids=tag_filter or None,
-                check_states=self._check_states())
+                self.cfg, now=now, tag_ids=tag_filter or None,
+                check_states=self._check_states(),
+                cycle_meta=cycle_meta, manual=(trig == "manual"))
         except Exception:
             return
         if entries:
@@ -1847,7 +1899,8 @@ class MainWindow(QWidget):
                             % (len(entries), len(skipped)))
             return
         waits = qe.refresh_wait_candidates(
-            self.cfg, tag_ids=tag_filter or None, check_states=self._check_states())
+            self.cfg, now=now, tag_ids=tag_filter or None,
+            check_states=self._check_states(), cycle_meta=cycle_meta)
         if waits:
             self._queue_wait_items = [dict(w) for w in waits]
             self._queue_wait_until = min(float(w.get("next_ts") or 0) for w in waits)
@@ -1885,12 +1938,15 @@ class MainWindow(QWidget):
         if worker is None or not worker.isRunning():
             return
         known = set(getattr(self, "_queue_known_ids", set()) or set())
+        now = time.time()
         try:
             entries, _skipped = qe.build_execution_plan(
-                self.cfg,
+                self.cfg, now=now,
                 tag_ids=list(getattr(self, "_queue_tag_filter", []) or []) or None,
                 check_states=self._check_states(),
-                exclude_ids=known)
+                exclude_ids=known,
+                cycle_meta=self._queue_cycle_meta_cached(now),
+                manual=False)
         except Exception:
             return
         new_entries = [e for e in entries
@@ -2109,22 +2165,29 @@ class MainWindow(QWidget):
         self._queue_after_round(summary)
 
     def _queue_after_round(self, summary: dict) -> None:
-        """一轮结束后的收尾：自动日志检查 → 必要时自动重跑 → 最终收尾。"""
+        """一轮结束后的收尾：强制暂停 → 自动检查/重跑 → 结束前日常检查 → 收尾。"""
         status = str(summary.get("status") or "failed")
         entries = [dict(e) for e in (summary.get("entries") or []) if isinstance(e, dict)]
         self._queue_last_entries = entries
         self._queue_last_round_status = status
+        if getattr(self, "_force_pause_pending", None):
+            self._finalize_queue_session("stopped")
+            return
         executed = [e for e in entries
                     if e.get("status") in ("done", "failed", "timeout")
                     and not str(e.get("detail") or "").startswith("未执行")
                     and (str(e.get("started_at") or "").strip()
                          or e.get("attempt") or e.get("elapsed_sec"))]
         try:
-            auto_on = bool(qe.queue_cfg(self.cfg)["settings"].get("auto_rerun", True))
+            settings = qe.queue_cfg(self.cfg)["settings"]
+            auto_on = bool(settings.get("auto_rerun", True))
+            final_on = bool(settings.get("final_check", True))
         except Exception:
-            auto_on = True
+            auto_on, final_on = True, True
+        # 1) 自动重跑判定（每轮结束都静默检查一次当周期日志）
         if status != "stopped" and auto_on and executed:
             self._queue_post_state = "checking"
+            self._queue_post_mode = "rerun"
             self.page_queue.set_status(
                 "队列本轮结束，正在检查日志日常结果（判断是否需要自动重跑）…")
             if self.queue_win is not None:
@@ -2132,11 +2195,25 @@ class MainWindow(QWidget):
             qe.log.write("队列本轮结束：自动执行日志检查（判断是否需要重跑）")
             QTimer.singleShot(120, self._start_queue_post_check)
             return
+        # 2) v1.10.26：队列执行最后触发一次日常检查（不重跑时也刷新结果）
+        if status != "stopped" and final_on:
+            self._queue_post_state = "checking"
+            self._queue_post_mode = "final"
+            self.page_queue.set_status("队列执行结束，正在触发一次日常检查（刷新结果）…")
+            if self.queue_win is not None:
+                self.queue_win.append_log("[日常检查] 队列结束，正在触发一次日常检查…")
+            qe.log.write("队列执行结束：触发最后日常检查（仅刷新结果，不自动重跑）")
+            QTimer.singleShot(120, self._start_queue_post_check)
+            return
         self._finalize_queue_session(status)
 
     def _start_queue_post_check(self) -> None:
         """启动队列结束后的内部日志检查（静默：不弹提示/不重复发日常通知）。"""
         if getattr(self, "_queue_post_state", "idle") != "checking":
+            return
+        if getattr(self, "_force_pause_pending", None):
+            self._queue_post_state = "idle"
+            self._finalize_queue_session("stopped")
             return
         cw = getattr(self, "check_worker", None)
         if cw is not None and cw.isRunning():
@@ -2146,10 +2223,12 @@ class MainWindow(QWidget):
         self.start_check(silent=True, post_check=True)
 
     def _queue_post_check_done(self, result: dict) -> None:
-        """日志检查结果回来：按「未完成 + 本轮已执行过」决定是否自动重跑。"""
+        """内部日志检查结果回来：final 模式只刷新结果；rerun 模式按当周期日志决定是否重跑。"""
         if getattr(self, "_queue_post_state", "idle") != "checking":
             return
         self._queue_post_state = "idle"
+        mode = str(getattr(self, "_queue_post_mode", "") or "rerun")
+        self._queue_post_mode = ""
         status = self._queue_last_round_status or "failed"
         result = result if isinstance(result, dict) else {}
         win = self.queue_win
@@ -2159,6 +2238,24 @@ class MainWindow(QWidget):
             if win is not None:
                 win.append_log("[自动检查] " + text)
 
+        if getattr(self, "_force_pause_pending", None):
+            self._finalize_queue_session("stopped")
+            return
+
+        if mode == "final":
+            if result.get("cancelled") or result.get("fatal"):
+                why = ("检查被取消" if result.get("cancelled")
+                       else ("检查出错：%s" % result.get("fatal")))
+                _log_line("结束前日常检查未完成（%s）" % why, "WARN")
+                self.page_queue.set_status("队列已结束（日常检查未完成：%s）" % why)
+            else:
+                failed_n = len([x for x in (result.get("failed") or []) if str(x).strip()])
+                _log_line("结束前日常检查完成：未完成 %d 项" % failed_n)
+                self.page_queue.set_status(
+                    "队列已结束；已触发一次日常检查（未完成 %d 项，详见首页）" % failed_n)
+            self._finalize_queue_session(status)
+            return
+
         if result.get("cancelled") or result.get("fatal"):
             why = ("检查被取消" if result.get("cancelled")
                    else ("检查出错：%s" % result.get("fatal")))
@@ -2167,44 +2264,55 @@ class MainWindow(QWidget):
             self._finalize_queue_session(status)
             return
 
-        failed = [str(n) for n in (result.get("failed") or []) if str(n).strip()]
+        # 以「各任务刷新时间起算的当周期日志」为准，找本轮已执行但仍未完成的任务
         entries = self._queue_last_entries or []
+        now = time.time()
+        cycle_meta = self._refresh_queue_cycle_meta(now)
         try:
-            cands = qe.auto_rerun_item_ids(self.cfg, entries, failed)
+            cands = qe.auto_rerun_item_ids_cycle(self.cfg, entries, cycle_meta)
         except Exception:
             cands = []
-        if not failed:
-            _log_line("日志检查：日常全部完成，无需自动重跑")
+        if not cands:
+            _log_line("日志检查：当周期日志显示本轮已执行任务均已完成，无需自动重跑")
             self._finalize_queue_session(status)
             return
 
-        today = time.strftime("%Y-%m-%d")
         st = qe.load_queue_state()
         q = qe.queue_cfg(self.cfg)
-        ids = {str(it.get("id") or "") for it in q["items"]}
-        elig = [iid for iid in cands
-                if iid in ids
-                and qe.item_state(st, iid).get("auto_rerun_date") != today]
+        settings = q["settings"]
+        items_by_id = {str(it.get("id") or ""): it for it in q["items"]}
+        ids = set(items_by_id)
+        elig = []
+        cycle_keys = {}
+        for iid in cands:
+            if iid not in ids:
+                continue
+            it = items_by_id[iid]
+            key = qe.cycle_key(now, qe.item_refresh_time(it, settings))
+            cycle_keys[iid] = key
+            if qe.item_state(st, iid).get("auto_rerun_cycle") != key:
+                elig.append(iid)
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
         if not elig:
             if cands:
-                why = ("日志检查未完成 %d 项，但对应任务今天已自动重跑过"
-                       "（每项每天最多 1 次），不再重跑" % len(cands))
+                why = ("当周期日志显示 %d 项仍未完成，但对应任务本周期已自动重跑过"
+                       "（每项每周期最多 1 次），不再自动重跑" % len(cands))
             else:
-                why = ("日志检查未完成 %d 项（%s），但本轮没有对应的已执行队列任务，"
-                       "不自动重跑" % (len(failed), "、".join(failed[:6])))
+                why = "当周期日志显示未完成，但没有对应的已执行队列任务，不自动重跑"
             _log_line(why, "WARN")
             self.page_queue.set_status("队列已结束；" + why)
             self._finalize_queue_session(status)
             return
 
-        # 只重跑本轮检查未完成的任务（排除其余任务，避免顺带改到别的任务状态）
-        all_ids = {str(it.get("id") or "") for it in q["items"]}
+        # 只重跑仍未完成的任务（排除其余任务，避免顺带改到别的任务状态）
+        all_ids = set(ids)
         tag_filter = list(getattr(self, "_queue_tag_filter", []) or [])
         try:
             new_entries, _sk = qe.build_execution_plan(
-                self.cfg, tag_ids=tag_filter or None,
+                self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),
-                exclude_ids=all_ids - set(elig), force_ids=set(elig))
+                exclude_ids=all_ids - set(elig), force_ids=set(elig),
+                cycle_meta=cycle_meta, manual=False)
         except Exception as e:
             _log_line("生成自动重跑列表失败：%s，不自动重跑" % e, "WARN")
             self.page_queue.set_status("队列已结束（生成自动重跑列表失败）")
@@ -2217,19 +2325,21 @@ class MainWindow(QWidget):
             self._finalize_queue_session(status)
             return
 
-        # 记录今天已自动重跑（每任务每天最多 1 次）；先落盘再启动下一轮
+        # 记录本周期已自动重跑（每任务每周期最多 1 次）；先落盘再启动下一轮
         st2 = qe.load_queue_state()
         for e in new_entries:
-            qe.set_item_state(st2, str(e.get("item_id") or ""),
+            iid = str(e.get("item_id") or "")
+            qe.set_item_state(st2, iid,
+                              auto_rerun_cycle=cycle_keys.get(iid, ""),
                               auto_rerun_date=today)
         qe.save_queue_state(st2)
 
         names = "、".join(str(e.get("name") or "") for e in new_entries)
-        _log_line("日志检查发现 %d 项未完成 → 自动重跑 %d 项：%s"
-                  % (len(failed), len(new_entries), names), "WARN")
+        _log_line("当周期日志显示 %d 项未完成 → 自动重跑 %d 项：%s"
+                  % (len(cands), len(new_entries), names), "WARN")
         trigger = str(getattr(self, "_queue_trigger", "manual") or "manual")
         status_text = ("日志检查发现 %d 项未完成，自动重跑 %d 项：%s…"
-                       % (len(failed), len(new_entries),
+                       % (len(cands), len(new_entries),
                           "、".join(str(e.get("name") or "")
                                     for e in new_entries[:5])))
         self._begin_queue_round(new_entries, tag_filter, trigger,
@@ -2238,7 +2348,16 @@ class MainWindow(QWidget):
     def _finalize_queue_session(self, status: str) -> None:
         """整个队列会话真正结束（含自动检查/自动重跑）：收尾界面、CLI 与自动退出。"""
         self._queue_post_state = "idle"
+        self._queue_post_mode = ""
+        self._queue_running = False
+        self._stop_queue_watch()
         self.page_queue.set_running(False)
+        if getattr(self, "_force_pause_pending", None):
+            if getattr(self, "_cli_seq_active", False):
+                self._cli_exit_code = 1
+                self._cli_seq_active = False
+            self._force_pause_after_stop()
+            return
         if getattr(self, "_cli_seq_active", False):
             if status != "done":
                 self._cli_exit_code = 1
@@ -2250,6 +2369,141 @@ class MainWindow(QWidget):
         if self._queue_quit_after_run(status):
             QTimer.singleShot(
                 300, lambda: self._after_auto_notify_drain(self.quit_app))
+
+    # ---------- 定时强制暂停（v1.10.26） ----------
+    def _queue_session_active(self) -> bool:
+        if getattr(self, "_queue_running", False):
+            return True
+        if getattr(self, "_queue_waiting", False):
+            return True
+        if getattr(self, "_queue_post_state", "idle") != "idle":
+            return True
+        w = getattr(self, "queue_worker", None)
+        try:
+            if w is not None and w.isRunning():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _on_force_pause_tick(self) -> None:
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        if day != getattr(self, "_force_pause_day", ""):
+            self._force_pause_day = day
+            self._force_pause_fired = set()
+        if getattr(self, "_force_pause_pending", None):
+            return
+        if not self._queue_session_active():
+            return
+        try:
+            settings = self._queue_settings()
+        except Exception:
+            return
+        due = qe.due_pause_rules(settings, now, getattr(self, "_force_pause_fired", set()))
+        if not due:
+            return
+        for r in due:
+            self._force_pause_fired.add(qe.pause_fire_key(now, r))
+        self._trigger_force_pause(due[0])
+
+    def _trigger_force_pause(self, rule: dict) -> None:
+        """到点强制停止当前队列会话，清理当前任务后执行规则动作。"""
+        if getattr(self, "_force_pause_pending", None):
+            return
+        rule = dict(rule or {})
+        act = str(rule.get("action") or "stop")
+        desc = qe.PAUSE_ACTION_TEXT.get(act, act)
+        self._force_pause_pending = rule
+        line = "定时强制暂停触发：%s → %s" % (rule.get("time") or "", desc)
+        qe.log.write(line, "WARN")
+        if self.queue_win is not None:
+            try:
+                self.queue_win.append_log("[定时暂停] " + line)
+            except Exception:
+                pass
+        # 等待刷新点：立即取消等待
+        if getattr(self, "_queue_waiting", False):
+            self._end_queue_wait("定时强制暂停：已取消等待（%s）" % desc)
+            self._finalize_queue_session("stopped")
+            return
+        # 结束后检查日志 / 自动重跑判定：立即中止判定
+        if getattr(self, "_queue_post_state", "idle") != "idle":
+            self._queue_post_state = "idle"
+            self._queue_post_mode = ""
+            self._finalize_queue_session("stopped")
+            return
+        w = getattr(self, "queue_worker", None)
+        if w is not None and w.isRunning():
+            w.cancel.set()
+            self.page_queue.set_status("定时强制暂停：正在强杀当前任务并清理脚本/游戏…")
+            if self.queue_win is not None:
+                try:
+                    self.queue_win.set_status("定时强制暂停：正在停止并清理…")
+                except Exception:
+                    pass
+            return
+        self._finalize_queue_session("stopped")
+
+    def _force_pause_after_stop(self) -> None:
+        """队列已停止并清理完毕：按规则执行仅暂停 / 退出 / 重启 / 关机 / 睡眠。"""
+        rule = getattr(self, "_force_pause_pending", None)
+        self._force_pause_pending = None
+        if not rule:
+            return
+        act = str(rule.get("action") or "stop")
+        desc = qe.PAUSE_ACTION_TEXT.get(act, act)
+        if act == "stop":
+            msg = "定时强制暂停：队列已停止（%s）" % desc
+            self.page_queue.set_status(msg)
+            self.toast.show_text(msg)
+            qe.log.write(msg)
+            return
+        if act == "exit":
+            msg = "定时强制暂停：队列已停止，即将退出程序"
+            self.page_queue.set_status(msg)
+            self.toast.show_text(msg)
+            qe.log.write(msg)
+            QTimer.singleShot(300, lambda: self._after_auto_notify_drain(self.quit_app))
+            return
+        try:
+            delay = int(self._queue_settings().get(
+                "force_pause_delay_sec", qe.DEFAULT_SETTINGS["force_pause_delay_sec"]))
+        except Exception:
+            delay = 30
+        delay = max(5, min(600, delay))
+        msg = "定时强制暂停：%d 秒后%s（倒计时内可取消）" % (delay, desc)
+        self.page_queue.set_status(msg)
+        self.toast.show_text(msg)
+        qe.log.write(msg)
+        choice = self._prompt_power_action(act, delay)
+        if choice == "cancel":
+            cancel_msg = "已取消定时强制暂停动作（%s）；队列保持停止" % desc
+            self.page_queue.set_status(cancel_msg)
+            self.toast.show_text(cancel_msg, ok=False)
+            qe.log.write(cancel_msg, "WARN")
+            return
+        qe.log.write("定时强制暂停：执行动作 %s" % desc)
+        self._execute_power_action(act)
+
+    def _prompt_power_action(self, action: str, delay: int) -> str:
+        dlg = PowerActionDialog(self, action, delay)
+        dlg.exec()
+        return str(getattr(dlg, "choice", "cancel") or "cancel")
+
+    def _execute_power_action(self, action: str) -> None:
+        if os.name != "nt":
+            qe.log.write("定时强制暂停：非 Windows 环境忽略电源动作 %s" % action, "WARN")
+            return
+        try:
+            if action == "reboot":
+                subprocess.Popen(["shutdown", "/r", "/f", "/t", "0"])
+            elif action == "shutdown":
+                subprocess.Popen(["shutdown", "/s", "/f", "/t", "0"])
+            elif action == "sleep":
+                subprocess.Popen(["rundll" + "32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+        except Exception as e:
+            qe.log.write("定时强制暂停动作执行失败（%s）：%s" % (action, e), "ERROR")
 
     def _queue_quit_after_run(self, status: str) -> bool:
         """队列结束后是否自动退出 DailyChecker（仅手动启动、未被 CLI 接管时）。"""
@@ -2329,14 +2583,17 @@ class MainWindow(QWidget):
                 if not q["items"]:
                     qe.log.write("CLI 队列执行：没有任务")
                     continue
+                now_cli = time.time()
+                cycle_meta = self._refresh_queue_cycle_meta(now_cli)
                 entries, skipped = qe.build_execution_plan(
-                    self.cfg, tag_ids=tag_ids or None,
-                    check_states=self._check_states())
+                    self.cfg, now=now_cli, tag_ids=tag_ids or None,
+                    check_states=self._check_states(),
+                    cycle_meta=cycle_meta, manual=False)
                 self._queue_last_skipped = skipped
                 self._ensure_queue_window()
                 self.page_queue.set_running(True)
                 self.page_queue.set_status(
-                    "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+                    "正在执行队列：当日未完成 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
                 self.queue_win.begin_run(entries, "", "cli")
                 self._queue_notify_order = {str(e.get("item_id") or ""): i + 1
                                             for i, e in enumerate(entries) if e.get("item_id")}
@@ -2464,11 +2721,17 @@ class MainWindow(QWidget):
         self._quitting = True
         self._stop_queue_watch()
         try:
+            self._force_pause_timer.stop()
+        except Exception:
+            pass
+        self._force_pause_pending = None
+        try:
             self._queue_wait_timer.stop()
         except Exception:
             pass
         self._queue_waiting = False
         self._queue_post_state = "idle"
+        self._queue_post_mode = ""
         self._check_post = False
         self.engine.cancel.set()
         try:
@@ -3574,8 +3837,10 @@ class MainWindow(QWidget):
         if getattr(self, "page_programs", None) is not None:
             self.page_programs.reload()
         if getattr(self, "_queue_waiting", False):
+            self._refresh_queue_cycle_meta()
             self._queue_wait_replan()
         elif getattr(self, "_queue_running", False):
+            self._refresh_queue_cycle_meta()
             self._hot_add_from_plan()
 
     def _save_cfg(self) -> None:

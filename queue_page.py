@@ -706,12 +706,17 @@ class _PlanPreviewDialog(ThemedDialog):
     """智能编排预览：按真实调度规则模拟执行顺序。"""
 
     def __init__(self, parent, cfg: dict, filter_tag_id: str = "",
-                 check_states=None):
+                 check_states=None, cycle_meta=None):
         super().__init__(parent, "预览执行（智能编排）", 640)
         st = qe.load_queue_state()
         tag_ids = [filter_tag_id] if filter_tag_id else None
-        entries, skipped = qe.build_execution_plan(
-            cfg, st=st, tag_ids=tag_ids, check_states=check_states)
+        if cycle_meta is not None:
+            entries, skipped = qe.build_execution_plan(
+                cfg, st=st, tag_ids=tag_ids, check_states=check_states,
+                cycle_meta=cycle_meta, manual=True)
+        else:
+            entries, skipped = qe.build_execution_plan(
+                cfg, st=st, tag_ids=tag_ids, check_states=check_states)
         settings = qe.queue_cfg(cfg)["settings"]
 
         # 预估时长：上次实际运行秒数优先，否则按超时上限
@@ -934,6 +939,119 @@ class TagManagerDialog(ThemedDialog):
 
 # ============================================================ 全局设置对话框
 
+class ForcePauseSettingsDialog(ThemedDialog):
+    """定时强制暂停规则编辑（时间点 + 动作），主设置弹窗里点「编辑…」打开。"""
+
+    def __init__(self, parent, rules=None, delay: int = 30):
+        super().__init__(parent, "定时强制暂停", 540)
+        self.result_rules = [dict(r) for r in (rules or []) if isinstance(r, dict)]
+        self.result_delay = int(delay or 30)
+        self._rows = []
+
+        self.body.addWidget(_label(
+            "到设定时间点后立即强制停止正在执行的队列任务（强杀脚本进程树并关闭游戏/模拟器），"
+            "随后按倒计时执行所选动作；等待刷新点、结束后检查日志时到点同样生效。"
+            "倒计时可在弹窗里取消，倒计时期间不启动新任务。",
+            11, "text_muted", wrap=True))
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setMaximumHeight(250)
+        self._scroll.setMinimumHeight(90)
+        wrap = QWidget()
+        self._rows_lay = QVBoxLayout(wrap)
+        self._rows_lay.setContentsMargins(0, 0, 4, 0)
+        self._rows_lay.setSpacing(6)
+        self._rows_lay.addStretch(1)
+        self._scroll.setWidget(wrap)
+        self.body.addWidget(self._scroll)
+
+        for r in self.result_rules:
+            self._add_row(str(r.get("time") or ""), str(r.get("action") or "shutdown"))
+
+        arow = QHBoxLayout()
+        arow.setSpacing(8)
+        self.btn_add = _btn("＋ 添加时间点", ghost=True)
+        self.btn_add.setFixedHeight(28)
+        self.btn_add.clicked.connect(lambda: self._add_row("", "stop"))
+        arow.addWidget(self.btn_add)
+        arow.addStretch(1)
+        self.body.addLayout(arow)
+
+        drow = QHBoxLayout()
+        drow.setSpacing(8)
+        drow.addWidget(_label("动作前倒计时", 12), 1)
+        self.spin_delay = NumberStepper(max(5, int(self.result_delay)), 5, 600, 5, " 秒", 116)
+        drow.addWidget(self.spin_delay)
+        self.body.addLayout(drow)
+        self.body.addWidget(_label(
+            "到点后先停止并清理队列，再进入倒计时；倒计时结束自动执行动作，也可点「立即执行」或「取消」。",
+            10, "text_muted", wrap=True))
+
+        self.lbl_err = _label("", 11, "danger", wrap=True)
+        self.body.addWidget(self.lbl_err)
+        self.add_footer()
+
+    def _add_row(self, time_txt: str, action: str) -> None:
+        row_w = QWidget()
+        lay = QHBoxLayout(row_w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        ed = _line_edit("HH:MM", time_txt)
+        ed.setFixedWidth(86)
+        combo = ThemedCombo(list(qe.PAUSE_ACTIONS),
+                            action if action in qe.PAUSE_ACTION_TEXT else "stop", 132)
+        btn_del = _btn("移除", ghost=True)
+        btn_del.setFixedHeight(28)
+        lay.addWidget(_label("时间", 11, "text_muted"))
+        lay.addWidget(ed)
+        lay.addWidget(_label("动作", 11, "text_muted"))
+        lay.addWidget(combo)
+        lay.addStretch(1)
+        lay.addWidget(btn_del)
+        entry = {"widget": row_w, "ed": ed, "combo": combo}
+        self._rows.append(entry)
+        btn_del.clicked.connect(lambda _=False, e=entry: self._remove_row(e))
+        self._rows_lay.insertWidget(self._rows_lay.count() - 1, row_w)
+
+    def _remove_row(self, entry: dict) -> None:
+        if entry in self._rows:
+            self._rows.remove(entry)
+        w = entry.get("widget")
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+
+    def accept(self) -> None:
+        rules = []
+        seen = set()
+        for e in self._rows:
+            raw = e["ed"].text().strip()
+            t = qe.norm_hhmm(raw)
+            if not t:
+                self.lbl_err.setText("时间格式应为 HH:MM（如 23:00）")
+                return
+            act = e["combo"].value()
+            if act not in qe.PAUSE_ACTION_TEXT:
+                self.lbl_err.setText("动作无效")
+                return
+            key = (t, act)
+            if key in seen:
+                continue
+            seen.add(key)
+            rules.append({"time": t, "action": act})
+        if len(rules) > qe.PAUSE_RULES_MAX:
+            self.lbl_err.setText("最多设置 %d 条规则" % qe.PAUSE_RULES_MAX)
+            return
+        self.lbl_err.setText("")
+        self.result_rules = rules
+        self.result_delay = int(self.spin_delay.value())
+        super().accept()
+
+
 class GlobalSettingsDialog(ThemedDialog):
     """队列全局设置（默认值）。"""
 
@@ -941,6 +1059,21 @@ class GlobalSettingsDialog(ThemedDialog):
         super().__init__(parent, "队列全局设置", 500)
         self.cfg = cfg
         s = qe.queue_cfg(cfg)["settings"]
+        # 配置项较多：内容放进滚动区，保证 768/860 高屏幕底部按钮仍可见
+        outer_body = self.body
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setMinimumHeight(360)
+        self._scroll.setMaximumHeight(520)
+        wrap = QWidget()
+        form = QVBoxLayout(wrap)
+        form.setContentsMargins(0, 0, 6, 0)
+        form.setSpacing(8)
+        self._scroll.setWidget(wrap)
+        outer_body.addWidget(self._scroll)
+        self.body = form
 
         self.body.addWidget(_label("全局刷新时间（仅对未单独设置刷新时间的任务生效；HH:MM）",
                                    11, "text_muted"))
@@ -1021,9 +1154,53 @@ class GlobalSettingsDialog(ThemedDialog):
             "刷新点未到时，会原地等待到点后自动执行。",
             10, "text_muted", wrap=True))
 
+        frow = QHBoxLayout()
+        frow.setSpacing(10)
+        self.sw_final_check = ToggleSwitch(bool(s.get("final_check", True)))
+        frow.addWidget(self.sw_final_check)
+        frow.addWidget(_label("队列结束时触发一次日常检查（静默刷新结果与历史）", 12))
+        frow.addStretch(1)
+        self.body.addLayout(frow)
+
+        self._pause_rules = [dict(r) for r in (s.get("force_pause_rules") or [])
+                             if isinstance(r, dict)]
+        self._pause_delay = int(s.get("force_pause_delay_sec", 30) or 30)
+        prow = QHBoxLayout()
+        prow.setSpacing(8)
+        prow.addWidget(_label("定时强制暂停", 12), 1)
+        self.lbl_pause = _label("", 10, "text_muted")
+        prow.addWidget(self.lbl_pause)
+        self.btn_pause = _btn("编辑…", ghost=True)
+        self.btn_pause.setFixedHeight(28)
+        self.btn_pause.clicked.connect(self._edit_pause_rules)
+        prow.addWidget(self.btn_pause)
+        self.body.addLayout(prow)
+        self._refresh_pause_label()
+
+        self.body = outer_body
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
+
+    def _refresh_pause_label(self) -> None:
+        if not self._pause_rules:
+            self.lbl_pause.setText("未设置")
+            return
+        parts = []
+        for r in self._pause_rules[:3]:
+            parts.append("%s %s" % (r.get("time") or "",
+                                    qe.PAUSE_ACTION_TEXT.get(r.get("action"), "?")))
+        txt = "；".join(parts)
+        if len(self._pause_rules) > 3:
+            txt += " 等 %d 条" % len(self._pause_rules)
+        self.lbl_pause.setText(txt)
+
+    def _edit_pause_rules(self) -> None:
+        dlg = ForcePauseSettingsDialog(self, self._pause_rules, self._pause_delay)
+        if dlg.exec():
+            self._pause_rules = dlg.result_rules
+            self._pause_delay = int(dlg.result_delay)
+            self._refresh_pause_label()
 
     def accept(self) -> None:
         rt = qe.norm_hhmm(self.ed_refresh.text())
@@ -1042,6 +1219,9 @@ class GlobalSettingsDialog(ThemedDialog):
         s["show_completed"] = bool(self.sw_show.isChecked())
         s["quit_after_run"] = bool(self.sw_quit_after.isChecked())
         s["auto_rerun"] = bool(self.sw_auto_rerun.isChecked())
+        s["final_check"] = bool(self.sw_final_check.isChecked())
+        s["force_pause_rules"] = [dict(r) for r in self._pause_rules]
+        s["force_pause_delay_sec"] = int(self._pause_delay)
         super().accept()
 
 
@@ -1162,6 +1342,7 @@ class QueuePage(QWidget):
         self._running = False
         self._cards: list = []
         self.check_states_provider = None    # v1.10.17：由 app 注入「最近检查结果」来源
+        self.cycle_meta_provider = None      # v1.10.26：按周期日志判定的元信息
         self._build_ui()
         self.reload()
 
@@ -1268,10 +1449,15 @@ class QueuePage(QWidget):
                 "打「后台标签」的任务优先启动，结束后等前台结束再起下一个，"
                 "无前台时不同设备/游戏的后台可并发（上限 2）。",
                 12, "text_muted", wrap=True))
+        cmeta_all = self._cycle_meta() if callable(getattr(self, "cycle_meta_provider", None)) else None
         for i, it in enumerate(items):
             iid = it.get("id") or ""
             ist = qe.item_state(st, iid)
-            ok, reason = qe.judge_executable(it, ist, settings, now)
+            meta = (cmeta_all or {}).get(iid) if cmeta_all is not None else None
+            if meta:
+                ok, reason = qe.describe_item_status(self.cfg, it, ist, settings, now, meta)
+            else:
+                ok, reason = qe.judge_executable(it, ist, settings, now)
             if ok and self._filter_tag_id and self._filter_tag_id not in (it.get("tags") or []):
                 ok, reason = False, "不满足当前标签筛选"
             if ok:
@@ -1286,8 +1472,9 @@ class QueuePage(QWidget):
         self.list_lay.addStretch(1)
         self.summary_lbl.setText("共 %d 项 · 可执行 %d 项" % (len(items), n_exec))
         self.summary_lbl.setToolTip(
-            "可执行判定：首次运行 / 已过最近刷新点；本周期内执行过（成功或失败都算）"
-            "则到刷新点前不再执行。点「预览」可模拟真实调度顺序。")
+            "可执行判定：按各任务日常刷新时间核对当周期日志——日志已完成的跳过；"
+            "未完成的执行；自动重跑每项每周期最多 1 次，手动执行可把未完成项全部再跑一次；"
+            "点「预览」可模拟真实调度顺序。")
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
@@ -1413,7 +1600,18 @@ class QueuePage(QWidget):
     def _open_preview(self) -> None:
         _PlanPreviewDialog(self.window(), self.cfg,
                            self._filter_tag_id,
-                           check_states=self._check_states()).exec()
+                           check_states=self._check_states(),
+                           cycle_meta=self._cycle_meta()).exec()
+
+    def _cycle_meta(self):
+        """按周期日志判定的元信息；没有来源返回 None。"""
+        fn = getattr(self, "cycle_meta_provider", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:
+            return None
 
     def _check_states(self):
         """最近一次日志检查结果 {游戏名: done/failed/unknown}；没有来源返回 None。"""

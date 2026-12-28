@@ -65,9 +65,24 @@ DEFAULT_SETTINGS = {
     # v1.10.24 手动执行队列结束后自动退出 DailyChecker
     "quit_after_run": True,
     # v1.10.25 每轮结束后自动检查日志；检查未完成且本轮执行过的任务自动重跑
-    #（每任务每天最多 1 次）
+    #（v1.10.26 起按周期计，每任务每周期最多 1 次）
     "auto_rerun": True,
+    # v1.10.26 队列结束时触发一次日常检查（即使不自动重跑，也刷新检查结果/历史）
+    "final_check": True,
+    # v1.10.26 定时强制暂停规则：[{"time": "HH:MM", "action": "stop|exit|reboot|shutdown|sleep"}]
+    "force_pause_rules": [],
+    # 定时强制暂停后，执行电源动作前的倒计时秒数（可取消）
+    "force_pause_delay_sec": 30,
 }
+PAUSE_ACTIONS = (
+    ("stop", "仅停止队列"),
+    ("exit", "退出程序"),
+    ("reboot", "重启电脑"),
+    ("shutdown", "关机"),
+    ("sleep", "睡眠"),
+)
+PAUSE_ACTION_TEXT = dict(PAUSE_ACTIONS)
+PAUSE_RULES_MAX = 30
 FINISH_MODES = ("script_closed", "game_closed", "game_or_script_closed")
 FINISH_MODE_TEXT = {"script_closed": "脚本进程退出",
                     "game_closed": "游戏退出",
@@ -161,6 +176,42 @@ def next_refresh_point(now: float, hhmm: str) -> float:
     if cand > now:
         return cand
     return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, hm[0], hm[1], 0, 0, 0, -1))
+
+
+def cycle_key(now: float, hhmm: str) -> str:
+    """当前日常周期的唯一键：最近一次刷新点的本地时间字符串（v1.10.26）。
+
+    自动重跑「每任务每周期最多 1 次」按周期键记录，跨午夜 / 刷新点变化时
+    自然进入新周期，不再按自然日一刀切。
+    """
+    rp = latest_refresh_point(now, hhmm)
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(rp))
+
+
+def due_pause_rules(settings: dict, now: Optional[float] = None,
+                    fired_keys=None) -> List[dict]:
+    """返回当前分钟到点、尚未触发过的定时强制暂停规则（v1.10.26）。"""
+    now = time.time() if now is None else now
+    cur = time.strftime("%H:%M", time.localtime(now))
+    fired = set(fired_keys or ())
+    out: List[dict] = []
+    for r in (settings or {}).get("force_pause_rules") or []:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("time") or "") != cur:
+            continue
+        if str(r.get("action") or "") not in PAUSE_ACTION_TEXT:
+            continue
+        if pause_fire_key(now, r) in fired:
+            continue
+        out.append(dict(r))
+    return out
+
+
+def pause_fire_key(now: float, rule: dict) -> str:
+    """某条暂停规则在今天的唯一键（用于当天只触发一次）。"""
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    return "%s|%s|%s" % (day, rule.get("time") or "", rule.get("action") or "")
 
 
 # ==================== 配置清洗 ====================
@@ -375,6 +426,29 @@ def sanitize_queue(q: dict) -> bool:
     s_out["finish_mode"] = fm if fm in FINISH_MODES else "script_closed"
     s_out["quit_after_run"] = bool(raw_s.get("quit_after_run", True))
     s_out["auto_rerun"] = bool(raw_s.get("auto_rerun", True))
+    s_out["final_check"] = bool(raw_s.get("final_check", True))
+    # 定时强制暂停规则：时间合法 + 动作合法 + 去重，最多 30 条
+    raw_rules = raw_s.get("force_pause_rules")
+    rules_out = []
+    seen_rules = set()
+    if isinstance(raw_rules, (list, tuple)):
+        for r in raw_rules:
+            if len(rules_out) >= PAUSE_RULES_MAX:
+                break
+            if not isinstance(r, dict):
+                continue
+            t = norm_hhmm(r.get("time"))
+            act = str(r.get("action") or "").strip().lower()
+            if not t or act not in PAUSE_ACTION_TEXT:
+                continue
+            key = (t, act)
+            if key in seen_rules:
+                continue
+            seen_rules.add(key)
+            rules_out.append({"time": t, "action": act})
+    s_out["force_pause_rules"] = rules_out
+    fpd = _to_number(raw_s.get("force_pause_delay_sec"), 30)
+    s_out["force_pause_delay_sec"] = int(max(5, min(600, fpd))) if fpd else 30
     if s_out != raw_s:
         changed = True
     q["settings"] = s_out
@@ -737,10 +811,12 @@ def _sanitize_state(st) -> dict:
             status = v.get("last_status") if isinstance(v.get("last_status"), str) else ""
             erd = v.get("extra_retry_date") if isinstance(v.get("extra_retry_date"), str) else ""
             ard = v.get("auto_rerun_date") if isinstance(v.get("auto_rerun_date"), str) else ""
+            arc = v.get("auto_rerun_cycle") if isinstance(v.get("auto_rerun_cycle"), str) else ""
             out["items"][k] = {"last_success": ls, "last_failure": lf,
                                "fail_count": fc, "last_status": status,
                                "extra_retry_date": erd,
-                               "auto_rerun_date": ard}
+                               "auto_rerun_date": ard,
+                               "auto_rerun_cycle": arc}
     lr = st.get("last_run")
     if isinstance(lr, dict):
         entries = []
@@ -816,7 +892,7 @@ def item_state(st: dict, item_id: str) -> dict:
     if not isinstance(v, dict):
         return {"last_success": "", "last_failure": "", "fail_count": 0,
                 "last_status": "", "extra_retry_date": "",
-                "auto_rerun_date": ""}
+                "auto_rerun_date": "", "auto_rerun_cycle": ""}
     return {
         "last_success": v.get("last_success") if isinstance(v.get("last_success"), str) else "",
         "last_failure": v.get("last_failure") if isinstance(v.get("last_failure"), str) else "",
@@ -826,6 +902,8 @@ def item_state(st: dict, item_id: str) -> dict:
                              if isinstance(v.get("extra_retry_date"), str) else ""),
         "auto_rerun_date": (v.get("auto_rerun_date")
                             if isinstance(v.get("auto_rerun_date"), str) else ""),
+        "auto_rerun_cycle": (v.get("auto_rerun_cycle")
+                             if isinstance(v.get("auto_rerun_cycle"), str) else ""),
     }
 
 
@@ -918,33 +996,125 @@ def _check_failed_for(checks: dict, item: dict, prog_name: str = "",
     return False
 
 
+def check_queue_cycles(cfg: dict, now: Optional[float] = None,
+                       engine=None) -> dict:
+    """按每个任务自己的日常刷新时间核对「当周期日志」是否已完成（v1.10.26）。
+
+    返回 {item_id: {"source": "log"|"state", "match_ts": float, "rp": float,
+                    "game": str, "detail": str}}：
+      - 任务能对应到检查清单里的程序（任务名 / 关联程序名 / 程序库名）→ 用日志
+        规则扫描 [最近刷新点, now] 内修改过的日志，match_ts = 最新命中文件时间；
+        只有 match_ts >= 刷新点才算本周期已完成；
+      - 对应不到日志项目的任务 → source="state"，由队列记录（上次成功/失败）兜底。
+    纯扫描，不改页面/历史/无错天数；可在界面线程同步调用（只读当天日志）。
+    """
+    q = queue_cfg(cfg)
+    settings = q["settings"]
+    now = time.time() if now is None else now
+    try:
+        eng = engine if engine is not None else core.Engine(cfg)
+    except Exception:
+        eng = None
+    cache: Dict[tuple, tuple] = {}
+    out: Dict[str, dict] = {}
+    for it in q["items"]:
+        iid = str(it.get("id") or "")
+        if not iid:
+            continue
+        rp = latest_refresh_point(now, item_refresh_time(it, settings))
+        prog_name = str(it.get("program") or "").strip()
+        prog = resolve_program_ref(cfg, prog_name) if prog_name else None
+        cands = [it.get("name"), prog_name,
+                 (prog or {}).get("name") if isinstance(prog, dict) else ""]
+        gname = core.match_game_name(cfg, cands)
+        if not gname or eng is None:
+            out[iid] = {"source": "state", "rp": rp}
+            continue
+        key = (gname, round(float(rp), 3))
+        if key not in cache:
+            try:
+                done, ts, detail = eng.scan_cycle(gname, rp, now)
+            except Exception as e:
+                done, ts, detail = False, 0.0, str(e)
+            cache[key] = (bool(done), float(ts or 0.0), str(detail or ""))
+        done, ts, detail = cache[key]
+        out[iid] = {
+            "source": "log",
+            "match_ts": ts if done else 0.0,
+            "rp": rp,
+            "game": gname,
+            "detail": detail,
+        }
+    return out
+
+
+def describe_item_status(cfg: dict, item: dict, st: dict, settings: dict,
+                         now: Optional[float] = None,
+                         meta: Optional[dict] = None) -> Tuple[bool, str]:
+    """队列卡片上的「可执行」状态与原因（v1.10.26，按手动点击执行口径）。
+
+    有日志周期信息时：当日日志已完成的显示不可执行；日志未完成的显示可执行
+    （已执行过但日志仍未完成 → 手动重跑）；没有日志信息时退回旧 judge_executable。
+    """
+    now = time.time() if now is None else now
+    if not item.get("enabled", True):
+        return False, "已停用"
+    prog_name = str(item.get("program") or "").strip()
+    prog = resolve_program_ref(cfg, prog_name) if prog_name else None
+    if prog_name and prog is None:
+        return False, "程序库中不存在「%s」（已被删除或改名）" % prog_name
+    path = str(item.get("path") or "").strip() or str((prog or {}).get("path") or "").strip()
+    if not path:
+        return False, "未填写程序路径"
+    if not meta:
+        ok, reason = judge_executable({**item, "path": path}, st, settings, now)
+        if not ok and reason.startswith("本周期已执行过"):
+            return True, "手动重跑 · " + reason
+        return ok, reason
+    settings = settings or {}
+    rp = latest_refresh_point(now, item_refresh_time(item, settings))
+    rp_txt = time.strftime("%m-%d %H:%M", time.localtime(rp))
+    if str(meta.get("source") or "") == "log":
+        match_ts = float(meta.get("match_ts") or 0.0)
+        if match_ts >= rp:
+            hit = time.strftime("%m-%d %H:%M", time.localtime(match_ts))
+            return False, "当日日志已完成（命中 %s，刷新点 %s）" % (hit, rp_txt)
+        last_success = parse_time((st or {}).get("last_success", ""))
+        last_failure = parse_time((st or {}).get("last_failure", ""))
+        executed = max([t for t in (last_success, last_failure) if t is not None],
+                       default=0.0) >= rp
+        if executed:
+            return True, "手动重跑 · 当日日志未完成"
+        return True, "当日日志未完成 · 待执行"
+    ok, reason = judge_executable({**item, "path": path}, st, settings, now)
+    if not ok and reason.startswith("本周期已执行过"):
+        return True, "手动重跑 · " + reason
+    return ok, reason
+
+
 def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                          now: Optional[float] = None,
                          tag_ids: Optional[List[str]] = None,
                          check_states: Optional[dict] = None,
                          exclude_ids=None,
-                         force_ids=None
+                         force_ids=None,
+                         cycle_meta: Optional[dict] = None,
+                         manual: bool = False
                          ) -> Tuple[List[dict], List[dict]]:
-    """生成执行列表（v1.10.17：按队列优先级三档排序 + 检查未完成补跑一次）。
+    """生成执行列表（v1.10.26：按「当周期日志是否完成」判定跳过/执行）。
 
-    返回 (entries, skipped)：
-      entries：可执行且满足标签筛选的任务，按优先级排序：
-        1. 最近未运行 —— 队列记录里今天没跑过（从未跑过最前，其次按上次运行
-           时间由早到晚；同时间按手动顺序）；
-        2. 今日运行 —— 今天跑过（如刷新点前跑过/到点重跑），保持手动顺序；
-        3. 日志检查未完成 —— DailyChecker 最近一次日志检查判该任务未完成
-           （failed），最低优先级，保持手动顺序。
-      skipped：被排除的任务及原因（不可执行 / 不满足标签筛选），供界面展示。
-    tag_ids 为 AND：任务必须同时包含全部给定标签 id（None/空 = 不筛选）。
-    check_states：{游戏名: daily}（最近一次日志检查结果）；不传则不做检查失败
-    判定与补跑。
-    日志检查未完成且本周期已失败过的任务 → 再给一次补跑机会
-    （每任务每天一次，entry["extra_retry"]=True，再失败不再重试）。
-    exclude_ids（v1.10.24）：已在本次执行列表里的任务 id 集合——运行中重估时
-    直接跳过，不重复入队、也不消耗当天补跑资格。
-    force_ids（v1.10.25）：日志检查未完成、需要自动重跑的任务 id——即使本周期
-    已执行过（成功/失败）也强制加入执行列表，条目带 auto_rerun=True；停用 /
-    无路径 / 程序库缺失 / 标签不满足仍按原规则跳过。
+    返回 (entries, skipped)。核心规则：
+      - 停用 / 无路径 / 程序库缺失 / 不满足标签 → 跳过；
+      - 当周期日志已完成（cycle_meta 的 match_ts >= 最近刷新点）→ 跳过；
+        （没有日志项目的任务用队列记录兜底：上次成功 >= 刷新点算完成）
+      - 当周期日志未完成：
+          * 本轮还没执行过 → 执行；
+          * 已执行过（失败/成功记录在刷新点之后）→ 自动重估时跳过，
+            手动执行（manual=True）时强制再跑一次（不计自动重跑次数）；
+          * force_ids（自动重跑候选）→ 强制加入，标记 auto_rerun=True；
+      - cycle_meta=None 时保持旧版 judge_executable 语义（兼容旧调用/旧测试）。
+    tag_ids 为 AND；check_states 只用于优先级分类（日志检查未完成排最后）。
+    exclude_ids：已在本次执行列表里的任务，运行中重估时不重复入队。
     """
     q = queue_cfg(cfg)
     st_owned = st is None
@@ -957,6 +1127,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     checks = check_states or {}
     excl = {str(x) for x in (exclude_ids or []) if str(x or "").strip()}
     forced = {str(x) for x in (force_ids or []) if str(x or "").strip()}
+    cycle_mode = cycle_meta is not None
     entries: List[dict] = []
     skipped: List[dict] = []
     state_dirty = False
@@ -972,43 +1143,119 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                             "reason": "程序库中不存在「%s」（已被删除或改名），请编辑任务解除关联或改填路径"
                                       % prog_name, "executable": False})
             continue
+        e_path = (prog or {}).get("path") or it.get("path") or ""
+        if not it.get("enabled", True):
+            skipped.append({"item_id": iid, "name": it.get("name", ""),
+                            "reason": "已停用", "executable": False})
+            continue
+        if not str(e_path).strip():
+            skipped.append({"item_id": iid, "name": it.get("name", ""),
+                            "reason": "未填写程序路径", "executable": False})
+            continue
         check_failed = _check_failed_for(checks, it, prog_name, prog)
-        ok, reason = judge_executable(
-            {**it, "path": str(it.get("path") or "").strip()
-             or (prog or {}).get("path", "")},
-            ist, settings, now)
+        rp = latest_refresh_point(now, item_refresh_time(it, settings))
+        rp_txt = time.strftime("%m-%d %H:%M", time.localtime(rp))
         extra_retry = False
         candidate_extra = False
         forced_here = False
-        if not ok:
-            # v1.10.25：日志检查未完成的自动重跑步——本周期已完成/已执行过也强制加入
-            if iid in forced and (reason.startswith("本周期已完成")
-                                  or reason.startswith("本周期已执行过")):
-                ok = True
-                forced_here = True
-                reason = "日志检查未完成 · 自动重跑"
-            else:
-                # 日志检查未完成 + 本周期已失败过 → 可再跑一次（每天一次）；
-                # 先记为候选，等确认通过标签筛选、真的进入本次执行列表后再消耗当天资格
-                candidate_extra = bool(
-                    check_failed and reason.startswith("本周期已执行过")
-                    and ist.get("extra_retry_date") != today)
-                if not candidate_extra:
+        reason = ""
+
+        if not cycle_mode:
+            ok, reason = judge_executable(
+                {**it, "path": str(it.get("path") or "").strip()
+                 or (prog or {}).get("path", "")},
+                ist, settings, now)
+            if not ok:
+                if iid in forced and (reason.startswith("本周期已完成")
+                                      or reason.startswith("本周期已执行过")):
+                    ok = True
+                    forced_here = True
+                    reason = "日志检查未完成 · 自动重跑"
+                else:
+                    candidate_extra = bool(
+                        check_failed and reason.startswith("本周期已执行过")
+                        and ist.get("extra_retry_date") != today)
+                    if not candidate_extra:
+                        skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                        "reason": reason, "executable": False})
+                        continue
+            if want and not all(t in (it.get("tags") or []) for t in want):
+                skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                "reason": "不满足标签筛选", "executable": True})
+                continue
+            if candidate_extra:
+                extra_retry = True
+                reason = "日志检查未完成 · 补跑一次"
+                if st_owned:
+                    set_item_state(st, iid, extra_retry_date=today)
+                    state_dirty = True
+        else:
+            meta = cycle_meta.get(iid) if isinstance(cycle_meta, dict) else None
+            meta = meta if isinstance(meta, dict) else {}
+            executed_this_cycle = False
+            if str(meta.get("source") or "") == "log":
+                match_ts = float(meta.get("match_ts") or 0.0)
+                if match_ts >= rp:
+                    hit_txt = time.strftime("%m-%d %H:%M", time.localtime(match_ts))
                     skipped.append({"item_id": iid, "name": it.get("name", ""),
-                                    "reason": reason, "executable": False})
+                                    "reason": "当日日志已完成（命中 %s，刷新点 %s）" % (hit_txt, rp_txt),
+                                    "executable": False})
                     continue
-        if want and not all(t in (it.get("tags") or []) for t in want):
-            skipped.append({"item_id": iid, "name": it.get("name", ""),
-                            "reason": "不满足标签筛选", "executable": True})
-            continue
-        if candidate_extra:
-            extra_retry = True
-            reason = "日志检查未完成 · 补跑一次"
-            if st_owned:
-                set_item_state(st, iid, extra_retry_date=today)
-                state_dirty = True
-        # 引用任务：path/args/type 以程序库当前值为准（实时同步）
-        e_path = (prog or {}).get("path") or it.get("path") or ""
+                last_success = parse_time(ist.get("last_success", ""))
+                last_failure = parse_time(ist.get("last_failure", ""))
+                executed_this_cycle = max(
+                    [t for t in (last_success, last_failure) if t is not None],
+                    default=0.0) >= rp
+                if want and not all(t in (it.get("tags") or []) for t in want):
+                    skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                    "reason": "不满足标签筛选", "executable": True})
+                    continue
+                if iid in forced:
+                    forced_here = True
+                    reason = "日志检查未完成 · 自动重跑"
+                elif manual:
+                    reason = ("手动重跑 · 当日日志未完成" if executed_this_cycle
+                              else "当日日志未完成 · 待执行")
+                elif executed_this_cycle:
+                    skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                    "reason": "本周期已执行过（当日日志未完成，等待重跑）",
+                                    "executable": False})
+                    continue
+                else:
+                    reason = "当日日志未完成 · 待执行"
+            else:
+                ok, reason = judge_executable(
+                    {**it, "path": str(it.get("path") or "").strip()
+                     or (prog or {}).get("path", "")},
+                    ist, settings, now)
+                if not ok:
+                    if iid in forced and (reason.startswith("本周期已完成")
+                                          or reason.startswith("本周期已执行过")):
+                        ok = True
+                        forced_here = True
+                        reason = "日志检查未完成 · 自动重跑"
+                    elif manual and reason.startswith("本周期已执行过"):
+                        ok = True
+                        reason = "手动重跑 · " + reason
+                    elif (check_failed and reason.startswith("本周期已执行过")
+                          and ist.get("extra_retry_date") != today):
+                        candidate_extra = True
+                    else:
+                        skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                        "reason": reason, "executable": False})
+                        continue
+                if want and not all(t in (it.get("tags") or []) for t in want):
+                    skipped.append({"item_id": iid, "name": it.get("name", ""),
+                                    "reason": "不满足标签筛选", "executable": True})
+                    continue
+                if candidate_extra:
+                    extra_retry = True
+                    reason = "日志检查未完成 · 补跑一次"
+                    if st_owned:
+                        set_item_state(st, iid, extra_retry_date=today)
+                        state_dirty = True
+        if not str(reason or "").strip():
+            reason = "可执行"
         e_args = (prog or {}).get("args") if prog is not None else (it.get("args") or "")
         e_type = (prog or {}).get("type") if prog is not None else (it.get("type") or "exe")
         entries.append({
@@ -1046,9 +1293,6 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
         save_queue_state(st)
 
     # 优先级排序：最近未运行 > 今日运行 > 日志检查未完成（同档保持手动顺序）
-    # 「单独运行」（solo）任务固定沉底（v1.10.18）：它本身要等其他任务全部结束
-    # 才独占运行；若被排序推到队首，_fill 的独占规则会等 running 清空并把后面
-    # 所有前台/后台任务全部挡住（表现为后台跑了很久、前台一直不启动）。
     def _pkey(pair):
         idx, e = pair
         last = str(e.get("last_run") or "")
@@ -1062,7 +1306,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
         e["priority_txt"] = PLAN_PRIORITY_TEXT[tier]
         solo = 1 if e.get("kind") == SCHED_SOLO else 0
         if tier == 0:
-            return (solo, 0, last, idx)   # 从未跑过("")最前，其次上次运行越早越前
+            return (solo, 0, last, idx)
         return (solo, tier, "", idx)
 
     entries = [e for _i, e in sorted(enumerate(entries), key=_pkey)]
@@ -1071,7 +1315,8 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
 
 def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
                             tag_ids: Optional[List[str]] = None,
-                            check_states: Optional[dict] = None) -> List[dict]:
+                            check_states: Optional[dict] = None,
+                            cycle_meta: Optional[dict] = None) -> List[dict]:
     """当天稍后到刷新点、到点后会自动变为可执行的任务（v1.10.25）。
 
     只在「没有任何可执行任务」且仍希望等待时使用：可执行列表为空但存在这类
@@ -1105,18 +1350,40 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
         if want and not all(t in (it.get("tags") or []) for t in want):
             continue
         ist = item_state(st, iid)
-        ok, reason = judge_executable({**it, "path": path}, ist, settings, now)
-        if ok:
-            continue
-        if not (reason.startswith("本周期已完成")
-                or reason.startswith("本周期已执行过")):
-            continue        # 停用/无路径之外的其他不可执行原因不等待
         rt = item_refresh_time(it, settings)
+        rp = latest_refresh_point(now, rt)
+        cycle_mode = cycle_meta is not None
+        if cycle_mode:
+            meta = (cycle_meta or {}).get(iid) or {}
+            if str(meta.get("source") or "") == "log":
+                match_ts = float(meta.get("match_ts") or 0.0)
+                done = match_ts >= rp
+                last_s = parse_time(ist.get("last_success", ""))
+                last_f = parse_time(ist.get("last_failure", ""))
+                executed = max([t for t in (last_s, last_f) if t is not None],
+                               default=0.0) >= rp
+                if not done and not executed:
+                    continue      # 当前周期未完成且未执行过 → 会被直接执行，不等待
+            else:
+                ok, reason = judge_executable({**it, "path": path}, ist, settings, now)
+                if ok:
+                    continue
+                if not (reason.startswith("本周期已完成")
+                        or reason.startswith("本周期已执行过")):
+                    continue
+        else:
+            ok, reason = judge_executable({**it, "path": path}, ist, settings, now)
+            if ok:
+                continue
+            if not (reason.startswith("本周期已完成")
+                    or reason.startswith("本周期已执行过")):
+                continue        # 停用/无路径之外的其他不可执行原因不等待
         nxt = next_refresh_point(now, rt)
         if time.strftime("%Y-%m-%d", time.localtime(nxt)) != today:
             continue        # 今天的刷新点已过（下一次是明天）→ 不等待
         check_failed = _check_failed_for(checks, it, prog_name, prog)
-        if (check_failed and reason.startswith("本周期已执行过")
+        if (not cycle_mode and check_failed
+                and reason.startswith("本周期已执行过")
                 and ist.get("extra_retry_date") != today):
             continue        # 已被「日志检查未完成补跑一次」覆盖，不应等待
         out.append({
@@ -1164,6 +1431,41 @@ def auto_rerun_item_ids(cfg: dict, entries: list,
         prog_name = str(it.get("program") or e.get("program") or "").strip()
         prog = resolve_program_ref(cfg, prog_name) if prog_name else None
         if _check_failed_for(checks, it, prog_name, prog):
+            out.append(iid)
+    return out
+
+
+def auto_rerun_item_ids_cycle(cfg: dict, entries: list,
+                              cycle_meta: dict) -> List[str]:
+    """按当周期日志检查结果，从本轮已执行任务里找出仍未完成的 item_id（v1.10.26）。
+
+    - 能对应日志项目的任务：看 cycle_meta.match_ts 是否 >= 刷新点（未命中即未完成）；
+    - 对应不到日志项目的任务：本轮状态为 failed / timeout 视为未完成；
+    只统计本轮实际执行过的条目（排除未执行/跳过），保持执行顺序、去重。
+    """
+    q = queue_cfg(cfg)
+    items = {str(it.get("id") or ""): it for it in q["items"]}
+    meta_map = cycle_meta if isinstance(cycle_meta, dict) else {}
+    out: List[str] = []
+    for e in (entries or []):
+        if not isinstance(e, dict):
+            continue
+        if e.get("status") not in ("done", "failed", "timeout"):
+            continue
+        if str(e.get("detail") or "").startswith("未执行"):
+            continue
+        if not (str(e.get("started_at") or "").strip()
+                or e.get("attempt") or e.get("elapsed_sec")):
+            continue
+        iid = str(e.get("item_id") or "")
+        if not iid or iid in out or iid not in items:
+            continue
+        meta = meta_map.get(iid) or {}
+        if str(meta.get("source") or "") == "log":
+            rp = float(meta.get("rp") or 0.0)
+            if float(meta.get("match_ts") or 0.0) < rp:
+                out.append(iid)
+        elif e.get("status") in ("failed", "timeout"):
             out.append(iid)
     return out
 

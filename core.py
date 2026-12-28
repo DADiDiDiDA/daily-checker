@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.25"
+APP_VERSION = "1.10.26"
 
 # ==================== 监控配置 ====================
 
@@ -201,35 +201,52 @@ SUMMARY_SORTS = [
 ]
 DEFAULT_SUMMARY_SORT = "state"
 
-# 日常完成判断方式
+# 日常完成判断方式（v1.10.26：全部只核对「当日日志」）
 # 说明文字要写清「看哪些文件 / 比什么 / 以什么为准」，别只写「关键词匹配」
 METHODS = [
-    ("keyword", "关键字（不限日期）",
-     "在自动化程序目录下指定的日志文件夹里逐个打开 .log 读全文，"
-     "内容里出现该游戏的完成关键字即算完成。不看文件日期，几天前的旧日志命中也会算。"),
-    ("keyword_today", "关键字（仅今天的日志）",
-     "同上，但只打开修改时间是今天的 .log 读全文，"
-     "避免把昨天或前几天的成功记录当成本次完成。"),
-    ("log_today", "今天有新日志",
-     "不读日志内容：自动化程序的日志文件夹里只要有一个修改时间是今天的 .log 就算完成。"),
-    ("file_exists", "特定文件已生成",
-     "不读日志内容：目录里存在指定文件名的文件就算完成，不看日期。"
+    ("keyword", "关键字（当日日志）",
+     "只打开修改时间是当天的日志文件（.log 等）读全文，"
+     "内容里出现该游戏的完成关键字即算完成；旧日期的日志不参与判定。"),
+    ("log_today", "当日有新日志",
+     "不读日志内容：自动化程序的日志文件夹里只要有一个修改时间是当天的日志就算完成。"),
+    ("file_exists", "特定文件当日已生成",
+     "不读日志内容：目录里存在指定文件名的文件、且修改时间是当天，才算完成。"
      "文件名写在规则里（「判定规则」页编辑规则时填）。"),
-    ("file_today", "特定文件今天生成",
-     "指定文件存在、且修改时间是今天，才算完成。文件名同样写在规则里。"),
 ]
-METHOD_KEYS = tuple(k for k, _, _ in METHODS)
+# 兼容旧配置里的方式 key：keyword_today / file_today 仍被接受，语义同当日版
+METHOD_KEYS = tuple(k for k, _, _ in METHODS) + ("keyword_today", "file_today")
 # 一句话版（列表/卡片里用，详细规则见 METHODS 的第三条与每行「匹配规则」）
 FILE_METHODS = ("file_exists", "file_today")
 DEFAULT_METHOD = "keyword"
 # 方式短名（用于规则编辑器与规则列表的标签）
 METHOD_SHORT = {
-    "keyword": "关键词",
-    "keyword_today": "今日关键词",
-    "log_today": "今日新日志",
-    "file_exists": "文件存在",
-    "file_today": "今日文件",
+    "keyword": "当日关键词",
+    "keyword_today": "当日关键词",
+    "log_today": "当日新日志",
+    "file_exists": "当日文件",
+    "file_today": "当日文件",
 }
+
+
+def canonical_method(m: str) -> str:
+    """把旧方式 key 归一到当前三种（keyword_today→keyword，file_today→file_exists）。"""
+    m = str(m or "").strip()
+    if m == "keyword_today":
+        return "keyword"
+    if m == "file_today":
+        return "file_exists"
+    return m if m in ("keyword", "log_today", "file_exists") else DEFAULT_METHOD
+
+
+def canonical_methods(methods) -> List[str]:
+    if isinstance(methods, str):
+        methods = [methods]
+    out: List[str] = []
+    for m in methods or []:
+        c = canonical_method(m)
+        if c not in out:
+            out.append(c)
+    return out or [DEFAULT_METHOD]
 
 
 # ==================== 判定规则库 ====================
@@ -336,12 +353,32 @@ def all_games(cfg: Optional[dict] = None) -> List[GameConfig]:
     return out
 
 
+
+def match_game_name(cfg: Optional[dict], names) -> str:
+    """在检查清单里按候选名（任务名 / 关联程序名 / 程序库条目名）找匹配的游戏名。
+
+    v1.10.26：队列用日志判定当日是否完成时，需要把队列任务对应到检查项目。
+    先精确匹配（去首尾空白），再忽略大小写与首尾空白匹配；找不到返回空串。
+    """
+    games = all_games(cfg)
+    by_name = {g.name: g.name for g in games}
+    cands = [str(n).strip() for n in (names or []) if str(n or "").strip()]
+    for c in cands:
+        if c in by_name:
+            return by_name[c]
+    low = {g.name.strip().lower(): g.name for g in games}
+    for c in cands:
+        hit = low.get(c.lower())
+        if hit:
+            return hit
+    return ""
+
 def _norm_rule(raw: dict) -> dict:
     """补齐一条规则的字段，丢掉不认识的判定方式。"""
     methods = raw.get("methods")
     if isinstance(methods, str):
         methods = [methods]
-    methods = [m for m in (methods or []) if m in METHOD_KEYS] or [DEFAULT_METHOD]
+    methods = canonical_methods([m for m in (methods or []) if m in METHOD_KEYS])
     return {
         "id": str(raw.get("id") or "").strip(),
         "name": str(raw.get("name") or "").strip() or "未命名规则",
@@ -571,7 +608,8 @@ def rule_of(cfg: dict, game_name: str) -> dict:
     ft_all = ck.get("file_targets")
     ft = str(ft_all.get(game_name, "") if isinstance(ft_all, dict) else "").strip()
     return {"id": "", "name": "旧版自定义（未绑定规则）",
-            "methods": [m for m in methods if isinstance(m, str) and m in METHOD_KEYS] or [DEFAULT_METHOD],
+            "methods": canonical_methods(
+                [m for m in methods if isinstance(m, str) and m in METHOD_KEYS]),
             "keyword": g.target if g else "", "file_target": ft,
             "ext": (g.extension if g else "") or "",
             "note": "旧配置里的单游戏判断方式；在界面里绑一条规则即可统一管理"}
@@ -637,16 +675,13 @@ def describe_rule(keyword: str, folder: str, ext: Optional[str],
         where, lead = "自动化程序日志下", "读"
     kw = f"「{keyword}」" if keyword else "完成关键字"
     out = []
-    for m in methods:
+    for raw_m in methods:
+        m = canonical_method(raw_m)
         if m == "keyword":
-            out.append(f"{lead}{where}所有{ext_txt}的全文，出现{kw}即算完成（不看日期）")
-        elif m == "keyword_today":
             out.append(f"{lead}{where}今天修改过的{ext_txt}的全文，出现{kw}即算完成")
         elif m == "log_today":
             out.append(f"{where}只要有一个今天修改过的{ext_txt}就算完成（不读内容）")
         elif m == "file_exists":
-            out.append(f"{where}存在「{file_target or '未设置文件名'}」就算完成（不看日期）")
-        elif m == "file_today":
             out.append(f"{where}「{file_target or '未设置文件名'}」存在且今天修改过才算完成")
     return "；或 ".join(out)
 
@@ -680,18 +715,16 @@ def describe_failure(keyword: str, ext: Optional[str], methods: List[str],
     """未完成时的一句话原因：比了什么关键字、读了几个什么文件。"""
     exts = parse_exts(ext)
     ext_txt = "、".join(f"*{e}" for e in exts) if exts else "文件"
-    kw = keyword if any(m in ("keyword", "keyword_today") for m in methods) else ""
-    ft = file_target if any(m in FILE_METHODS for m in methods) else ""
+    ms = canonical_methods(methods)
+    kw = keyword if "keyword" in ms else ""
+    ft = file_target if any(m in ("file_exists", "file_today") for m in methods) else ""
     parts = []
     if kw:
         parts.append(f"未命中「{kw}」")
     if ft:
-        if "file_today" in methods and scanned and not kw:
-            parts.append(f"「{ft}」不是今天生成的")
-        else:
-            parts.append(f"「{ft}」未生成")
+        parts.append(f"「{ft}」今天未生成")
     if not parts:
-        if "log_today" in methods:
+        if "log_today" in ms:
             return f"今天还没有新的 {ext_txt}"
         parts.append("未满足判断方式")
     head = " 或 ".join(parts)
@@ -700,10 +733,8 @@ def describe_failure(keyword: str, ext: Optional[str], methods: List[str],
     if ft and not kw:
         return head                     # 文件方式只比文件，不用报扫描数
     if scanned:
-        return f"{head} · 扫了 {scanned} 个 {ext_txt}"
-    if "keyword_today" in methods:
-        return f"{head} · 今天没有可读的 {ext_txt}（昨天的不算）"
-    return f"{head} · 目录里没有可读的 {ext_txt}"
+        return f"{head} · 扫了 {scanned} 个今天的 {ext_txt}"
+    return f"{head} · 今天没有可读的 {ext_txt}（旧日志不算）"
 
 
 # 排序方式：常规排序与特殊排序分两类；特殊排序选「不启用」时用常规排序
@@ -770,6 +801,7 @@ class Game:
     state: str = "idle"               # idle | running | done
     scanned: bool = False
     excluded: bool = False            # 用户手动排除，不参与检查
+    match_ts: float = 0.0             # v1.10.26：当日日志里命中完成条件的文件修改时间
     # 运行时字段：MainWindow 每次刷新行之前用它算好「考虑手动覆盖后的未完成」，
     # 让游戏列表行的徽章/边框和总览统计、筛选、托盘角标保持同一口径。
     eff_failed: Optional[bool] = None
@@ -2498,6 +2530,8 @@ class Engine:
         # （盘符没挂上 / 根目录找不到）跳过、没敢删的
         self.pruned: List[str] = []
         self.skipped_missing: Dict[str, str] = {}
+        # v1.10.26：按队列刷新时间覆盖某些游戏的「当日」窗口起点（epoch 秒）
+        self.since_overrides: Dict[str, float] = {}
 
     # ---------- H13：检查基准「今天」 ----------
     def _today_key(self, what: str = "date") -> str:
@@ -2651,69 +2685,100 @@ class Engine:
 
     # ---------- 单游戏扫描 ----------
     @staticmethod
-    def _files_of(folder: str, ext: Optional[str], today_only: bool = False,
-                  base_time: Optional[float] = None) -> List[str]:
-        """列出符合条件的日志文件；today_only 只保留「基准日」修改过的。
+    def _day_start(ts: Optional[float] = None) -> float:
+        """基准时刻所在自然日的本地 00:00（epoch 秒）。"""
+        lt = time.localtime(ts if ts is not None else time.time())
+        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
 
-        base_time：H13（v1.7.33）检查开始时刻（epoch 秒），今天=基准日。
-        默认按当前时刻（旧行为，供外部直接调用时兼容）。
-        """
-        if not os.path.exists(folder):
+    @staticmethod
+    def _files_with_mtime(folder: str, ext: Optional[str],
+                          window_start: float) -> List[Tuple[str, float, str]]:
+        """列出窗口起点之后修改过的日志文件 [(文件名, mtime, 完整路径)]，按 mtime 倒序。"""
+        if not os.path.isdir(folder):
             return []
-        names = [f for f in os.listdir(folder)
-                 if os.path.isfile(os.path.join(folder, f)) and not f.startswith(".")]
+        try:
+            names = [f for f in os.listdir(folder)
+                     if os.path.isfile(os.path.join(folder, f)) and not f.startswith(".")]
+        except OSError:
+            return []
         exts = parse_exts(ext)
         if exts:
             names = [f for f in names
                      if any(f.lower().endswith(e) for e in exts)]
-        if today_only:
-            now = time.localtime(base_time if base_time is not None else time.time())
-            today = now.tm_yday
-            base_year = now.tm_year
-            keep = []
-            for f in names:
+        out: List[Tuple[str, float, str]] = []
+        for f in names:
+            path = os.path.join(folder, f)
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mt >= window_start:
+                out.append((f, mt, path))
+        out.sort(key=lambda x: x[1], reverse=True)
+        return out
+
+    @staticmethod
+    def _files_of(folder: str, ext: Optional[str], today_only: bool = False,
+                  base_time: Optional[float] = None,
+                  window_start: Optional[float] = None) -> List[str]:
+        """列出符合条件、且修改时间不早于窗口起点的日志文件（按 mtime 倒序）。
+
+        window_start：窗口起点（epoch 秒）；缺省按 base_time 所在自然日 00:00。
+        today_only 仅为兼容旧调用保留：v1.10.26 起所有判定都只核对当日日志。
+        """
+        if window_start is None:
+            window_start = Engine._day_start(base_time)
+        return [name for name, _mt, _p in
+                Engine._files_with_mtime(folder, ext, window_start)]
+
+    @classmethod
+    def _search_files_detail(cls, folder: str, target: str, ext: Optional[str],
+                             method: str = "keyword",
+                             window_start: Optional[float] = None,
+                             base_time: Optional[float] = None
+                             ) -> Tuple[bool, int, str, float]:
+        """日志判定详细结果：(是否满足, 扫描文件数, 错误, 命中文件 mtime)。
+
+        v1.10.26：所有方式都只看「窗口内」（默认当天 00:00 起）修改的日志；
+        keyword / keyword_today 按 mtime 从新到旧读，首个命中即最新命中时间。
+        """
+        if window_start is None:
+            window_start = cls._day_start(base_time)
+        if not os.path.exists(folder):
+            return False, 0, f"自动化程序日志文件夹不存在：{folder}", 0.0
+        # 空关键字必须拒绝："" in 任意字符串恒为真，会让「未绑定规则」的游戏只要
+        # 目录里有文件就被误判成「日常完成」
+        # v1.10.19：多个关键字用 | 分隔（任一命中即算完成）——M9A 手动运行写
+        # 「任务已全部完成」而队列自动运行成功只写「停止前状态：SUCCEEDED」
+        items = cls._files_with_mtime(folder, ext, window_start)
+        if method == "log_today":
+            if items:
+                return True, len(items), "", float(items[0][1])
+            return False, 0, "", 0.0
+        kws = [k.strip() for k in str(target or "").split("|") if k.strip()]
+        if not kws:
+            return False, 0, "未设置完成关键字", 0.0
+        scanned = 0
+        try:
+            for _name, mt, path in items:
                 try:
-                    mt = os.path.getmtime(os.path.join(folder, f))
-                    lt = time.localtime(mt)
-                    if lt.tm_yday == today and lt.tm_year == base_year:
-                        keep.append(f)
-                except OSError:
+                    scanned += 1
+                    if any(_file_contains(path, kw) for kw in kws):
+                        return True, scanned, "", float(mt)
+                except Exception:
                     continue
-            names = keep
-        return names
+            return False, scanned, "", 0.0
+        except Exception as e:
+            return False, scanned, str(e), 0.0
 
     @classmethod
     def _search_in_files(cls, folder: str, target: str, ext: Optional[str],
                          method: str = "keyword",
                          base_time: Optional[float] = None) -> Tuple[bool, int, str]:
-        today_only = method in ("keyword_today", "log_today")
-        if not os.path.exists(folder):
-            return False, 0, f"自动化程序日志文件夹不存在：{folder}"
-        # 空关键字必须拒绝："" in 任意字符串恒为真，会让「未绑定规则」的游戏只要
-        # 目录里有文件就被误判成「日常完成」
-        # v1.10.19：多个关键字用 | 分隔（任一命中即算完成）——M9A 手动运行写
-        # 「任务已全部完成」而队列自动运行成功只写「停止前状态：SUCCEEDED」
-        kws = [k.strip() for k in str(target or "").split("|") if k.strip()]
-        if not kws:
-            return False, 0, "未设置完成关键字"
-        if method == "log_today":
-            names = cls._files_of(folder, ext, today_only=True, base_time=base_time)
-            return (True, len(names), "") if names else (False, 0, "")
-        scanned = 0
-        try:
-            names = cls._files_of(folder, ext, today_only=today_only,
-                                  base_time=base_time)
-            for name in names:
-                path = os.path.join(folder, name)
-                try:
-                    scanned += 1
-                    if any(_file_contains(path, kw) for kw in kws):
-                        return True, scanned, ""
-                except Exception:
-                    continue
-            return False, scanned, ""
-        except Exception as e:
-            return False, scanned, str(e)
+        """兼容包装：只核对 base_time 当天修改的日志。"""
+        ok, n, err, _ts = cls._search_files_detail(
+            folder, target, ext, method, base_time=base_time)
+        return ok, n, err
 
     @staticmethod
     def _log_folder_size(folder: str, ext: str = ".log") -> int:
@@ -2736,33 +2801,44 @@ class Engine:
         return total
 
     @classmethod
+    def _match_method_detail(cls, folder: str, ext: Optional[str], method: str,
+                             keyword: str, file_target: str,
+                             base_time: Optional[float] = None,
+                             window_start: Optional[float] = None
+                             ) -> Tuple[bool, int, str, float]:
+        """单种判断方式的判定：(是否满足, 扫描文件数, 错误, 命中文件 mtime)。
+
+        v1.10.26：全部方式统一只核对「窗口内」（默认当天 00:00 起）修改的文件。
+        """
+        if window_start is None:
+            window_start = cls._day_start(base_time)
+        if method in FILE_METHODS:
+            if not file_target:
+                return False, 0, "未设置目标文件名", 0.0
+            if not os.path.isdir(folder):
+                return False, 0, f"自动化程序日志文件夹不存在：{folder}", 0.0
+            path = os.path.join(folder, file_target)
+            if not os.path.exists(path):
+                return False, 0, "", 0.0
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                return False, 1, "", 0.0
+            if mt < window_start:
+                return False, 1, "", 0.0
+            return True, 1, "", float(mt)
+        return cls._search_files_detail(folder, keyword, ext, method,
+                                        window_start=window_start,
+                                        base_time=base_time)
+
+    @classmethod
     def _match_method(cls, folder: str, ext: Optional[str], method: str,
                       keyword: str, file_target: str,
                       base_time: Optional[float] = None) -> Tuple[bool, int, str]:
-        """单种判断方式的判定：返回 (是否满足, 扫描文件数, 错误)。
-
-        base_time：H13（v1.7.33）检查开始时刻；file_today 的「今天」用它判断。
-        缺省用当前时刻（外部直接调用时兼容旧行为）。
-        """
-        if method in FILE_METHODS:
-            if not file_target:
-                return False, 0, "未设置目标文件名"
-            if not os.path.isdir(folder):
-                return False, 0, f"自动化程序日志文件夹不存在：{folder}"
-            path = os.path.join(folder, file_target)
-            if not os.path.exists(path):
-                return False, 0, ""
-            if method == "file_today":
-                try:
-                    mt = time.localtime(os.path.getmtime(path))
-                    now = time.localtime(
-                        base_time if base_time is not None else time.time())
-                    if (mt.tm_yday, mt.tm_year) != (now.tm_yday, now.tm_year):
-                        return False, 1, ""
-                except OSError:
-                    return False, 1, ""
-            return True, 1, ""
-        return cls._search_in_files(folder, keyword, ext, method, base_time)
+        """兼容包装：只核对 base_time 当天修改的文件。"""
+        ok, n, err, _ts = cls._match_method_detail(
+            folder, ext, method, keyword, file_target, base_time=base_time)
+        return ok, n, err
 
     def _candidate_folders(self, it: Game, rule: dict) -> List[str]:
         """日志文件夹判定：自动化程序目录 + 它下面指定的几个日志文件夹。
@@ -2810,8 +2886,40 @@ class Engine:
         it.scanned = True
         it.state = "done"
 
+    def _scan_game_window(self, it: Game, rule: dict, base_time: float,
+                          window_start: float) -> Tuple[bool, float, int, List[str], List[str], bool]:
+        """按给定窗口起点扫描一款游戏，返回
+        (done, match_ts, scanned, errs, methods, folder_exists)。"""
+        methods = rule.get("methods") or [DEFAULT_METHOD]
+        file_target = str(rule.get("file_target") or "").strip()
+        folders = self._candidate_folders(it, rule)
+        done = False
+        match_ts = 0.0
+        scanned = 0
+        errs: List[str] = []
+        for m in methods:
+            for idx, folder in enumerate(folders):
+                ok, n, err, ts = self._match_method_detail(
+                    folder, it.extension, m, it.target, file_target,
+                    base_time=base_time, window_start=window_start)
+                scanned += n
+                if err and idx == 0:
+                    errs.append(err)
+                if ok:
+                    done = True
+                    match_ts = max(match_ts, ts)
+                    break
+            if done:
+                break
+        return done, match_ts, scanned, errs, methods, any(
+            os.path.isdir(f) for f in folders)
+
     def scan_item(self, it: Game) -> None:
-        """检查单个游戏：逐个尝试判断方式 × 允许的日志文件夹，任一满足即算完成。"""
+        """检查单个游戏：逐个尝试判断方式 × 允许的日志文件夹，任一满足即算完成。
+
+        v1.10.26：所有判断方式都只核对当天修改过的日志；队列等场景可通过
+        since_overrides 给某款游戏指定窗口起点（按日常刷新时间）。
+        """
         it.state = "running"
         # 程序目录是否存在，每款都当场核一遍：单款重扫（改规则 / 加游戏）也走这里，
         # 不能只靠 run_check 开头那次判断。
@@ -2820,41 +2928,62 @@ class Engine:
             self._mark_missing_program(it)
             return
         rule = rule_of(self.cfg, it.name)
-        methods = rule.get("methods") or [DEFAULT_METHOD]
-        file_target = str(rule.get("file_target") or "").strip()
         folders = self._candidate_folders(it, rule)
         it.rule = rule_text(self.cfg, it, rule)
-        done = False
-        scanned = 0
-        errs: List[str] = []
-        # H13：整轮检查的「今天」基准，判定循环只取一次
         base_time = self._check_date if self._check_date > 0 else time.time()
-        for m in methods:
-            for idx, folder in enumerate(folders):
-                ok, n, err = self._match_method(folder, it.extension, m,
-                                                it.target, file_target, base_time)
-                scanned += n
-                # 附加文件夹不存在是常态，只报主自动化程序目录的错误，别刷一屏
-                if err and idx == 0:
-                    errs.append(err)
-                if ok:
-                    done = True
-                    break
-            if done:
-                break
+        ws = self.since_overrides.get(it.name)
+        if ws is None:
+            ws = self._day_start(base_time)
+        done, match_ts, scanned, errs, methods, folder_exists = self._scan_game_window(
+            it, rule, base_time, float(ws))
+        file_target = str(rule.get("file_target") or "").strip()
         it.files_scanned = scanned
+        it.match_ts = float(match_ts if done else 0.0)
         it.daily = "done" if done else "failed"
         if errs and not done:
             it.detail = "；".join(errs)
         elif done:
             it.detail = it.success_message
         else:
-            it.detail = describe_failure(it.target, it.extension, methods, file_target,
-                                         scanned, any(os.path.isdir(f) for f in folders))
+            it.detail = describe_failure(
+                it.target, it.extension, methods, file_target, scanned, folder_exists)
         it.log_size = self._log_folder_size(it.debug_dir) if it.is_maawork else 0
         it.threshold_mb = get_threshold_mb(self.cfg, it.name)
         it.scanned = True
         it.state = "done"
+
+    def scan_cycle(self, game_name: str, since_ts: float,
+                   now: Optional[float] = None) -> Tuple[bool, float, str]:
+        """按「since_ts 起（日常刷新时间）」窗口检查单款游戏的日志完成情况。
+
+        返回 (done, match_ts, detail)。不改页面/历史/无错天数；队列执行前与
+        自动重跑判定时调用，用于「按程序日常刷新时间核对当周期日志」。
+        """
+        g = next((x for x in all_games(self.cfg) if x.name == game_name), None)
+        if g is None:
+            return False, 0.0, "未找到对应检查项目"
+        base_time = now if now is not None else time.time()
+        program_dir = program_dir_of(g.folder, self.cfg)
+        if program_missing(program_dir):
+            return False, 0.0, "程序不存在"
+        rule = rule_of(self.cfg, game_name)
+        it = Game(
+            key=g.name, name=g.name, folder=g.folder, target=rule_keyword(rule, g),
+            extension=rule_ext(rule, g), success_message=g.success_message,
+            program_dir=program_dir,
+            program_exists=True,
+        )
+        done, match_ts, scanned, errs, methods, folder_exists = self._scan_game_window(
+            it, rule, base_time, float(since_ts))
+        file_target = str(rule.get("file_target") or "").strip()
+        if errs and not done:
+            detail = "；".join(errs)
+        elif done:
+            detail = g.success_message
+        else:
+            detail = describe_failure(
+                it.target, it.extension, methods, file_target, scanned, folder_exists)
+        return bool(done), float(match_ts if done else 0.0), detail
 
     # ---------- 异常监控（整树扫 on_error / screencap） ----------
     def scan_errors(self, games: List[Game]) -> Dict[str, Set[str]]:
