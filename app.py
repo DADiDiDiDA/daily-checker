@@ -329,6 +329,13 @@ class QueueWorker(QThread):
         self.settings = settings
         self.trigger = trigger
         self.cancel = threading.Event()
+        # v1.10.24：运行器在构造时建好，GUI 侧可线程安全地热加入新任务
+        self.runner = qe.QueueRunner(self.entries, self.settings, self.cancel,
+                                     trigger=self.trigger)
+
+    def add_entries(self, entries: list) -> bool:
+        """运行中加入任务（队列运行中编辑/刷新点到点自动加入）。"""
+        return self.runner.add_entries(entries)
 
     def run(self):
         try:
@@ -338,10 +345,8 @@ class QueueWorker(QThread):
         except Exception:
             prev_sink = None
         try:
-            runner = qe.QueueRunner(self.entries, self.settings, self.cancel,
-                                    emit=lambda ev: self.event.emit(ev),
-                                    trigger=self.trigger)
-            summary = runner.run()
+            self.runner._emit = lambda ev: self.event.emit(ev)
+            summary = self.runner.run()
         except Exception as e:
             qe.log.write("队列运行器异常：%s" % e, "ERROR")
             summary = {"run_id": "", "trigger": self.trigger, "status": "failed",
@@ -491,6 +496,12 @@ class MainWindow(QWidget):
         self._queue_notify_order: dict = {}
         self._queue_notify_total = 0
         self._queue_trigger = "manual"
+        # v1.10.24 运行中热加入：本轮标签筛选、已在执行列表里的任务 id、定时重估
+        self._queue_tag_filter: list = []
+        self._queue_known_ids: set = set()
+        self._queue_replan_timer = QTimer(self)
+        self._queue_replan_timer.setInterval(30000)
+        self._queue_replan_timer.timeout.connect(self._hot_add_from_plan)
         self.auto_worker = None
         self.queue_worker = None
         self.queue_win = None
@@ -1632,9 +1643,10 @@ class MainWindow(QWidget):
         self._ensure_queue_window()
         self.page_queue.set_running(True)
         self.page_queue.set_status(
-            ("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
-            if want else
-            "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped)))
+            (("按标签「%s」执行：%d 项。" % ("、".join(qe.tag_names_of_ids(want, q["tags"])) or "指定标签", len(entries)))
+             if want else
+             "正在执行队列：可执行 %d 项（跳过 %d 项）…" % (len(entries), len(skipped))
+             ) + "运行中可编辑队列；到刷新点的任务会自动加入。")
         self.queue_win.begin_run(entries, "", trigger)
         self._queue_notify_order = {str(e.get("item_id") or ""): i + 1
                                     for i, e in enumerate(entries) if e.get("item_id")}
@@ -1643,9 +1655,57 @@ class MainWindow(QWidget):
         self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
         self.queue_worker.event.connect(self._on_queue_event)
         self.queue_worker.done.connect(self._on_queue_done)
+        self._start_queue_watch(entries, want)
         self._queue_running = True
         self.queue_worker.start()
         return True
+
+    # ---------- 运行中热加入（v1.10.24） ----------
+    def _start_queue_watch(self, entries: list, tag_filter: list) -> None:
+        """记录本轮标签筛选与已入列任务，启动每 30 秒按刷新时间重估的定时器。"""
+        self._queue_tag_filter = [str(t) for t in (tag_filter or []) if t]
+        self._queue_known_ids = {str(e.get("item_id") or "")
+                                 for e in (entries or []) if e.get("item_id")}
+        self._queue_replan_timer.start()
+
+    def _stop_queue_watch(self) -> None:
+        try:
+            self._queue_replan_timer.stop()
+        except Exception:
+            pass
+
+    def _hot_add_from_plan(self) -> None:
+        """把运行中「新变成可执行」的任务加入当前轮次（v1.10.24）。
+
+        触发：队列页运行中编辑（新增/启用/修改，config_changed）+ 每 30 秒重估——
+        刷新时间到点后任务按原有可执行规则变为可执行，自动补进本轮待执行。
+        已在本次执行列表里的任务不重复加入（不消耗补跑资格）。
+        """
+        if not getattr(self, "_queue_running", False):
+            return
+        worker = self.queue_worker
+        if worker is None or not worker.isRunning():
+            return
+        known = set(getattr(self, "_queue_known_ids", set()) or set())
+        try:
+            entries, _skipped = qe.build_execution_plan(
+                self.cfg,
+                tag_ids=list(getattr(self, "_queue_tag_filter", []) or []) or None,
+                check_states=self._check_states(),
+                exclude_ids=known)
+        except Exception:
+            return
+        new_entries = [e for e in entries
+                       if str(e.get("item_id") or "") not in known]
+        if not new_entries:
+            return
+        try:
+            accepted = worker.add_entries(new_entries)
+        except Exception:
+            accepted = False
+        if accepted:
+            self._queue_known_ids = known | {str(e.get("item_id") or "")
+                                             for e in new_entries}
 
     def _ensure_queue_window(self) -> None:
         if self.queue_win is None:
@@ -1783,6 +1843,22 @@ class MainWindow(QWidget):
             elif kind == "log":
                 if self.queue_win is not None:
                     self.queue_win.append_log(ev.get("line") or "")
+            elif kind == "plan":
+                # 运行中加入任务：整份执行列表更新（执行窗口/通知序号同步刷新）
+                if self.queue_win is not None:
+                    self.queue_win.apply_event(ev)
+                ents = ev.get("entries") or []
+                self._queue_known_ids = {str(e.get("item_id") or "")
+                                         for e in ents if e.get("item_id")}
+                self._queue_notify_order = {
+                    str(e.get("item_id") or ""): i + 1
+                    for i, e in enumerate(ents) if e.get("item_id")}
+                self._queue_notify_total = len(ents)
+                added = ev.get("added") or []
+                if added:
+                    self.page_queue.set_status(
+                        "运行中加入任务：%s（自动按调度规则排队）"
+                        % "、".join(str(e.get("name") or "") for e in added))
             elif kind == "entry":
                 if self.queue_win is not None:
                     self.queue_win.apply_event(ev)
@@ -1800,6 +1876,7 @@ class MainWindow(QWidget):
 
     def _on_queue_done(self, summary: dict) -> None:
         self._queue_running = False
+        self._stop_queue_watch()
         status = summary.get("status") or "failed"
         entries = summary.get("entries") or []
         n_done = sum(1 for e in entries if e.get("status") == "done")
@@ -1823,7 +1900,25 @@ class MainWindow(QWidget):
             # 先等已排队的自动化通知发完（无待发时立即继续，不增加延迟）
             QTimer.singleShot(0, lambda: self._after_auto_notify_drain(
                 self._complete_cli_round))
-        # 手动启动：执行窗口保留，由用户手动关；CLI 由顺序编排处理
+            return
+        # v1.10.24：手动执行队列结束后自动退出程序（全局设置 quit_after_run）
+        if self._queue_quit_after_run(status):
+            QTimer.singleShot(
+                300, lambda: self._after_auto_notify_drain(self.quit_app))
+
+    def _queue_quit_after_run(self, status: str) -> bool:
+        """队列结束后是否自动退出 DailyChecker（仅手动启动、未被 CLI 接管时）。"""
+        if getattr(self, "_quitting", False):
+            return False
+        if getattr(self, "_cli_seq_active", False):
+            return False
+        trig = str(getattr(self, "_queue_trigger", "") or "")
+        if trig == "cli":
+            return False
+        try:
+            return bool(qe.queue_cfg(self.cfg)["settings"].get("quit_after_run", True))
+        except Exception:
+            return True
 
     def _after_auto_notify_drain(self, callback, timeout_ms: int = 8000) -> None:
         """等待自动化钉钉队列排空后执行回调；无待发消息时同步继续。"""
@@ -1896,6 +1991,7 @@ class MainWindow(QWidget):
                 self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger="cli")
                 self.queue_worker.event.connect(self._on_queue_event)
                 self.queue_worker.done.connect(self._on_queue_done)
+                self._start_queue_watch(entries, tag_ids or [])
                 self._queue_running = True
                 self.queue_worker.start()
                 return
@@ -2012,6 +2108,7 @@ class MainWindow(QWidget):
             return
         self._shutting_down = True
         self._quitting = True
+        self._stop_queue_watch()
         self.engine.cancel.set()
         try:
             for name in ("check_worker", "notify_worker", "_ding_test_worker",
@@ -3079,10 +3176,15 @@ class MainWindow(QWidget):
         self.page_home.refresh_stats()
 
     def _on_queue_cfg_changed(self) -> None:
-        """队列配置落盘；v1.10.12 起队列改动可能写回程序库，同步刷新程序库页。"""
+        """队列配置落盘；v1.10.12 起队列改动可能写回程序库，同步刷新程序库页。
+
+        v1.10.24：队列运行中编辑队列（新增/启用/修改）→ 立即按新配置重估并
+        把新可执行的任务热加入当前轮次。"""
         self._save_cfg()
         if getattr(self, "page_programs", None) is not None:
             self.page_programs.reload()
+        if getattr(self, "_queue_running", False):
+            self._hot_add_from_plan()
 
     def _save_cfg(self) -> None:
         self.cfg.setdefault("ui", {})["preset"] = THEME.preset

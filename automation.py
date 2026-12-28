@@ -2393,19 +2393,17 @@ def m9a_instance_config(path: str, args: str = "") -> Optional[dict]:
 def _mumu_index_of_instance(inst):
     """从 M9A 实例配置里取 MuMu 多开号（vmindex，0=设备1）；读不到返回 None。
 
-    v1.10.20：三个来源依次兜底——
-      1. EmulatorMultiInstanceNumber（老版 MFAAvalonia 配置）；
-      2. AdbDevice.Config → {"extras": {"mumu": {"index": N, "path": ...}}}；
-      3. EmulatorConfig 里的 `-v N`（如 " -p pkg -v 1"）。
+    v1.10.24：以「实际连接目标」为准。MFA 运行时按当前选中的 ADB 设备启动/连接，
+    EmulatorMultiInstanceNumber 常是历史遗留默认值（如 0），以前按它优先导致
+    关错设备（剑与远征/众神派对实际用 2 号竖屏设备却去关了 0/1 号，1999 实际用
+    0 号却关了 1 号），残留模拟器不退出。依次取：
+      1. AdbDevice.Config → {"extras": {"mumu": {"index": N, "path": ...}}}（当前选中设备）；
+      2. EmulatorConfig 里的 `-v N`（如 " -p pkg -v 1"）；
+      3. AdbDevice.AdbSerial 端口推断：MuMu 端口 = 16384 + 32 × vmindex；
+      4. EmulatorMultiInstanceNumber（旧字段兜底）。
     """
     if not isinstance(inst, dict):
         return None
-    raw = inst.get("EmulatorMultiInstanceNumber")
-    if raw is not None and str(raw).strip() != "":
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            pass
     ad = inst.get("AdbDevice")
     if isinstance(ad, dict):
         cfg_raw = ad.get("Config")
@@ -2423,32 +2421,62 @@ def _mumu_index_of_instance(inst):
             return int(m.group(1))
         except ValueError:
             pass
+    if isinstance(ad, dict):
+        serial = str(ad.get("AdbSerial") or inst.get("AdbSerial") or "").strip()
+        m2 = re.search(r":(\d+)$", serial)
+        if m2:
+            try:
+                port = int(m2.group(1))
+            except ValueError:
+                port = -1
+            if port >= 16384 and (port - 16384) % 32 == 0:
+                return (port - 16384) // 32
+    raw = inst.get("EmulatorMultiInstanceNumber")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
     return None
 
 
 def _mumu_manager_of_instance(inst) -> str:
-    """从 M9A 实例配置里定位 MuMuManager.exe；找不到返回 ""（v1.10.20）。"""
+    """从 M9A 实例配置里定位与所选设备配套的 MuMuManager.exe；找不到返回 ""。
+
+    v1.10.24：与多开号同源——先按 AdbDevice 当前选中设备定位（Config 里的
+    mumu.path → AdbDevice.AdbPath 同目录），再退回顶层 AdbPath / SoftwarePath。
+    以前顶层 AdbPath 优先：1999（M9A）顶层指向 v5 的 adb，实际连的是 v4
+    （D:/Game/YXReverse1999-12.0），关停时误用 v5 管理器去关 v5 的设备。
+    同一安装根下兼容 v5 的 `nx_main/MuMuManager.exe` 与 v4 的 `shell/MuMuManager.exe`。
+    """
     if not isinstance(inst, dict):
         return ""
     cands = []
-    adb = str(inst.get("AdbPath") or "").strip()
     ad = inst.get("AdbDevice")
-    if not adb and isinstance(ad, dict):
-        adb = str(ad.get("AdbPath") or "").strip()
-    if adb:
-        cands.append(os.path.join(os.path.dirname(adb), "MuMuManager.exe"))
     if isinstance(ad, dict):
         cfg_raw = ad.get("Config")
         try:
             c = json.loads(cfg_raw) if isinstance(cfg_raw, str) else (cfg_raw or {})
             mp = ((c.get("extras") or {}).get("mumu") or {}).get("path")
             if mp:
-                cands.append(os.path.join(str(mp), "nx_main", "MuMuManager.exe"))
+                root = str(mp)
+                cands.append(os.path.join(root, "nx_main", "MuMuManager.exe"))
+                cands.append(os.path.join(root, "shell", "MuMuManager.exe"))
+                cands.append(os.path.join(root, "MuMuManager.exe"))
         except Exception:
             pass
+        adb_dev = str(ad.get("AdbPath") or "").strip()
+        if adb_dev:
+            cands.append(os.path.join(os.path.dirname(adb_dev), "MuMuManager.exe"))
+    adb = str(inst.get("AdbPath") or "").strip()
+    if adb:
+        cands.append(os.path.join(os.path.dirname(adb), "MuMuManager.exe"))
     sw = str(inst.get("SoftwarePath") or "").strip()
     if sw:
-        cands.append(os.path.join(os.path.dirname(sw), "MuMuManager.exe"))
+        d = os.path.dirname(sw)
+        cands.append(os.path.join(d, "MuMuManager.exe"))
+        cands.append(os.path.join(d, "shell", "MuMuManager.exe"))
+        cands.append(os.path.join(d, "nx_main", "MuMuManager.exe"))
     for c in cands:
         if c and os.path.isfile(c):
             return c

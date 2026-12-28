@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""链执行窗口：独立小窗，显示脚本链运行细节（v1.10.10）。
+"""链执行窗口：独立小窗，显示脚本链运行细节（v1.10.10；v1.10.24 紧凑化重做）。
 
-- 步骤状态列表：每步一行（状态徽标 + 名称 + 说明），实时随事件刷新；
-- 当前步骤高亮 + 已运行时长计时；
+- 顶栏一行：标题（链名）+ 状态摘要（运行中/第几步/用时）+ 停止；
+- 步骤状态列表：每步一行（序号 + 状态徽标 + 名称 + 说明 + 计时），
+  当前步骤整行强调底色，实时随事件刷新；
 - 调度日志尾部（automation_logs 当天日志的实时 sink）；
 - 「停止」按钮 → stop_requested 信号（app.py 转 stop_automation）；
 - 窗口非模态；运行中关窗不停止链（只提示断点仍在）。
@@ -15,11 +16,11 @@ import time
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-                               QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+                               QScrollArea, QVBoxLayout, QWidget)
 
 from theme import THEME, rgba, scoped, tint
 from pages import retint_subtree
-from widgets import Card, ElideLabel
+from widgets import ElideLabel
 
 from queue_page import _btn, _label
 from automation_page import _Badge
@@ -55,7 +56,7 @@ CHAIN_STATUS_TEXT = {
 
 
 class _StepRow(QFrame):
-    """执行窗口里的一个步骤行：状态徽标 + 名称 + 说明（实时刷新）。"""
+    """执行窗口里的一个步骤行：序号 + 状态徽标 + 名称 + 说明（实时刷新）。"""
 
     def __init__(self, index: int, name: str, parent=None):
         super().__init__(parent)
@@ -63,21 +64,17 @@ class _StepRow(QFrame):
         self._status = "pending"
         self._t0 = 0.0            # running 起始墙钟（计时用）
         self._acc = 0             # 离开 running 时的已用秒（detail 里通常已有用时）
-        self.setObjectName("cwStepRow")
+        self.setFixedHeight(28)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 5, 10, 5)
-        lay.setSpacing(8)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(6)
 
         num = QLabel("%02d" % (index + 1))
-        nf = QFont("Microsoft YaHei UI")
+        nf = QFont("Consolas")
         nf.setPixelSize(10)
-        nf.setWeight(QFont.DemiBold)
         num.setFont(nf)
         num.setAlignment(Qt.AlignCenter)
-        num.setFixedSize(22, 22)
-        num.setProperty("_fg_key", "text_muted")
-        tint(num, THEME.p.text_muted)
-        num.setStyleSheet(f"background:{rgba(THEME.p.text, 0.08)};border-radius:6px;")
+        num.setFixedSize(22, 20)
         self._num = num
         lay.addWidget(num)
 
@@ -88,9 +85,10 @@ class _StepRow(QFrame):
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(12)
         self.name_lbl.setFont(f)
+        self.name_lbl.setToolTip(name or "")
+        self.name_lbl.setMinimumWidth(120)
         self.name_lbl.setProperty("_fg_key", "text")
-        tint(self.name_lbl, THEME.p.text)
-        lay.addWidget(self.name_lbl, 1)
+        lay.addWidget(self.name_lbl, 3)
 
         self.detail_lbl = ElideLabel("")
         df = QFont("Microsoft YaHei UI")
@@ -98,10 +96,10 @@ class _StepRow(QFrame):
         self.detail_lbl.setFont(df)
         self.detail_lbl.setProperty("_fg_key", "text_dim")
         tint(self.detail_lbl, THEME.p.text_dim)
-        lay.addWidget(self.detail_lbl, 1)
+        lay.addWidget(self.detail_lbl, 4)
 
         self.time_lbl = _label("", 10, "text_muted")
-        self.time_lbl.setFixedWidth(58)
+        self.time_lbl.setFixedWidth(52)
         self.time_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         lay.addWidget(self.time_lbl)
 
@@ -117,6 +115,7 @@ class _StepRow(QFrame):
             self._acc = max(self._acc, int(time.time() - self._t0))
         if status == "running":
             self.detail_lbl.setText("正在运行…")
+            self.detail_lbl.setToolTip("")
         else:
             self.detail_lbl.setText(str(detail or ""))
             self.detail_lbl.setToolTip(str(detail or ""))
@@ -128,11 +127,19 @@ class _StepRow(QFrame):
         self.badge.setColorKey(key)
         p = THEME.p
         running = self._status == "running"
-        self._num.setProperty("_fg_key", "accent" if running else "text_muted")
-        tint(self._num, p.accent if running else p.text_muted)
-        self._num.setStyleSheet(
-            f"background:{rgba(p.accent if running else p.text, 0.11 if running else 0.08)};"
-            f"border-radius:6px;")
+        # 整行底色：运行中强调、完成淡绿、失败淡红、其余透明
+        if running:
+            bg = rgba(p.accent, 0.10)
+        elif self._status == "done":
+            bg = rgba(p.success, 0.05)
+        elif self._status in ("failed", "timeout"):
+            bg = rgba(p.danger, 0.07)
+        else:
+            bg = "transparent"
+        scoped(self, f"background:{bg};border-radius:7px;")
+        scoped(self._num, "background:%s;color:%s;border-radius:6px;"
+               % (rgba(p.accent if running else p.text, 0.14 if running else 0.08),
+                  p.accent if running else p.text_muted))
         self.name_lbl.setProperty("_fg_key", "text" if running else "text_dim")
         tint(self.name_lbl, p.text if running else p.text_dim)
         f = self.name_lbl.font()
@@ -156,8 +163,8 @@ class ChainExecWindow(QWidget):
         super().__init__(parent, Qt.Window)
         self.cfg = cfg
         self.setWindowTitle("%s · 链执行" % core.APP_NAME)
-        self.setMinimumSize(560, 420)
-        self.resize(660, 560)
+        self.setMinimumSize(600, 420)
+        self.resize(720, 580)
         self._chain_name = ""
         self._rows: list[_StepRow] = []
         self._running = False
@@ -173,39 +180,50 @@ class ChainExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(8)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
-        self.title_lbl = _label("链执行", 15, "text", bold=True)
+        head.setSpacing(8)
+        self.title_lbl = _label("链执行", 14, "text", bold=True)
         head.addWidget(self.title_lbl)
-        self.status_lbl = _label("尚未运行", 12, "text_muted")
+        self.status_lbl = _label("尚未运行", 11, "text_muted")
         head.addWidget(self.status_lbl, 1)
         self.btn_stop = _btn("■ 停止", danger=True)
+        self.btn_stop.setFixedHeight(28)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         head.addWidget(self.btn_stop)
         root.addLayout(head)
 
-        # 步骤列表
+        # 步骤列表（软底色圆角面板 + 滚动）
+        self._steps_panel = QFrame()
+        p = THEME.p
+        scoped(self._steps_panel, f"background:{rgba(p.text, 0.035)};"
+                                  f"border:1px solid {rgba(p.border, 0.10)};"
+                                  f"border-radius:9px;")
+        panel_lay = QVBoxLayout(self._steps_panel)
+        panel_lay.setContentsMargins(6, 6, 6, 6)
+        panel_lay.setSpacing(0)
         self.steps_holder = QWidget()
         self.steps_lay = QVBoxLayout(self.steps_holder)
         self.steps_lay.setContentsMargins(0, 0, 2, 0)
-        self.steps_lay.setSpacing(4)
-        sc = QScrollArea()
-        sc.setWidgetResizable(True)
-        sc.setFrameShape(QFrame.NoFrame)
-        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sc.setWidget(self.steps_holder)
-        root.addWidget(sc, 1)
+        self.steps_lay.setSpacing(3)
+        self.steps_scroll = QScrollArea()
+        self.steps_scroll.setWidgetResizable(True)
+        self.steps_scroll.setFrameShape(QFrame.NoFrame)
+        self.steps_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.steps_scroll.setWidget(self.steps_holder)
+        panel_lay.addWidget(self.steps_scroll)
+        root.addWidget(self._steps_panel, 1)
 
         self.ph_lbl = _label("运行脚本链后，这里会实时显示每一步的状态与日志。",
                              12, "text_muted", wrap=True)
         self.ph_lbl.setAlignment(Qt.AlignCenter)
         root.addWidget(self.ph_lbl, 1)
+        self._steps_panel.setVisible(False)
 
-        root.addWidget(_label("运行日志（automation_logs 实时写入）", 11, "text_muted"))
+        root.addWidget(_label("运行日志（automation_logs 实时写入）", 10, "text_muted"))
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(400)
@@ -213,10 +231,9 @@ class ChainExecWindow(QWidget):
         f = QFont("Consolas")
         f.setPixelSize(11)
         self.log_box.setFont(f)
-        p = THEME.p
         self.log_box.setStyleSheet(
             f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
         root.addWidget(self.log_box)
 
     # ---------- 对外 ----------
@@ -236,6 +253,7 @@ class ChainExecWindow(QWidget):
         self.steps_lay.addStretch(1)
         has = bool(steps)
         self.ph_lbl.setVisible(not has)
+        self._steps_panel.setVisible(has)
         self._running = True
         self._run_status = "running"
         self._t0 = time.time()
@@ -254,8 +272,10 @@ class ChainExecWindow(QWidget):
                 self._rows[i].set_status(str(ev.get("status") or "pending"),
                                          str(ev.get("detail") or ""))
             if ev.get("status") == "running":
+                done = sum(1 for r in self._rows if r._status == "done")
                 self.status_lbl.setText(
-                    "运行中 · 第 %d/%d 步" % (i + 1, len(self._rows)))
+                    "运行中 · 第 %d/%d 步 · 已完成 %d"
+                    % (i + 1, len(self._rows), done))
         elif kind == "pre_action":
             if ev.get("status") == "waiting":
                 self.status_lbl.setText("启动前等待：%s" % (ev.get("detail") or ""))
@@ -304,13 +324,18 @@ class ChainExecWindow(QWidget):
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         retint_subtree(self)
         p = THEME.p
+        scoped(self._steps_panel, f"background:{rgba(p.text, 0.035)};"
+                                  f"border:1px solid {rgba(p.border, 0.10)};"
+                                  f"border-radius:9px;")
         self.btn_stop.setStyleSheet(
             f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
-            f"border-radius:8px;padding:0 14px;}}"
+            f"border-radius:7px;padding:0 11px;}}"
             f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
         self.log_box.setStyleSheet(
             f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
+        for r in self._rows:
+            r._apply_status()
 
     def closeEvent(self, e) -> None:
         # 链在后台继续跑（断点持久化），关窗只收起界面，不打断运行

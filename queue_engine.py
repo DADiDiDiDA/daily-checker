@@ -62,6 +62,8 @@ DEFAULT_SETTINGS = {
     # v1.10.19 任务结束判定（与脚本链一致）：script_closed=脚本进程退出 /
     # game_closed=游戏退出 / game_or_script_closed=游戏或脚本进程退出
     "finish_mode": "script_closed",
+    # v1.10.24 手动执行队列结束后自动退出 DailyChecker
+    "quit_after_run": True,
 }
 FINISH_MODES = ("script_closed", "game_closed", "game_or_script_closed")
 FINISH_MODE_TEXT = {"script_closed": "脚本进程退出",
@@ -71,6 +73,7 @@ FINISH_MODE_TEXT = {"script_closed": "脚本进程退出",
 SCRIPT_CONFIRM_SECONDS = 0.3      # 脚本至少存活过该秒数才算真的跑起来过
 STARTUP_FAIL_SECONDS = 1.5        # 存活不足该秒且返回码非 0、无残留 → 启动失败
 GAME_DWELL_SECONDS = 5.0          # 游戏/脚本关闭判定：至少运行过该秒数后才认已关闭
+KILL_WAIT_SECONDS = 2.5           # 强杀脚本进程树后等待其从系统进程表消失的上限（v1.10.24）
 
 STATE_VERSION = 1
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -354,6 +357,7 @@ def sanitize_queue(q: dict) -> bool:
     s_out["show_completed"] = bool(raw_s.get("show_completed", False))
     fm = str(raw_s.get("finish_mode") or "").strip().lower()
     s_out["finish_mode"] = fm if fm in FINISH_MODES else "script_closed"
+    s_out["quit_after_run"] = bool(raw_s.get("quit_after_run", True))
     if s_out != raw_s:
         changed = True
     q["settings"] = s_out
@@ -895,7 +899,8 @@ def _check_failed_for(checks: dict, item: dict, prog_name: str = "",
 def build_execution_plan(cfg: dict, st: Optional[dict] = None,
                          now: Optional[float] = None,
                          tag_ids: Optional[List[str]] = None,
-                         check_states: Optional[dict] = None
+                         check_states: Optional[dict] = None,
+                         exclude_ids=None
                          ) -> Tuple[List[dict], List[dict]]:
     """生成执行列表（v1.10.17：按队列优先级三档排序 + 检查未完成补跑一次）。
 
@@ -912,6 +917,8 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     判定与补跑。
     日志检查未完成且本周期已失败过的任务 → 再给一次补跑机会
     （每任务每天一次，entry["extra_retry"]=True，再失败不再重试）。
+    exclude_ids（v1.10.24）：已在本次执行列表里的任务 id 集合——运行中重估时
+    直接跳过，不重复入队、也不消耗当天补跑资格。
     """
     q = queue_cfg(cfg)
     st_owned = st is None
@@ -922,11 +929,14 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     settings = q["settings"]
     want = [t for t in (tag_ids or []) if isinstance(t, str) and t]
     checks = check_states or {}
+    excl = {str(x) for x in (exclude_ids or []) if str(x or "").strip()}
     entries: List[dict] = []
     skipped: List[dict] = []
     state_dirty = False
     for it in q["items"]:
         iid = it.get("id") or ""
+        if iid and iid in excl:
+            continue
         ist = item_state(st, iid)
         prog_name = str(it.get("program") or "").strip()
         prog = resolve_program_ref(cfg, prog_name) if prog_name else None
@@ -1648,9 +1658,68 @@ class QueueRunner:
         self._gate_gp_ready = False
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
+        # v1.10.24 运行中热加入：GUI 线程投递新任务批次，主循环下一拍并入 pending
+        self._inbox: List[List[dict]] = []
+        self._inbox_lock = threading.Lock()
+        self._finished = False
         self.state = default_state()
         self.last_run = None
         self.status = "running"
+
+    # ---------- 运行中加入任务（v1.10.24） ----------
+    def add_entries(self, entries) -> bool:
+        """线程安全投递新任务（队列运行中编辑/刷新点到点自动加入）。
+
+        只入 inbox，由主循环 `_drain_inbox()` 并入 entries/pending；已结束的
+        轮次返回 False（由调用方等下轮）。"""
+        if self._finished or self.cancel.is_set():
+            return False
+        batch = [dict(e) for e in (entries or []) if isinstance(e, dict)]
+        if not batch:
+            return False
+        with self._inbox_lock:
+            self._inbox.append(batch)
+        return True
+
+    def _drain_inbox(self) -> int:
+        with self._inbox_lock:
+            if not self._inbox:
+                return 0
+            batches = self._inbox
+            self._inbox = []
+        known = {str(e.get("item_id") or "") for e in self.entries}
+        added: List[dict] = []
+        for batch in batches:
+            for raw in batch:
+                iid = str(raw.get("item_id") or "")
+                if not iid or iid in known:
+                    continue
+                it = dict(raw)
+                it["tags"] = list(it.get("tags") or [])
+                it["status"] = "pending"
+                it["attempt"] = 0
+                it["started_at"] = ""
+                it["ended_at"] = ""
+                it["elapsed_sec"] = 0
+                it["detail"] = str(it.get("detail") or "")
+                known.add(iid)
+                self.entries.append(it)
+                self.pending.append(it)
+                added.append(it)
+        if not added:
+            return 0
+        for it in added:
+            log.write("运行中加入任务「%s」（%s，待执行共 %d 项）"
+                      % (it.get("name") or "",
+                         {"fg": "前台", "bg": "后台", "solo": "单独运行"}.get(
+                             it.get("kind"), it.get("kind") or ""),
+                         len(self.pending)))
+        self.last_run["entries"] = [dict(e) for e in self.entries]
+        self._save()
+        self._event(kind="plan", run_id=self.run_id,
+                    entries=[dict(e) for e in self.entries],
+                    added=[dict(e) for e in added])
+        return len(added)
 
     # ---------- 事件 / 持久化 ----------
     def _event(self, **ev) -> None:
@@ -1723,15 +1792,20 @@ class QueueRunner:
             if self.cancel.is_set():
                 stopped = True
                 break
+            self._drain_inbox()
             now = time.time()
             self._track_games()
             self._reap(now)
             self._fill(now)
             self._guard_fg_windows(now)
             if not self.pending and not self.running:
-                break
+                # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
+                self._drain_inbox()
+                if not self.pending and not self.running:
+                    break
             self.cancel.wait(self.tick_sec)
 
+        self._finished = True
         if stopped:
             self._stop(time.time())
         else:
@@ -1956,30 +2030,78 @@ class QueueRunner:
             except Exception:
                 pass
 
-    def _close_task_script(self, slot: dict) -> None:
-        """任务结束后关闭本次启动的脚本进程树（v1.10.21）。
+    def _wait_tree_gone(self, tree, timeout: float = 2.5) -> set:
+        """等进程树里的 PID 从系统进程表消失；返回超时后仍残留的 PID 集合。
 
-        只针对本次启动的 PID 及其子孙，避免误杀并发运行的其他同名脚本实例；
-        若脚本已自行退出则不重复处理。
+        v1.10.24：taskkill /F 返回时目标可能还没从快照里消失（此前立刻查快照
+        导致误报「仍有残留 PID」）；这里轮询，真残留才报。"""
+        tree = {int(p) for p in (tree or []) if p}
+        if not tree:
+            return set()
+        deadline = time.time() + max(0.0, float(timeout))
+        while True:
+            left = {p for p, _pp, _e in _process_snapshot()} & tree
+            if not left or time.time() >= deadline:
+                return left
+            time.sleep(0.15)
+
+    def _close_task_script(self, slot: dict) -> None:
+        """任务结束后关闭本次启动的脚本进程树（v1.10.21；v1.10.24 加固）。
+
+        - 只针对本次启动的 PID 及其子孙，避免误杀并发运行的其他同名脚本实例；
+        - 主进程已退出但后代还活着（如启动器退出、子进程留守）也要按父 PID
+          关系找出来逐个结束；
+        - 结束命令发出后轮询等待进程真正消失（最多 2.5 秒），仍有残留再补杀
+          一轮；两轮后还在才写「仍有残留 PID」告警。
         """
         pid = int(getattr(slot.get("proc"), "pid", 0) or 0)
         if pid <= 0:
             return
+        name = str(slot["entry"].get("name") or "")
         try:
             proc_alive = (slot["proc"].poll() is None)
         except Exception:
             proc_alive = True
         snap = _process_snapshot()
         alive = {p for p, _pp, _e in snap}
-        if not proc_alive and pid not in alive:
-            return
-        tree = _pids_with_descendants([pid]) if pid in alive else {pid}
-        try:
-            self._kill(pid)
-        except Exception:
-            pass
-        left = {p for p, _pp, _e in _process_snapshot()} & tree
-        name = str(slot["entry"].get("name") or "")
+        # 无论主进程是否还在都按父 PID 关系展开后代（父退出后子进程的 ppid
+        # 仍是原 PID，快照里还能连上）
+        tree_all = _pids_with_descendants([pid]) if snap else {pid}
+        tree = (tree_all & alive) or set()
+        if not proc_alive and not tree:
+            return          # 主进程与后代都已自行退出，无需处理
+        if pid in alive:
+            try:
+                self._kill(pid)          # taskkill /T /F：连同当前后代一起结束
+            except Exception:
+                pass
+        # 后代残留（主进程已退出、/T 带不到；或 /T 执行时新挂上的子进程）：补杀
+        for d in sorted(tree - {pid}):
+            try:
+                self._kill(d)
+            except Exception:
+                pass
+        if not tree:
+            # 进程对象还在但快照暂看不到（或单测里的假进程）：也发一次结束指令
+            try:
+                self._kill(pid)
+            except Exception:
+                pass
+        wait_set = set(tree_all) | {pid}
+        left = self._wait_tree_gone(wait_set, KILL_WAIT_SECONDS)
+        if left:
+            # 再补杀一轮
+            if pid in left:
+                try:
+                    self._kill(pid)
+                except Exception:
+                    pass
+            for d in sorted(left - {pid}):
+                try:
+                    self._kill(d)
+                except Exception:
+                    pass
+            left = self._wait_tree_gone(left, KILL_WAIT_SECONDS)
         if left:
             log.write("任务「%s」关闭脚本进程树后仍有残留 PID：%s"
                       % (name, ",".join(str(p) for p in sorted(left))), "WARN")

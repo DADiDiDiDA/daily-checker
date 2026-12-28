@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""执行窗口：独立小窗，显示队列 / 槽位进度 / 调度日志。
+"""执行窗口：独立小窗，显示队列 / 槽位进度 / 待执行计划 / 调度日志。
 
-- 单任务单槽，双任务左右分屏两个槽位；
-- 进度 = 状态 + 已运行时长 + 调度日志（不采集任务 stdout/stderr）；
-- 「显示已完成」开关（默认取 settings.show_completed，切换即写回配置）；
-- 运行中关窗 → 确认后发出 stop_requested 并关闭；
-- 窗口生命周期（创建 / --quit-after 自动关闭）由 app.py 控制。
+v1.10.24 紧凑化重做（与队列执行页同一视觉语言）：
+- 顶栏一行：标题 + 状态摘要 + 「显示已完成」开关 + 停止；
+- 运行槽位：单任务单槽 / 双任务左右分屏，卡片高度收紧（名称/状态 + 时间/说明 + 路径）；
+- 待执行计划列表（实时）：序号 + 类型 + 名称 + 说明，运行中新增/到刷新点的任务
+  会立刻出现在这里（QueueRunner 热加入事件 kind="plan" 整体刷新）；
+- 已完成 / 失败列表（「显示已完成」开关，默认取 settings.show_completed）；
+- 调度日志（只记调度与生命周期，不采集任务 stdout/stderr）；
+- 运行中关窗 → 确认后 stop_requested；窗口生命周期由 app.py 控制。
 """
 
 from __future__ import annotations
@@ -17,11 +20,11 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
-from theme import THEME, icon_font_family, rgba, scoped, tint
+from theme import THEME, rgba, scoped, tint
 from pages import retint_subtree
 from widgets import Card, ElideLabel, ToggleSwitch
 
-from queue_page import _ConfirmDialog, _TagBadge, _btn, _label
+from queue_page import _ConfirmDialog, _btn, _label
 
 import core
 import queue_engine as qe
@@ -37,6 +40,27 @@ STATUS_TEXT = {
 KIND_TEXT = {qe.SCHED_FG: "前台", qe.SCHED_BG: "后台", qe.SCHED_SOLO: "单独运行"}
 RUN_STATUS_TEXT = {"done": "全部完成", "failed": "有失败", "stopped": "已停止",
                    "running": "运行中", "": "—"}
+_STATUS_KEY = {"done": "success", "failed": "danger", "timeout": "danger",
+               "running": "accent", "pending": "text_muted", "skipped": "text_muted"}
+
+
+def _kind_badge(text: str, kind: str) -> QLabel:
+    """紧凑类型徽标（前台/后台/单独运行），高度 18。"""
+    lbl = QLabel(text)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(10)
+    lbl.setFont(f)
+    lbl.setFixedHeight(18)
+    lbl.setAlignment(Qt.AlignCenter)
+    p = THEME.p
+    if kind == qe.SCHED_FG:
+        bg, fg = rgba(p.accent, 0.16), p.accent
+    elif kind == qe.SCHED_SOLO:
+        bg, fg = rgba(p.warning, 0.18), p.warning
+    else:
+        bg, fg = rgba(p.text, 0.08), p.text_dim
+    scoped(lbl, f"background:{bg};color:{fg};border-radius:6px;padding:0 6px;")
+    return lbl
 
 
 class _EntryStatusBadge(QLabel):
@@ -45,10 +69,10 @@ class _EntryStatusBadge(QLabel):
     def __init__(self, text: str, status: str, parent=None):
         super().__init__(text, parent)
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(11)
+        f.setPixelSize(10)
         f.setWeight(QFont.DemiBold)
         self.setFont(f)
-        self.setFixedHeight(22)
+        self.setFixedHeight(20)
         self.setAlignment(Qt.AlignCenter)
         self.set_status(text, status)
 
@@ -63,67 +87,61 @@ class _EntryStatusBadge(QLabel):
             color, bg = p.accent, rgba(p.accent, 0.16)
         else:
             color, bg = p.text_muted, rgba(p.text, 0.07)
-        scoped(self, f"background:{bg};color:{color};border-radius:8px;padding:0 8px;")
+        scoped(self, f"background:{bg};color:{color};border-radius:7px;padding:0 7px;")
 
 
 class SlotCard(Card):
-    """一个运行槽位：任务名 / 前后台 / 状态 / 已运行时长 / 尝试次数 / 说明。"""
+    """一个运行槽位：任务名 / 类型 / 状态 / 已运行时长 / 尝试次数 / 说明 / 路径。"""
 
     def __init__(self, entry: dict, parent=None):
         super().__init__(parent, padding=0)
         self.entry = entry
-        # 高度贴合内容（约 140px）：卡片不再纵向撑满整个窗口、中间空白一大块；
-        # 多出来的高度留给下方调度日志
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.setMinimumHeight(140)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(12, 10, 12, 10)
-        body.setSpacing(8)
+        body.setContentsMargins(11, 8, 11, 8)
+        body.setSpacing(4)
+        self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.addLayout(body)
 
-        top = QHBoxLayout()
-        top.setSpacing(8)
-        self.name_lbl = ElideLabel(entry.get("name") or "未命名任务")
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        self.name_lbl = ElideLabel(str(entry.get("name") or "未命名任务"))
         fn = QFont("Microsoft YaHei UI")
-        fn.setPixelSize(14)
+        fn.setPixelSize(13)
         fn.setWeight(QFont.DemiBold)
         self.name_lbl.setFont(fn)
-        self.name_lbl.setText(entry.get("name") or "未命名任务")
-        self.name_lbl.setToolTip(entry.get("name") or "")
+        self.name_lbl.setToolTip(str(entry.get("name") or ""))
         self.name_lbl.setProperty("_fg_key", "text")
         tint(self.name_lbl, THEME.p.text)
-        top.addWidget(self.name_lbl, 1)
+        row1.addWidget(self.name_lbl, 1)
         kind = entry.get("kind") or qe.SCHED_FG
-        top.addWidget(_TagBadge(KIND_TEXT.get(kind, kind),
-                                qe.KIND_SPECIAL if kind == qe.SCHED_FG
-                                else (qe.KIND_EXCLUSIVE if kind == qe.SCHED_SOLO
-                                      else qe.KIND_NORMAL)))
-        top.addStretch(1)
+        row1.addWidget(_kind_badge(KIND_TEXT.get(kind, kind), kind))
+        self.attempt_lbl = _label("", 10, "text_muted")
+        row1.addWidget(self.attempt_lbl)
         st = entry.get("status") or "running"
         self.status_badge = _EntryStatusBadge(STATUS_TEXT.get(st, st), st)
-        top.addWidget(self.status_badge)
-        body.addLayout(top)
+        row1.addWidget(self.status_badge)
+        body.addLayout(row1)
 
-        info = QHBoxLayout()
-        info.setSpacing(10)
-        self.time_lbl = _label("已运行 00:00", 12, "text_dim")
-        info.addWidget(self.time_lbl)
-        self.attempt_lbl = _label("", 11, "text_muted")
-        info.addWidget(self.attempt_lbl)
-        info.addStretch(1)
-        body.addLayout(info)
-
-        self.detail_lbl = _label("", 11, "text_muted", wrap=True)
-        body.addWidget(self.detail_lbl)
-        body.addStretch(1)
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.time_lbl = _label("已运行 00:00", 11, "text_dim")
+        row2.addWidget(self.time_lbl)
+        self.detail_lbl = ElideLabel("")
+        fd = QFont("Microsoft YaHei UI")
+        fd.setPixelSize(11)
+        self.detail_lbl.setFont(fd)
+        self.detail_lbl.setProperty("_fg_key", "text_muted")
+        tint(self.detail_lbl, THEME.p.text_muted)
+        row2.addWidget(self.detail_lbl, 1)
+        body.addLayout(row2)
 
         path = entry.get("path") or ""
         cmd_txt = path + ((" " + entry.get("args")) if entry.get("args") else "")
         self.path_lbl = ElideLabel(cmd_txt)
         f = QFont("Consolas")
-        f.setPixelSize(11)
+        f.setPixelSize(10)
         self.path_lbl.setFont(f)
-        self.path_lbl.setText(cmd_txt)
         self.path_lbl.setToolTip(cmd_txt)
         self.path_lbl.setProperty("_fg_key", "text_dim")
         tint(self.path_lbl, THEME.p.text_dim)
@@ -139,7 +157,65 @@ class SlotCard(Card):
         el = max(0, int(elapsed_sec or entry.get("elapsed_sec") or 0))
         prefix = "已运行" if st == "running" else "用时"
         self.time_lbl.setText("%s %02d:%02d" % (prefix, el // 60, el % 60))
-        self.detail_lbl.setText(str(entry.get("detail") or ""))
+        detail = str(entry.get("detail") or "")
+        self.detail_lbl.setText(detail)
+        self.detail_lbl.setToolTip(detail)
+
+
+class _PlanRow(QFrame):
+    """待执行 / 已完成列表里的紧凑行：序号 + 类型 + 名称 + 说明 + 状态/用时。"""
+
+    def __init__(self, index: int, kind: str, name: str, detail: str = "",
+                 status_text: str = "", status_key: str = "text_muted",
+                 time_txt: str = "", parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(26)
+        p = THEME.p
+        scoped(self, f"background:{rgba(p.text, 0.045)};border-radius:7px;")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 0, 8, 0)
+        lay.setSpacing(6)
+
+        num = QLabel("%02d" % (index + 1))
+        nf = QFont("Consolas")
+        nf.setPixelSize(10)
+        num.setFont(nf)
+        num.setFixedWidth(20)
+        num.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        num.setProperty("_fg_key", "text_muted")
+        tint(num, p.text_muted)
+        lay.addWidget(num)
+
+        kk = kind or qe.SCHED_FG
+        lay.addWidget(_kind_badge(KIND_TEXT.get(kk, kk), kk))
+
+        self.name_lbl = ElideLabel(name or "未命名任务")
+        fn = QFont("Microsoft YaHei UI")
+        fn.setPixelSize(12)
+        self.name_lbl.setFont(fn)
+        self.name_lbl.setProperty("_fg_key", "text")
+        tint(self.name_lbl, p.text)
+        self.name_lbl.setToolTip(name or "")
+        self.name_lbl.setMinimumWidth(110)
+        lay.addWidget(self.name_lbl, 3)
+
+        self.detail_lbl = ElideLabel(detail or "")
+        fd = QFont("Microsoft YaHei UI")
+        fd.setPixelSize(10)
+        self.detail_lbl.setFont(fd)
+        self.detail_lbl.setProperty("_fg_key", "text_muted")
+        tint(self.detail_lbl, p.text_muted)
+        self.detail_lbl.setToolTip(detail or "")
+        lay.addWidget(self.detail_lbl, 4)
+
+        if time_txt:
+            tl = _label(time_txt, 10, "text_muted")
+            tl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lay.addWidget(tl)
+        self.status_lbl = _label(status_text or "", 10, status_key)
+        self.status_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.status_lbl.setMinimumWidth(42)
+        lay.addWidget(self.status_lbl)
 
 
 class QueueExecWindow(QWidget):
@@ -152,8 +228,8 @@ class QueueExecWindow(QWidget):
         super().__init__(parent, Qt.Window)
         self.cfg = cfg
         self.setWindowTitle("%s · 队列执行" % core.APP_NAME)
-        self.setMinimumSize(680, 460)
-        self.resize(900, 620)
+        self.setMinimumSize(700, 480)
+        self.resize(920, 640)
         self._running = False
         self._entries: list = []
         self._run_id = ""
@@ -173,67 +249,84 @@ class QueueExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(8)
 
+        # 顶栏：标题 + 状态摘要 + 显示已完成 + 停止（紧凑一行）
         head = QHBoxLayout()
-        head.setSpacing(10)
-        self.title_lbl = _label("队列执行", 15, "text", bold=True)
+        head.setSpacing(8)
+        self.title_lbl = _label("队列执行", 14, "text", bold=True)
         head.addWidget(self.title_lbl)
-        self.status_lbl = _label("", 12, "text_muted")
-        head.addWidget(self.status_lbl)
-        head.addStretch(1)
-        head.addWidget(_label("显示已完成", 11, "text_muted"))
+        self.status_lbl = _label("", 11, "text_muted")
+        head.addWidget(self.status_lbl, 1)
+        head.addWidget(_label("显示已完成", 10, "text_muted"))
         self.sw_show = ToggleSwitch(self._show_completed)
         self.sw_show.toggled.connect(self._on_show_completed)
         head.addWidget(self.sw_show)
         self.btn_stop = _btn("■ 停止", danger=True)
+        self.btn_stop.setFixedHeight(28)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         head.addWidget(self.btn_stop)
         root.addLayout(head)
 
-        # 槽位区（单任务单槽 / 双任务左右分屏）
+        # 运行槽位（单任务单槽 / 双任务左右分屏）
         self.slots_wrap = QWidget()
         self.slots_wrap.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.slots_lay = QHBoxLayout(self.slots_wrap)
         self.slots_lay.setContentsMargins(0, 0, 0, 0)
-        self.slots_lay.setSpacing(10)
+        self.slots_lay.setSpacing(8)
         root.addWidget(self.slots_wrap)
 
-        self.pending_lbl = _label("", 11, "text_muted", wrap=True)
-        # WrapLabel 默认垂直 Minimum 会被布局拉高、把文字晾在中间并留下大段空白；
-        # 固定高度后多余空间全部留给下方日志框
+        # 待执行计划（实时刷新：运行中新增/到刷新点的任务会出现在这里）
+        self.pending_lbl = _label("", 11, "text_muted", bold=True)
         self.pending_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         root.addWidget(self.pending_lbl)
+        self._pend_scroll, self._pend_holder, self._pend_lay = self._make_list(118)
+        root.addWidget(self._pend_scroll)
 
         # 已完成 / 失败列表（默认隐藏）
         self.done_holder = QWidget()
         self.done_lay = QVBoxLayout(self.done_holder)
         self.done_lay.setContentsMargins(0, 0, 0, 0)
-        self.done_lay.setSpacing(4)
+        self.done_lay.setSpacing(3)
         self.done_scroll = QScrollArea()
         self.done_scroll.setWidgetResizable(True)
         self.done_scroll.setFrameShape(QFrame.NoFrame)
         self.done_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.done_scroll.setWidget(self.done_holder)
-        self.done_scroll.setMaximumHeight(160)
+        self.done_scroll.setFixedHeight(118)
         self.done_scroll.setVisible(False)
         root.addWidget(self.done_scroll)
 
-        root.addWidget(_label("调度日志（不采集任务 stdout/stderr）", 11, "text_muted"))
+        # 调度日志
+        self.log_caption = _label("调度日志（不采集任务 stdout/stderr）", 10, "text_muted")
+        root.addWidget(self.log_caption)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(500)
-        self.log_box.setFixedHeight(150)
         f = QFont("Consolas")
         f.setPixelSize(11)
         self.log_box.setFont(f)
         p = THEME.p
         self.log_box.setStyleSheet(
             f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
         root.addWidget(self.log_box, 1)
+
+    def _make_list(self, height: int):
+        holder = QWidget()
+        lay = QVBoxLayout(holder)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(3)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(holder)
+        sc.setFixedHeight(height)
+        sc.setVisible(False)
+        return sc, holder, lay
 
     # ---------- 对外 ----------
     def begin_run(self, entries, run_id: str = "", trigger: str = "") -> None:
@@ -254,6 +347,13 @@ class QueueExecWindow(QWidget):
                            ev.get("trigger") or "")
         elif kind == "log":
             self.append_log(ev.get("line") or "")
+        elif kind == "plan":
+            # 运行中加入任务（v1.10.24）：整份执行列表更新
+            ents = ev.get("entries") or []
+            if ents:
+                self._entries = [dict(e) for e in ents]
+                self._rebuild()
+                self._update_summary_status()
         elif kind == "entry":
             e = ev.get("entry") or {}
             iid = e.get("item_id")
@@ -328,17 +428,18 @@ class QueueExecWindow(QWidget):
         p = THEME.p
         self.btn_stop.setStyleSheet(
             f"QPushButton{{background:{rgba(p.danger,0.14)};color:{p.danger};border:none;"
-            f"border-radius:8px;padding:0 14px;}}"
+            f"border-radius:7px;padding:0 11px;}}"
             f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
         self.sw_show.update()
         self.log_box.setStyleSheet(
             f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:10px;color:{p.text_dim};padding:8px;}}")
+            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
         self._rebuild()
         self._update_summary_status()
 
     # ---------- 内部刷新 ----------
-    def _clear(self, lay) -> None:
+    @staticmethod
+    def _clear(lay) -> None:
         while lay.count():
             item = lay.takeAt(0)
             w = item.widget()
@@ -349,6 +450,13 @@ class QueueExecWindow(QWidget):
                 w.deleteLater()
 
     def _rebuild(self) -> None:
+        self._rebuild_slots()
+        self._rebuild_pending()
+        self._rebuild_done()
+        self.btn_stop.setVisible(self._running)
+        self.btn_stop.setEnabled(self._running)
+
+    def _rebuild_slots(self) -> None:
         self._clear(self.slots_lay)
         self._slot_cards = {}
         running = [e for e in self._entries if e.get("status") == "running"]
@@ -359,48 +467,70 @@ class QueueExecWindow(QWidget):
         if not running:
             if not self._entries:
                 ph = _label("没有可执行任务" if not self._running else "等待开始…",
-                            13, "text_muted")
+                            12, "text_muted")
             elif self._running:
-                ph = _label("等待启动下一个任务…", 13, "text_muted")
+                ph = _label("等待启动下一个任务…", 12, "text_muted")
             else:
                 n_done = sum(1 for e in self._entries if e.get("status") == "done")
                 n_bad = sum(1 for e in self._entries
                             if e.get("status") in ("failed", "timeout"))
                 ph = _label("队列已结束：完成 %d，失败/超时 %d，共 %d 项"
-                            % (n_done, n_bad, len(self._entries)), 13, "text_dim")
+                            % (n_done, n_bad, len(self._entries)), 12, "text_dim")
             self.slots_lay.addWidget(ph, 1, Qt.AlignCenter)
 
-        pend = [e.get("name") or "?" for e in self._entries if e.get("status") == "pending"]
-        self.pending_lbl.setText(
-            ("等待中（%d）：%s" % (len(pend), "、".join(pend))) if pend else "")
-        self.pending_lbl.setVisible(bool(pend))
-
-        self._rebuild_done()
-        self.btn_stop.setVisible(self._running)
-        self.btn_stop.setEnabled(self._running)
+    def _rebuild_pending(self) -> None:
+        self._clear(self._pend_lay)
+        pending = [(i, e) for i, e in enumerate(self._entries)
+                   if e.get("status") == "pending"]
+        self.pending_lbl.setText("待执行（%d）" % len(pending) if pending else "")
+        self.pending_lbl.setVisible(bool(pending))
+        self._pend_scroll.setVisible(bool(pending))
+        if not pending:
+            return
+        now = time.time()
+        for i, e in pending:
+            kind = e.get("kind") or qe.SCHED_FG
+            try:
+                ra = float(e.get("retry_after") or 0)
+            except (TypeError, ValueError):
+                ra = 0.0
+            if ra and ra > now:
+                status_txt = "重跑等待"
+                left = int(ra - now)
+                detail = ("%s 秒后重跑" % left) + (
+                    (" · " + str(e.get("detail") or "")) if e.get("detail") else "")
+            else:
+                status_txt = "等待中"
+                detail = str(e.get("detail") or "")
+                if e.get("extra_retry") and detail:
+                    detail = "补跑一次 · " + detail
+            self._pend_lay.addWidget(_PlanRow(
+                i, kind, str(e.get("name") or "未命名任务"), detail,
+                status_txt, "text_muted"))
+        self._pend_lay.addStretch(1)
 
     def _rebuild_done(self) -> None:
         self._clear(self.done_lay)
-        finished = [e for e in self._entries
+        finished = [(i, e) for i, e in enumerate(self._entries)
                     if e.get("status") in ("done", "failed", "timeout", "skipped")]
         show = bool(self._show_completed) and bool(finished)
         self.done_scroll.setVisible(show)
         if not show:
             return
-        for e in finished:
-            st = e.get("status") or "pending"
-            row = QWidget()
-            rl = QHBoxLayout(row)
-            rl.setContentsMargins(8, 4, 8, 4)
-            rl.setSpacing(8)
-            rl.addWidget(_EntryStatusBadge(STATUS_TEXT.get(st, st), st))
-            rl.addWidget(_label(e.get("name") or "未命名任务", 12, "text"))
-            kind = e.get("kind") or qe.SCHED_FG
-            rl.addWidget(_label(KIND_TEXT.get(kind, kind), 10, "text_muted"))
+        for i, e in finished:
+            st = str(e.get("status") or "pending")
             el = int(e.get("elapsed_sec") or 0)
-            rl.addWidget(_label("用时 %02d:%02d" % (el // 60, el % 60), 11, "text_muted"))
-            rl.addWidget(_label(str(e.get("detail") or ""), 11, "text_muted"), 1)
-            self.done_lay.addWidget(row)
+            try:
+                att = int(e.get("attempt") or 0)
+            except (TypeError, ValueError):
+                att = 0
+            detail = str(e.get("detail") or "")
+            if att > 1:
+                detail = (("尝试 %d 次 · " % att) + detail) if detail else ("尝试 %d 次" % att)
+            self.done_lay.addWidget(_PlanRow(
+                i, e.get("kind") or qe.SCHED_FG, str(e.get("name") or "未命名任务"),
+                detail, STATUS_TEXT.get(st, st), _STATUS_KEY.get(st, "text_muted"),
+                time_txt="用时 %02d:%02d" % (el // 60, el % 60)))
         self.done_lay.addStretch(1)
 
     def _update_summary_status(self, done: bool = False) -> None:

@@ -999,6 +999,18 @@ class GlobalSettingsDialog(ThemedDialog):
         srow.addStretch(1)
         self.body.addLayout(srow)
 
+        qrow = QHBoxLayout()
+        qrow.setSpacing(10)
+        self.sw_quit_after = ToggleSwitch(bool(s.get("quit_after_run", True)))
+        qrow.addWidget(self.sw_quit_after)
+        qrow.addWidget(_label("队列执行结束后自动退出程序", 12))
+        qrow.addStretch(1)
+        self.body.addLayout(qrow)
+        self.body.addWidget(_label(
+            "运行中可继续新增/启用/修改任务：新可执行的任务会立即加入当前轮次；"
+            "刷新时间到点的任务每 30 秒自动重估并入队。",
+            10, "text_muted", wrap=True))
+
         self.lbl_err = _label("", 11, "danger", wrap=True)
         self.body.addWidget(self.lbl_err)
         self.add_footer()
@@ -1018,6 +1030,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["concurrency"] = int(self.spin_conc.value())
         s["finish_mode"] = self.combo_finish_mode.value()
         s["show_completed"] = bool(self.sw_show.isChecked())
+        s["quit_after_run"] = bool(self.sw_quit_after.isChecked())
         super().accept()
 
 
@@ -1272,12 +1285,14 @@ class QueuePage(QWidget):
         self.btn_run.setEnabled(has_items)
         self.btn_stop.setVisible(self._running)
         self.btn_preview.setEnabled(not self._running)
-        for b in (self.btn_add, self.btn_tags, self.btn_settings,
-                  self.btn_import_prog):
-            b.setEnabled(not self._running)
-        self.combo_filter.setEnabled(not self._running)
+        self.btn_settings.setEnabled(not self._running)
+        # v1.10.24：运行中仍可编辑队列（新增/启用/修改任务会热加入当前轮次），
+        # 只有预览与全局设置这类影响规划/调度的入口运行中禁用
+        for b in (self.btn_add, self.btn_tags, self.btn_import_prog):
+            b.setEnabled(True)
+        self.combo_filter.setEnabled(True)
         for c in self._cards:
-            c.setEnabled(not self._running)
+            c.setEnabled(True)
 
     def save(self) -> None:
         core.save_config(self.cfg)

@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.23"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.24"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -728,3 +728,12 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **侧栏与队列页**：`app.py` 初始化改为 `_set_methods_expanded(True)` / `_set_auto_expanded(True)`；`_on_nav` 在组外点一级项直接进入上次子页，组内点一级项收起/展开，收起且仍在该组子页时一级项保持高亮（`_highlight_collapsed_group`）。`queue_page.QueueItemCard` 编辑按钮修回 `GLYPH["edit"]`。
 - **逻辑核查修复**：`queue_engine.build_execution_plan` 的日志检查补跑资格（`extra_retry_date`）改为通过标签筛选后才落盘消耗（旧实现按其它标签筛选跑一轮会提前用掉当天补跑资格）；`core.migrate_check_rules_v11022` 关键字/范围/名称说明分开判断，仅升级旧默认值，不覆盖自定义名称/说明/范围；`_auto_notify` / `_auto_notify_queue_summary` 对 `fatal` 异常补「运行异常」详情行。
 - **验证**：`_test/verify_dc_v19123.py` 60 项全过；`verify_dc_v19101.py`（40 项）适配新通知实现与 daily/custom 来源、`verify_dc_v19107.py`（72 项）适配侧栏默认展开；全套 27 套回归通过。
+
+## v1.10.24 补记：结束后自动退出 + 运行中热加入 + 执行窗口重做 + 多开设备定位修正
+
+- **结束后自动退出**：`queue_engine.DEFAULT_SETTINGS` 新增 `quit_after_run=True`（`sanitize_queue` 白名单同步）；`queue_page.GlobalSettingsDialog` 新增「队列执行结束后自动退出程序」开关（`sw_quit_after`）。`app.MainWindow._on_queue_done` 在非 CLI 序列、非 `cli` 触发、未在退出流程中且开关开启时，经 `_after_auto_notify_drain`（等待钉钉通知排空，最长 8 秒）后延迟 300ms 调 `quit_app()`；新增 `_queue_quit_after_run(status)` 集中判断条件。CLI `--run-queue` / `--quit-after` 原有流程不变。
+- **进程树清理加固**：`queue_engine.KILL_WAIT_SECONDS=2.5`、`QueueRunner._wait_tree_gone(tree, timeout)` 轮询 `_process_snapshot()` 直到 PID 从系统进程表消失；`_close_task_script` 无论主进程是否存活都按 `_pids_with_descendants` 展开后代（父退出后子进程的 ppid 仍可关联），先 `taskkill /T /F` 杀主进程再补杀后代，等待后仍有残留（主进程或后代）再补杀一轮，两轮后仍在才写 WARN。
+- **运行中热加入**：`build_execution_plan(..., exclude_ids=None)` 跳过已入列任务（在补跑资格消耗之前跳过，不消耗 `extra_retry_date`）。`QueueRunner` 新增 `_inbox` / `_inbox_lock` / `_finished`：`add_entries(entries)` 线程安全投递，结束后返回 False；主循环每拍 `_drain_inbox()` 合并去重（按 `item_id`）后入 `entries`/`pending` 并写 `last_run`、发 `kind="plan"` 事件（`entries` + `added`），空档判定前再收一次避免漏掉恰好在结束时到达的任务。`app.QueueWorker` 构造时即建 `runner`，`run()` 只重绑 `_emit`，暴露 `add_entries()`。`MainWindow` 新增 `_queue_tag_filter` / `_queue_known_ids` / `_queue_replan_timer`（30s）与 `_start_queue_watch` / `_stop_queue_watch` / `_hot_add_from_plan()`：运行中 `_on_queue_cfg_changed` 立即重估并热加入，定时器每 30 秒按刷新时间重估；`_on_queue_event` 处理 `plan` 事件（刷新执行窗口、通知序号与总数、队列页状态提示）。`QueuePage._sync_buttons` 运行中放开新增/标签/导入/筛选与卡片操作，仅禁用预览与全局设置。
+- **执行窗口重做**：`queue_window.py` 重写为紧凑风格（顶栏一行标题/状态/「显示已完成」/停止；`SlotCard` 收紧为 3 行信息；新增 `_kind_badge`、`_PlanRow`、`_EntryRow`；`begin_run(entries, run_id, trigger)` / `apply_event` 支持 `plan`/`entry`/`run_start`/`run_done`/`log`，待执行列表实时重建与空占位切换）；`chain_window.py` 重写为紧凑风格（`_StepRow` 28px 高带序号，当前步骤整行强调底色，`_steps_panel` 圆角面板 + 滚动，`begin_run(chain)` / `apply_event` / `append_log` / `run_done`；保留 `title_lbl` 等旧属性供测试引用）。
+- **多开设备定位**：`automation._mumu_index_of_instance` 优先级改为 `AdbDevice.Config` 的 `extras.mumu.index` → `EmulatorConfig` 的 `-v N` → `AdbSerial` 端口（`16384 + 32×N`，整除时）→ `EmulatorMultiInstanceNumber` 兜底；`_mumu_manager_of_instance` 候选顺序改为 `AdbDevice.Config` 的 `mumu.path`（`nx_main` / `shell` / 根目录）→ `AdbDevice.AdbPath` 同目录 → 顶层 `AdbPath` 同目录 → `SoftwarePath` 目录（含 `shell` / `nx_main`），兼容 MuMu v4 与 v5。
+- **验证**：`_test/verify_dc_v19124.py` 43 项全过；适配 `v190_queue_page`、`v190_queue_window`、`v191`、`v19101`、`v19107`、`v19108`、`v19117`、`v19119`、`v19120` 等既有断言（执行窗口新结构、默认退出开关、全量热加入字段等）；全套回归通过。
