@@ -1620,9 +1620,10 @@ class DashboardView(QWidget):
                 h.addWidget(b)
 
             if it.has_error:
-                flag = "、".join(sorted(it.error_flags)) or "异常"
-                short = flag if len(flag) <= 14 else flag[:13] + "…"
-                add_badge(short, p.danger, flag)
+                # v1.10.33：on_error / screencap 拆成各自独立标签
+                flags = sorted(it.error_flags) or ["异常"]
+                for f in flags:
+                    add_badge(f, p.danger, core.TARGET_DESC_MAP.get(f, f))
             if core.effective_failed(self._cfg, it):
                 add_badge("未完成", p.warning,
                           "手动设置，次日 0 点自动失效" if manual == "failed" else "")
@@ -3124,6 +3125,16 @@ class SettingsPage(QWidget):
                   "状态文件保留，重新开启可接着算",
                   self.streak_toggle)
 
+        # v1.10.33：on_error / screencap 提示范围（全部提示 / 仅当天产生的）
+        self.err_scope_seg = self._segmented(
+            list(core.ERROR_ALERT_SCOPES), core.error_alert_scope(self.cfg),
+            self._save_check)
+        self.err_scope_row = self._row(
+            lay, "warning", "异常提示范围",
+            "on_error / screencap 的提示口径：仅当天产生的 = 只提示创建时间在今天的异常"
+            "（历史遗留不提示、不挂徽章、不清零无错天数）；全部提示 = 扫描到的都提示",
+            self.err_scope_seg)
+
         # on_error 检查的总开关已搬到「游戏」列表页顶部，可按游戏单独再关：
         # 见 GameListView.onerror_all 与 GameRow.onerror_toggle。
 
@@ -3176,6 +3187,7 @@ class SettingsPage(QWidget):
         self.streak_toggle.blockSignals(True)
         self.streak_toggle.setChecked(core.streak_check_enabled(self.cfg))
         self.streak_toggle.blockSignals(False)
+        self.err_scope_seg.set_value(core.error_alert_scope(self.cfg))
         self.miss_toggle.blockSignals(True)
         self.miss_toggle.setChecked(core.prune_missing_program(self.cfg))
         self.miss_toggle.blockSignals(False)
@@ -3191,6 +3203,8 @@ class SettingsPage(QWidget):
         ck = self.cfg.setdefault("check", {})
         ck["streak_check"] = self.streak_toggle.isChecked()
         ck["prune_missing_program"] = self.miss_toggle.isChecked()
+        if hasattr(self, "err_scope_seg"):
+            core.set_error_alert_scope(self.cfg, self.err_scope_seg.value())
         self.config_changed.emit()
 
     def _commit_cache(self) -> None:

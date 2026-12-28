@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.32"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.33"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -824,3 +824,10 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **CLI 等待刷新点统一（queue_engine.py / app.py）**：`refresh_wait_candidates` 新增 `only_ids`、`include_future_days`；`_begin_queue_wait` 新增 `only_ids`、`manual`、`force` 并保存 `_queue_wait_force`；`_queue_resume_from_wait` / `_queue_wait_replan` 继承 `_queue_only_ids` 与 `_queue_wait_manual`；`_begin_queue_round` 未显式传 `only_ids` 时继承 `_queue_only_ids`；`_advance_cli_sequence` run_queue 分支在 `entries=[]` 且存在等待项时进入 `_begin_queue_wait`（而非 `begin_run([])` 立即结束），保留后续 CLI 步骤与 `--quit-after`；等待态已有 `_on_force_pause_tick` → `_trigger_force_pause` → `_finalize_queue_session("stopped")` 链路，不会提前回执。
 - **`--force-queue` 启动参数（app.py）**：`parse_cli` 新增 `force_queue`（仅可与 `--run-queue` 联用），payload 传递；CLI 强制等待模式传 `include_future_days=True` 与 `force=True`，允许跨日刷新点，实际生命周期上限为全局设置 `force_pause_rules`（07:20 reboot），不新增独立超时数值。计划任务建议 `--run-queue --force-queue --check --quit-after`。
 - **验证**：新增 `_test/verify_dc_v19132.py` 覆盖刷新时间清单、01:00:30 周期边界、only_ids 过滤、CLI 空计划等待、强制暂停与退出保护、`--force-queue` 解析与跨日等待。
+
+## v1.10.33 补记：异常提示范围（全部/仅当天）+ 独立异常标签 + 队列轮次间续等与晚刷新口径
+
+- **异常提示范围（core.py / pages.py）**：`ERROR_ALERT_SCOPES = (("all","全部提示"),("today","仅当天产生的"))`、`DEFAULT_ERROR_ALERT_SCOPE = "today"`、`error_alert_scope(cfg)` / `set_error_alert_scope(cfg, scope)`，`check.error_alert_scope` 写入 `load_config` 默认值；`day_start_ts(now)`、`_created_ts(path)`（Windows 优先 `st_birthtime`，否则 `st_ctime` = 创建时间）、`path_created_since(path, since_ts)`（目录本身或目录内任一文件/子目录创建时间 >= 阈值，`_path_created_since` 兼容别名）。`Engine.scan_errors` 在 `today` 模式下按创建时间过滤命中的 `on_error`/`screencap` 目录，过滤后的结果统一驱动通知、徽章、无错天数清零与结束前检查。设置页「检查参数」新增「异常提示范围」分段控件（`err_scope_seg`），`_save_check` / `refresh_check` 读写。
+- **独立异常标签（widgets.py / pages.py）**：`GameRow` 用 `error_box` + `error_badges`（按标签名各自一个 `Badge`）替代单个 `error_badge`，不再合并成「on_error、screencap」一个标签；总览摘要对每个 `error_flags` 分别 `add_badge`。
+- **队列轮次间续等刷新点（app.py / queue_engine.py）**：`next_force_pause_ts(settings, now)` 求下一次定时强制暂停时间；`refresh_wait_candidates` 过滤 `next_ts >= 下一次强制暂停` 的等待项（`--force-queue` 同样遵守）；新增 `_queue_continue_or_finalize(status)`：一轮结束且结束前检查/自动重跑完成后，仍有早于强制暂停的刷新点则进入等待（`_queue_wait_after_status` 记录原轮次状态），否则收尾；`_end_queue_wait` 支持 `finalize_status`，继续等待态被用户停止/无可等待任务时按原状态或 stopped 正常收尾；`_begin_queue_round` / `_begin_queue_wait` 重置继续等待标记。晚于/等于强制暂停的刷新点不等待，按「前一天周期」由下一轮队列以未完成日志纳入执行（如 07:20 强制暂停下的 08:00 众神派对在次日 01:00 执行）。
+- **验证**：新增 `_test/verify_dc_v19133.py`（44 项）覆盖范围过滤/创建时间/独立标签/边界等待/轮次间续等/前一日周期口径；`verify_dc_v19131.py` 的 FakeWin 补绑定 `_queue_continue_or_finalize`；全套 33 套回归通过。

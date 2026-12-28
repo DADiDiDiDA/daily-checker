@@ -221,6 +221,37 @@ def pause_fire_key(now: float, rule: dict) -> str:
     return "%s|%s|%s" % (day, rule.get("time") or "", rule.get("action") or "")
 
 
+def next_force_pause_ts(settings: dict, now: Optional[float] = None) -> Optional[float]:
+    """下一次定时强制暂停的时间戳（今天尚未到点，已过则按明天）；无有效规则返回 None。
+
+    v1.10.33：刷新点晚于这个时刻的任务等不到（到点队列就被暂停/重启），
+    不进入等待列表，按「前一天周期」在下一轮队列执行。
+    """
+    now = time.time() if now is None else float(now)
+    lt = time.localtime(now)
+    best: Optional[float] = None
+    for r in (settings or {}).get("force_pause_rules") or []:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("action") or "") not in PAUSE_ACTION_TEXT:
+            continue
+        t = str(r.get("time") or "").strip()
+        if len(t) != 5 or t[2] != ":":
+            continue
+        try:
+            hh, mm = int(t[:2]), int(t[3:])
+        except ValueError:
+            continue
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            continue
+        ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
+        if ts <= now:
+            ts += 86400
+        if best is None or ts < best:
+            best = ts
+    return best
+
+
 # ==================== 配置清洗 ====================
 
 def _infer_item_type(path: str) -> str:
@@ -1380,6 +1411,8 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
     默认只统计今天尚未到达的刷新点（今天 hh:mm）；下一次刷新在明天的（今天已跑完）
     不算，避免把队列挂到第二天。include_future_days=True 时允许跨日刷新点
     （--force-queue 强制等待模式用；实际由 07:20 定时强制暂停截断）。
+    v1.10.33：刷新点不早于「下一次定时强制暂停」的任务不进入等待（等不到，
+    按前一天周期由下一轮队列执行；例如 07:20 强制暂停下的 08:00 刷新任务）。
 
     返回 [{item_id, name, kind, refresh_time, next_ts}]，按 next_ts 升序（同时间
     保持任务顺序）。
@@ -1388,6 +1421,7 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
     st = load_queue_state()
     now = time.time() if now is None else now
     settings = q["settings"]
+    pause_ts = next_force_pause_ts(settings, now)
     want = [t for t in (tag_ids or []) if isinstance(t, str) and t]
     only = {str(x) for x in (only_ids or []) if str(x or "").strip()}
     checks = check_states or {}
@@ -1439,6 +1473,8 @@ def refresh_wait_candidates(cfg: dict, now: Optional[float] = None,
                     or reason.startswith("本周期已执行过")):
                 continue        # 停用/无路径之外的其他不可执行原因不等待
         nxt = next_refresh_point(now, rt)
+        if pause_ts is not None and nxt >= pause_ts:
+            continue        # 刷新点到点前就会被定时强制暂停，等不到 → 不等待
         if not include_future_days and time.strftime("%Y-%m-%d", time.localtime(nxt)) != today:
             continue        # 今天的刷新点已过（下一次是明天）→ 不等待
         check_failed = _check_failed_for(checks, it, prog_name, prog)

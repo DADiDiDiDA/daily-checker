@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.32"
+APP_VERSION = "1.10.33"
 
 # ==================== 监控配置 ====================
 
@@ -1149,6 +1149,8 @@ def load_config() -> dict:
                   "custom_games": [],
                   "default_method": DEFAULT_METHOD,
                   "error_check": True,
+                  # 异常提示范围：all=全部提示 / today=仅当天执行产生的（v1.10.33）
+                  "error_alert_scope": DEFAULT_ERROR_ALERT_SCOPE,
                   # 按游戏单独开关 onerror 检查：游戏名 → 是否检查（缺省 = 检查）。
                   # 与总开关 error_check 是「与」关系：任一关掉就不扫该游戏。
                   "error_check_map": {},
@@ -2283,6 +2285,73 @@ def error_check_enabled(cfg: dict) -> bool:
     return bool((cfg.get("check") or {}).get("error_check", True))
 
 
+# v1.10.33：异常提示范围（on_error / screencap）
+#   all   = 扫描到的异常文件夹全部提示（含历史遗留，旧行为）
+#   today = 只提示「当天执行产生的」——异常目录或其内文件创建时间在当天
+ERROR_ALERT_SCOPES = (
+    ("all", "全部提示"),
+    ("today", "仅当天产生的"),
+)
+DEFAULT_ERROR_ALERT_SCOPE = "today"
+
+
+def error_alert_scope(cfg: dict) -> str:
+    """异常提示范围：all / today（缺省 today：只看当天执行产生的异常）。"""
+    raw = (cfg.get("check") or {}).get("error_alert_scope")
+    v = str(raw or "").strip().lower()
+    return v if v in ("all", "today") else DEFAULT_ERROR_ALERT_SCOPE
+
+
+def set_error_alert_scope(cfg: dict, scope: str) -> str:
+    v = str(scope or "").strip().lower()
+    if v not in ("all", "today"):
+        v = DEFAULT_ERROR_ALERT_SCOPE
+    cfg.setdefault("check", {})["error_alert_scope"] = v
+    return v
+
+
+def day_start_ts(now: Optional[float] = None) -> float:
+    """当天 00:00:00 的时间戳（本地时区）。"""
+    t = time.time() if now is None else float(now)
+    lt = time.localtime(t)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def _created_ts(path: str) -> float:
+    """文件/目录创建时间（Windows 上 st_ctime 即创建时间；有 st_birthtime 时优先）。"""
+    st = os.stat(path)
+    bt = getattr(st, "st_birthtime", None)
+    return float(bt if bt is not None else st.st_ctime)
+
+
+def path_created_since(path: str, since_ts: float) -> bool:
+    """路径本身、或目录内任一文件/子目录的创建时间是否 >= since_ts。"""
+    try:
+        if _created_ts(path) >= since_ts:
+            return True
+    except OSError:
+        return False
+    if os.path.isdir(path):
+        for dirpath, dirnames, filenames in os.walk(path):
+            for name in dirnames:
+                try:
+                    if _created_ts(os.path.join(dirpath, name)) >= since_ts:
+                        return True
+                except OSError:
+                    pass
+            for name in filenames:
+                try:
+                    if _created_ts(os.path.join(dirpath, name)) >= since_ts:
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def _path_created_since(path: str, since_ts: float) -> bool:
+    return path_created_since(path, since_ts)
+
+
 def game_error_check_enabled(cfg: dict, name: str) -> bool:
     """某款游戏是否启用 onerror 检查：总开关 AND 该游戏的单独开关。
 
@@ -3190,6 +3259,8 @@ class Engine:
         excludes = get_scan_excludes(self.cfg)
         roots = [d for d in get_scan_dirs(self.cfg) if os.path.isdir(d)]
         depth = get_scan_depth(self.cfg)
+        scope = error_alert_scope(self.cfg)
+        day_start = day_start_ts(self._check_date if self._check_date > 0 else time.time())
         for root in roots:
             if self.cancel.is_set():
                 break
@@ -3207,6 +3278,13 @@ class Engine:
                 hits = [d for d in dirnames if d in target_set]
                 if not hits:
                     continue
+                # v1.10.33：「仅当天产生的」只保留创建时间落在今天的异常目录
+                # （历史遗留目录不再提示、不挂徽章、不清零无错天数）
+                if scope == "today":
+                    hits = [d for d in hits
+                            if _path_created_since(os.path.join(dirpath, d), day_start)]
+                    if not hits:
+                        continue
                 display = self._resolve_game_name(
                     dirpath, folder_map, by_name, scan_roots=roots,
                     excludes=excludes)

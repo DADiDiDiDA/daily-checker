@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsOpacityEffect, QHB
 import core
 
 from backdrop import BACKDROP, paint_glass
-from theme import (GLYPH, THEME, badge_fg, card_color, glyph_font, qc, rgba, scoped, tint)
+from theme import (GLYPH, THEME, badge_fg, card_color, flat, glyph_font, qc, rgba, scoped, tint)
 
 
 class _MenuAction(QObject):
@@ -938,8 +938,14 @@ class GameRow(QFrame):
         title_row.addWidget(self.status_badge)
         self.streak_badge = Badge("")
         title_row.addWidget(self.streak_badge)
-        self.error_badge = Badge("")
-        title_row.addWidget(self.error_badge)
+        # v1.10.33：on_error / screencap 各用一个独立徽章，不再合并成一个标签
+        self.error_box = QWidget()
+        flat(self.error_box)
+        self.error_lay = QHBoxLayout(self.error_box)
+        self.error_lay.setContentsMargins(0, 0, 0, 0)
+        self.error_lay.setSpacing(6)
+        self.error_badges: dict = {}
+        title_row.addWidget(self.error_box)
         self.susp_badge = Badge("")
         title_row.addWidget(self.susp_badge)
         title_row.addStretch(1)
@@ -1046,12 +1052,21 @@ class GameRow(QFrame):
         else:
             self.streak_badge.setText("")
 
-        # 异常标签：直接显示检测到的文件夹名（on_error / screencap 等）
-        if it.error_flags:
-            self.error_badge.setText("、".join(sorted(it.error_flags)))
-            self.error_badge.set_color("danger")
-        else:
-            self.error_badge.setText("")
+        # 异常标签：on_error / screencap 分开显示，各自一个徽章
+        flags = sorted(getattr(it, "error_flags", set()) or ())
+        for b in list(self.error_badges.values()):
+            self.error_lay.removeWidget(b)
+            b.setText("")
+        for f in flags:
+            b = self.error_badges.get(f)
+            if b is None:
+                b = Badge("", "danger")
+                self.error_badges[f] = b
+            b.setText(f)
+            b.set_color("danger")
+            b.setToolTip(core.TARGET_DESC_MAP.get(f, f))
+            self.error_lay.addWidget(b)
+        self.error_box.setVisible(bool(flags))
 
         # 存疑
         if it.suspicious:
