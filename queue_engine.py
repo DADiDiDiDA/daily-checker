@@ -22,6 +22,7 @@ import math
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -1943,7 +1944,24 @@ def _is_emulator_proc_name(name: str) -> bool:
             "aow_exe", "emulator", "leidian", "xiaoyao"))
 
 
-_MUMU_STATE_TTL = 2.0        # 多开设备状态查询节流（秒，v1.10.28）
+_MUMU_STATE_TTL = 2.0        # 设备就绪状态查询节流（秒）
+MUMU_ADB_PORT_BASE = 16384    # MuMu 多开 adb 端口：16384 + 32 × 多开号（v1.10.31）
+MUMU_ADB_PORT_STEP = 32
+EMU_START_WAIT_MAX = 120.0    # 模拟器后台冷启动串行等待上限（秒）
+
+
+def _emu_port_open(index: int, timeout: float = 0.25) -> bool:
+    """探测 MuMu 指定多开号的 adb 端口是否已监听（v1.10.31）。
+
+    用轻量 TCP 连接代替反复起 MuMuManager 子进程：后台任务运行/启动期间每 2 秒
+    起一次 `MuMuManager info` 会与 MFAAvalonia 自己启动模拟器时的 MuMuManager
+    调用并发冲突（实测双开冷启动时 MuMuManager version 卡死，模拟器起不来）。"""
+    port = MUMU_ADB_PORT_BASE + MUMU_ADB_PORT_STEP * int(index)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _emu_target_of_entry(entry: dict):
@@ -1967,21 +1985,22 @@ def _emu_target_of_entry(entry: dict):
 
 
 def _emu_device_flags(target) -> Tuple[Optional[bool], Optional[bool]]:
-    """返回 (设备是否在运行, 设备是否已就绪启动安卓)；读不到 -> (None, None)。"""
+    """返回 (设备是否在运行, 设备是否已就绪)；读不到 -> (None, None)。
+
+    v1.10.31：改为探测该多开号的 adb 端口（16384 + 32 × index），不再每次调用
+    MuMuManager.exe info——避免与 MFAAvalonia 启动模拟器时的 MuMuManager 调用并发冲突。
+    """
     if not target:
         return None, None
     try:
-        import automation as _auto
-        st = _auto.mumu_device_state(target[0], target[1])
+        idx = int(target[1])
+    except (TypeError, ValueError, IndexError):
+        return None, None
+    try:
+        ok = bool(_emu_port_open(idx))
+        return ok, ok
     except Exception:
         return None, None
-    if not isinstance(st, dict):
-        return None, None
-    p = st.get("is_process_started")
-    a = st.get("is_android_started")
-    started = (bool(p) or bool(a)) if (p is not None or a is not None) else None
-    ready = bool(a) if a is not None else (bool(p) if p is not None else None)
-    return started, ready
 
 
 def kill_game_names(names) -> list:
@@ -2539,6 +2558,8 @@ class QueueRunner:
                 continue
             # 3) 前台已全部处理完：后台按设备/游戏判定并发（同设备串行，不同设备并发）
             if has_bg and not has_fg and not fg_running:
+                if self._emu_startup_busy(now):
+                    break      # 已有模拟器后台在冷启动：等它设备就绪再起下一个（v1.10.31）
                 running_games = {entry_game_key(s["entry"])
                                  for s in self.running.values()
                                  if s["entry"].get("kind") == SCHED_BG}
@@ -2552,6 +2573,24 @@ class QueueRunner:
                 self._start(hit, now)
                 continue
             break
+
+    def _emu_startup_busy(self, now: float) -> bool:
+        """是否已有模拟器后台任务正在冷启动（设备 adb 端口尚未打开，v1.10.31）。
+
+        多个 MuMu 多开同时冷启动时，MFAAvalonia 各自调用 MuMuManager 容易并发冲突
+        （实测双开冷启动时 MuMuManager version 卡死 → 设备起不来）；改为同一时刻
+        只让一个模拟器后台进入冷启动，等它的设备端口打开后再起下一个。超过
+        EMU_START_WAIT_MAX 秒仍未就绪则不再阻塞其它后台（避免死等）。"""
+        for s in self.running.values():
+            e = s.get("entry") or {}
+            if e.get("kind") != SCHED_BG or not s.get("emu_target"):
+                continue
+            if now - float(s.get("started_at") or 0) >= EMU_START_WAIT_MAX:
+                continue
+            if self._slot_game_running(s, now):
+                continue
+            return True
+        return False
 
     def _arm_gate_ready(self, bg_entry: dict, now: float) -> None:
         """记录前台门控要等的后台游戏进程（v1.10.17）。
