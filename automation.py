@@ -522,9 +522,10 @@ def sync_program_from_queue(cfg: dict, name: str, path: str, args: str,
 def infer_refresh_times(cfg: dict) -> dict[str, str]:
     """从脚本链推断各程序的每日刷新时刻（v1.10.12）。
 
-    规则：链里「等到每天 HH:MM」等待步骤之后的程序步骤，其每日刷新点即该
-    时刻（游戏日常过了刷新点才算新一天）；步骤名含「周期」或「更新」的除外，
-    链中未出现在等待步骤之后的程序不推断。同名程序取先出现的链。
+    规则：先以 core.DAILY_REFRESH_TIMES（联网核实的常见二游官方日常刷新时间）
+    为默认表；链里「等到每天 HH:MM」等待步骤之后的程序步骤只补充表外程序，
+    避免脚本链里的等待时刻覆盖官方刷新点；步骤名含「周期」或「更新」的除外，
+    同名程序取先出现的链。
     返回 {程序名: "HH:MM"}。
     """
     progs = get_programs(cfg)
@@ -533,7 +534,7 @@ def infer_refresh_times(cfg: dict) -> dict[str, str]:
         low = str(p.get("path") or "").strip().lower()
         if low:
             by_path.setdefault(os.path.normcase(low), p["name"])
-    out: dict[str, str] = {}
+    out: dict[str, str] = dict(core.DAILY_REFRESH_TIMES)
     for c in automation_cfg(cfg).get("chains") or []:
         if not isinstance(c, dict):
             continue

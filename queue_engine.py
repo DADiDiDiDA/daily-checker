@@ -1004,10 +1004,15 @@ def remove_item_state(item_id: str) -> None:
 # ==================== 可执行判定 ====================
 
 def item_refresh_time(item: dict, settings: dict) -> str:
-    """单程序覆盖优先，全局默认兜底。"""
+    """单程序覆盖优先，常见二游默认表其次，全局默认兜底。"""
     rt = norm_hhmm(item.get("refresh_time", ""))
     if rt:
         return rt
+    name = str(item.get("program") or item.get("name") or "").strip()
+    if name:
+        rt = norm_hhmm(core.game_daily_refresh_time(name))
+        if rt:
+            return rt
     return (settings or {}).get("default_refresh_time") or DEFAULT_SETTINGS["default_refresh_time"]
 
 
