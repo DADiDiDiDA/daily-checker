@@ -57,6 +57,8 @@ def _kind_badge(text: str, kind: str) -> QLabel:
         bg, fg = rgba(p.accent, 0.16), p.accent
     elif kind == qe.SCHED_SOLO:
         bg, fg = rgba(p.warning, 0.18), p.warning
+    elif kind == qe.SCHED_BG:
+        bg, fg = rgba(p.tag_bg, 0.16), p.tag_bg
     else:
         bg, fg = rgba(p.text, 0.08), p.text_dim
     scoped(lbl, f"background:{bg};color:{fg};border-radius:6px;padding:0 6px;")
@@ -98,8 +100,8 @@ class SlotCard(Card):
         self.entry = entry
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(10, 7, 10, 7)
-        body.setSpacing(3)
+        body.setContentsMargins(14, 10, 14, 10)
+        body.setSpacing(5)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.addLayout(body)
 
@@ -162,8 +164,12 @@ class SlotCard(Card):
         self.detail_lbl.setToolTip(detail)
 
     def paintEvent(self, e) -> None:
-        """运行槽位卡：强调左边条 + 主题强调色边框，作为页面视觉焦点（v1.10.36）。"""
+        """运行槽位卡：左边条按运行状态着色（运行蓝 / 完成绿 / 失败红）。"""
         p = THEME.p
+        st = str((self.entry or {}).get("status") or "running")
+        bar_col = (p.success if st == "done" else
+                   p.danger if st in ("failed", "timeout") else
+                   p.text_muted if st in ("pending", "skipped") else p.accent)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -171,12 +177,12 @@ class SlotCard(Card):
         path = QPainterPath()
         path.addRoundedRect(rect, rad, rad)
         painter.fillPath(path, card_color(p, hover=False))
-        painter.setPen(QPen(qc(p.accent, 0.42), 1))
+        painter.setPen(QPen(qc(bar_col, 0.38), 1))
         painter.drawPath(path)
-        bar = QRectF(1.5, 9.0, 3.0, max(4.0, rect.height() - 18.0))
+        bar = QRectF(1.5, 10.0, 3.0, max(4.0, rect.height() - 20.0))
         bp = QPainterPath()
         bp.addRoundedRect(bar, 1.5, 1.5)
-        painter.fillPath(bp, qc(p.accent, 0.92))
+        painter.fillPath(bp, qc(bar_col, 0.90))
         painter.end()
 
 
@@ -275,12 +281,12 @@ class QueueExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
 
         # 顶栏：强调色条 + 标题 + 状态胶囊 + 显示已完成 + 停止（紧凑一行）
         head = QHBoxLayout()
-        head.setSpacing(8)
+        head.setSpacing(10)
         self._head_bar = QFrame()
         self._head_bar.setFixedSize(4, 18)
         head.addWidget(self._head_bar)
@@ -295,6 +301,7 @@ class QueueExecWindow(QWidget):
         head.addWidget(self.sw_show)
         self.btn_stop = _btn("■ 停止", danger=True)
         self.btn_stop.setFixedHeight(28)
+        self.btn_stop.setMinimumWidth(78)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         head.addWidget(self.btn_stop)
@@ -314,8 +321,8 @@ class QueueExecWindow(QWidget):
         # 待执行计划（面板分组：实时刷新）
         self.pend_panel = QFrame()
         pp_lay = QVBoxLayout(self.pend_panel)
-        pp_lay.setContentsMargins(8, 6, 8, 8)
-        pp_lay.setSpacing(4)
+        pp_lay.setContentsMargins(12, 9, 12, 10)
+        pp_lay.setSpacing(6)
         self.pending_lbl = _label("", 11, "text_dim", bold=True)
         self.pending_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         pp_lay.addWidget(self.pending_lbl)
@@ -327,8 +334,8 @@ class QueueExecWindow(QWidget):
         # 已完成 / 失败列表（默认隐藏）
         self.done_panel = QFrame()
         dp_lay = QVBoxLayout(self.done_panel)
-        dp_lay.setContentsMargins(8, 6, 8, 8)
-        dp_lay.setSpacing(4)
+        dp_lay.setContentsMargins(12, 9, 12, 10)
+        dp_lay.setSpacing(6)
         dp_lay.addWidget(_label("已完成 / 失败", 11, "text_dim", bold=True))
         self.done_holder = QWidget()
         self.done_lay = QVBoxLayout(self.done_holder)
@@ -348,8 +355,8 @@ class QueueExecWindow(QWidget):
         # 调度日志（凹陷面板，与上方卡片区分层次）
         self.log_panel = QFrame()
         lp_lay = QVBoxLayout(self.log_panel)
-        lp_lay.setContentsMargins(10, 7, 10, 9)
-        lp_lay.setSpacing(5)
+        lp_lay.setContentsMargins(14, 10, 14, 12)
+        lp_lay.setSpacing(7)
         lh = QHBoxLayout()
         lh.setSpacing(6)
         dot = QLabel("●")

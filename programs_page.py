@@ -2,7 +2,7 @@
 """程序库独立页（v1.10.7 从自动化页拆分）。
 
 与「游戏列表」共用同一份配置：可从游戏列表一键导入，也可手动添加任意程序；
-加入后脚本链每一步的「完成后执行程序」均可选择。
+加入后可在队列执行中引用，路径与参数实时同步。
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ class ProgramsPage(QWidget):
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self.cfg = cfg
+        self.games_provider = None   # 由主窗口注入，保证与游戏列表状态同源
         self._query = ""
         self._type = "all"
         self._build_ui()
@@ -44,8 +45,8 @@ class ProgramsPage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 8, 0, 0)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 12, 0, 0)
+        root.setSpacing(12)
 
         head = QHBoxLayout()
         head.setSpacing(10)
@@ -63,7 +64,7 @@ class ProgramsPage(QWidget):
         self.title_lbl = _label("程序库", 16, "text", bold=True)
         title_col.addWidget(self.title_lbl)
         title_col.addWidget(_label(
-            "与游戏列表共用：添加游戏时可一并加入，也可手动添加；脚本链的「完成后执行程序」从这里选取。",
+            "与游戏列表共用：添加游戏时可一并加入，也可手动添加；队列任务可引用这里的条目，路径与参数实时同步。",
             11, "text_muted", wrap=True))
         head.addLayout(title_col, 1)
         self.btn_add = _btn("＋ 手动添加程序", ghost=True)
@@ -74,7 +75,7 @@ class ProgramsPage(QWidget):
         head.addWidget(self.btn_import)
         root.addLayout(head)
 
-        filter_card = _SectionCard("", pad=12)
+        filter_card = _SectionCard("", pad=14)
         frow = QHBoxLayout()
         frow.setSpacing(8)
         self.ed_search = _line_edit("搜索名称 / 路径 / 参数 / 解释器…")
@@ -92,13 +93,13 @@ class ProgramsPage(QWidget):
         root.addWidget(filter_card)
 
         head_row = QHBoxLayout()
-        head_row.setContentsMargins(2, 2, 2, 0)
+        head_row.setContentsMargins(4, 6, 4, 0)
         head_row.setSpacing(6)
         self._sec_bar = QFrame()
         self._sec_bar.setFixedSize(4, 14)
         head_row.addWidget(self._sec_bar)
         head_row.addWidget(_label("程序列表", 13, "text", bold=True))
-        self.sec_hint_lbl = _label("最近检查来自日常记录 · 最近运行合并脚本链与队列执行",
+        self.sec_hint_lbl = _label("最近检查与游戏列表同步 · 最近运行来自队列执行",
                                    10, "text_muted")
         head_row.addWidget(self.sec_hint_lbl)
         head_row.addStretch(1)
@@ -159,7 +160,7 @@ class ProgramsPage(QWidget):
             self.prog_lay.addWidget(_EmptyState(
                 "apps", "程序库还是空的",
                 "从游戏列表一键导入自动化程序，或手动添加任意程序；"
-                "加入后，脚本链每一步都能选择「步骤完成后执行程序」。",
+                "加入后可在队列执行中一键导入，或手动填路径与参数。",
                 action_text="从游戏列表导入…", action_cb=self._prog_import,
                 alt_text="＋ 手动添加程序", alt_cb=self._prog_add))
         elif not progs:
@@ -168,11 +169,12 @@ class ProgramsPage(QWidget):
                 "换个关键词，或清除类型筛选查看全部 %d 个程序。" % len(all_progs),
                 action_text="清除筛选", action_cb=self._clear_filter))
         else:
-            daily = history.latest_by_game()
+            games = self._game_map()
             runs = self._merged_runs()
             for p in progs:
                 stem = os.path.splitext(os.path.basename(str(p.get("path") or "")))[0]
-                row = ProgramRow(p, daily=daily.get(p["name"]),
+                g = games.get(p["name"]) or games.get(stem)
+                row = ProgramRow(p, game=g,
                                  last_run=runs.get(p["name"]) or runs.get(stem))
                 row.edited.connect(self._prog_edit)
                 row.deleted.connect(self._prog_delete)
@@ -180,7 +182,7 @@ class ProgramsPage(QWidget):
                 self.prog_lay.addWidget(row)
         self.prog_lay.addStretch(1)
         self.count_lbl.setText(
-            "显示 %d / %d 个程序 · 步骤完成后可从中选择"
+            "显示 %d / %d 个程序 · 队列任务可引用程序库条目"
             % (len(progs), len(all_progs)) if all_progs else "")
 
     def showEvent(self, e) -> None:
@@ -192,30 +194,33 @@ class ProgramsPage(QWidget):
         except Exception:
             pass
 
-    def _merged_runs(self) -> dict:
-        """脚本链运行记录 + 队列运行记录合并（v1.10.35 信息共享）。
-
-        同名取时间较新的一条：队列记录来自 queue_state 的 last_run
-        （queue_engine.last_queue_run_records），脚本链记录来自 auto-日期.log。"""
-        runs = dict(automation.last_run_by_program())
+    def _game_map(self) -> dict:
+        """游戏列表当前状态，按名称索引（与游戏列表完全同一口径）。"""
+        provider = getattr(self, "games_provider", None)
+        if provider is None:
+            return {}
         try:
-            q_runs = qe.last_queue_run_records()
+            games = provider() or []
         except Exception:
-            q_runs = {}
-        for name, rec in q_runs.items():
-            cur = runs.get(name)
-            if cur is None or str(rec.get("time") or "") > str(cur.get("time") or ""):
-                runs[name] = rec
-        return runs
+            return {}
+        return {str(getattr(g, "name", "") or ""): g for g in games
+                if getattr(g, "name", "")}
+
+    def _merged_runs(self) -> dict:
+        """队列运行记录（queue_state 的 last_run）。"""
+        try:
+            return dict(qe.last_queue_run_records() or {})
+        except Exception:
+            return {}
 
     def refresh_program_records(self) -> None:
         """检查/队列结束后刷新卡片的最近日常结果 / 最近运行（不重建、不丢展开态）。"""
-        daily = history.latest_by_game()
+        games = self._game_map()
         runs = self._merged_runs()
         for row in self.findChildren(ProgramRow):
             stem = os.path.splitext(os.path.basename(row._path))[0]
-            row.set_records(daily.get(row.prog_name),
-                            runs.get(row.prog_name) or runs.get(stem))
+            row.set_records(game=games.get(row.prog_name) or games.get(stem),
+                            last_run=runs.get(row.prog_name) or runs.get(stem))
 
     def save(self) -> None:
         core.save_config(self.cfg)
@@ -264,18 +269,9 @@ class ProgramsPage(QWidget):
             self.reload()
 
     def _prog_delete(self, name: str) -> None:
-        chains = automation.automation_cfg(self.cfg).setdefault("chains", [])
-        used = [c.get("name") for c in chains
-                for s in (c.get("steps") or [])
-                if isinstance(s, dict)
-                and str(s.get("post_path") or "").strip()
-                and (s.get("post_name") or "") == name
-                and str(s.get("post_type") or "none") != "none"]
         import queue_engine as _qe
         q_refs = _qe.items_referencing_program(self.cfg, name)
         msg = "确定删除程序「%s」？" % name
-        if used:
-            msg += "\n%d 个步骤的「步骤完成后执行程序」正在引用它（引用将变成空，保存步骤时需重新选择）。" % len(used)
         if q_refs:
             msg += ("\n%d 个队列任务正在引用它：任务将显示「程序库中不存在」，"
                     "可在队列里编辑该任务解除关联或改填手动路径。" % len(q_refs))
@@ -283,13 +279,6 @@ class ProgramsPage(QWidget):
         if not dlg.exec():
             return
         automation.delete_program(self.cfg, name)
-        for c in chains:
-            for s in (c.get("steps") or []):
-                if isinstance(s, dict) and str(s.get("post_name") or "") == name:
-                    s["post_type"] = "none"
-                    s["post_path"] = ""
-                    s["post_args"] = ""
-                    s["post_name"] = ""
         self.save()
         self.reload()
 

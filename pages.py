@@ -2083,7 +2083,7 @@ class AddGameDialog(ThemedDialog):
         pr.setSpacing(10)
         self.sw_prog = ToggleSwitch(add_to_prog)
         pr.addWidget(self.sw_prog)
-        pr.addWidget(_label("同时加入自动化程序库（可在脚本链「步骤完成后执行程序」中选用）",
+        pr.addWidget(_label("同时加入自动化程序库（可在队列执行中引用）",
                             11, "text_muted", wrap=True))
         pr.addStretch(1)
         self._field("程序库", row)

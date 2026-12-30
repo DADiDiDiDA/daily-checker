@@ -63,7 +63,7 @@ DEFAULT_SETTINGS = {
     "retry_delay_sec": 30,
     "concurrency": 2,
     "show_completed": False,
-    # v1.10.19 任务结束判定（与脚本链一致）：script_closed=脚本进程退出 /
+    # v1.10.19 任务结束判定：script_closed=脚本进程退出 /
     # game_closed=游戏退出 / game_or_script_closed=游戏或脚本进程退出
     "finish_mode": "script_closed",
     # v1.10.24 手动执行队列结束后自动退出 DailyChecker
@@ -101,7 +101,7 @@ KILL_WAIT_SECONDS = 2.5           # 强杀脚本进程树后等待其从系统�
 
 STATE_VERSION = 1
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
-LOG_KEEP_DAYS = 30
+LOG_KEEP_DAYS = 7            # 队列日志保留天数（最多保留 7 天）
 
 
 def _new_id(prefix: str) -> str:
@@ -1006,7 +1006,7 @@ def last_queue_run_records() -> dict:
 
     返回 {名称: {"time": "MM-DD HH:MM", "status", "detail", "attempt",
     "ts", "source": "queue"}}；名称优先用关联程序库条目名（program），
-    否则任务名。供程序库页与脚本链运行记录合并展示（信息共享）。"""
+    否则任务名。供程序库页展示最近运行记录。"""
     out: Dict[str, dict] = {}
     lr = (load_queue_state().get("last_run") or {})
     if not isinstance(lr, dict):
@@ -2754,7 +2754,7 @@ class QueueRunner:
         self._save()
 
     def _finish_game_names(self, entry: dict) -> list:
-        """任务条目的「游戏进程」名（结束判定 / 结束后关闭游戏用，与脚本链一致）。"""
+        """任务条目的「游戏进程」名（结束判定 / 结束后关闭游戏用）。"""
         return parse_proc_names(entry.get("game_process"))
 
     def _slot_game_running(self, slot: dict, now: float) -> bool:
@@ -2780,7 +2780,7 @@ class QueueRunner:
             return False
 
     def _track_games(self, now: Optional[float] = None) -> None:
-        """运行期间标记「游戏/脚本出现过」（结束判定用，同脚本链 seen_game / seen_script）。"""
+        """运行期间标记「游戏/脚本出现过」（结束判定用）。"""
         now = time.time() if now is None else now
         for slot in self.running.values():
             names = slot.get("game_names") or []
@@ -2918,7 +2918,7 @@ class QueueRunner:
 
     def _judge_finish(self, slot: dict, rc, elapsed: float,
                       now: Optional[float] = None) -> Tuple[str, str]:
-        """按结束判定口径判断任务是否该结束（与脚本链 _run_step 的判定一致）。
+        """按结束判定口径判断任务是否该结束（与队列执行判定一致）。
 
         返回 ("run"|"done"|"fail", 说明)。三种口径：
           script_closed           脚本/任务进程退出即完成（秒退且返回码非 0 → 失败）；

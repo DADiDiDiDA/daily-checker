@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QRectF, QTimer, Qt, Signal
+from PySide6.QtGui import QPen, QFont
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
@@ -141,7 +141,7 @@ def _line_edit(placeholder: str = "", text: str = "") -> QLineEdit:
 
 
 class _TagBadge(QLabel):
-    """运行状态徽标：前台=强调色，后台=中性色，单独运行=警示色。"""
+    """标签徽标：前台=蓝色，后台=紫色，单独运行=橙色，无标签=中性灰。"""
 
     def __init__(self, text: str, kind: str, parent=None):
         super().__init__(text, parent)
@@ -156,6 +156,9 @@ class _TagBadge(QLabel):
                          f"border-radius:8px;padding:0 8px;")
         elif kind == qe.KIND_EXCLUSIVE:
             scoped(self, f"background:{rgba(p.warning,0.18)};color:{p.warning};"
+                         f"border-radius:8px;padding:0 8px;")
+        elif kind == qe.KIND_NORMAL:
+            scoped(self, f"background:{rgba(p.tag_bg,0.16)};color:{p.tag_bg};"
                          f"border-radius:8px;padding:0 8px;")
         else:
             scoped(self, f"background:{rgba(p.text,0.08)};color:{p.text_dim};"
@@ -600,7 +603,7 @@ class _ProgImportQueueDialog(ThemedDialog):
             "勾选要导入的程序：任务会引用程序库条目（路径/参数实时同步）。"
             "运行状态按「游戏进程名」自动判定——匹配内置模拟器名单（MuMu / 雷电 / "
             "夜神 / BlueStacks / 逍遥等）→ 后台可并发；其余游戏进程或未填 → 前台"
-            "逐个运行。程序库没填的自动从脚本链读取。", 11, "text_muted", wrap=True))
+            "逐个运行。程序库没填的自动从历史配置推断。", 11, "text_muted", wrap=True))
         # 全选 / 全不选（v1.10.12）
         sel_row = QHBoxLayout()
         sel_row.setSpacing(8)
@@ -679,7 +682,7 @@ class _ProgImportQueueDialog(ThemedDialog):
         return [self._rows[i][0] for i in sw_idx(self._checks)]
 
     def _gp_of(self, p: dict) -> str:
-        """程序的游戏进程：手填值优先，没填自动从脚本链读取（v1.10.13）。"""
+        """程序的游戏进程：手填值优先，没填自动从历史配置推断（v1.10.13）。"""
         gp = str(p.get("game_process") or "").strip()
         return gp or self._gp_map.get(p["name"], "")
 
@@ -1217,9 +1220,9 @@ class GlobalSettingsDialog(ThemedDialog):
         self.combo_finish_mode = ThemedCombo(
             [(k, qe.FINISH_MODE_TEXT[k]) for k in qe.FINISH_MODES],
             s.get("finish_mode", "script_closed"), 176)
-        _row(self.body, "结束判定", self.combo_finish_mode, "任务何时算结束（同脚本链）")
+        _row(self.body, "结束判定", self.combo_finish_mode, "任务何时算结束")
         self.body.addWidget(_label(
-            "结束判定与脚本链一致：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
+            "结束判定：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
             "启动后秒退且返回码非 0 判失败）；游戏退出 = 盯游戏进程，程序运行时"
             "游戏进程退出即算结束（至少运行 5 秒）；游戏或脚本进程退出 = 任一满足"
             "即结束。任务结束（完成/失败/超时/停止）后都会关闭该任务对应的游戏或"
@@ -1289,6 +1292,56 @@ class GlobalSettingsDialog(ThemedDialog):
         super().accept()
 
 
+class ManualRunDialog(ThemedDialog):
+    """手动启动队列的执行选项：本次会话的失败自动重跑上限（不改全局设置）。"""
+
+    def __init__(self, parent, settings: dict, n_executable: int = 0,
+                 tag_label: str = ""):
+        super().__init__(parent, "启动队列 · 本次执行选项", 470)
+        p = THEME.p
+        s = settings or {}
+        self.body.setSpacing(12)
+        self.body.addWidget(_label(
+            "本次手动执行可单独调整失败自动重跑上限，仅对这一轮生效，不会改动全局设置。",
+            11, "text_muted", wrap=True))
+        scope = " · 已选标签：%s" % tag_label if tag_label else ""
+        self.body.addWidget(_label(
+            "本轮预计参与：%d 项可执行任务%s" % (n_executable, scope),
+            12, "text", bold=True))
+
+        retry = _row = QWidget()
+        rl = QHBoxLayout(retry)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(10)
+        rl.addWidget(_label("失败自动重跑上限", 12), 1)
+        self.spin_retries = NumberStepper(
+            int(s.get("max_retries") if s.get("max_retries") is not None else 1),
+            0, 10, 1, " 次", 116)
+        rl.addWidget(self.spin_retries)
+        self.body.addWidget(retry)
+        self.body.addWidget(_label(
+            "每次执行会话内，单个任务失败后最多自动重跑的次数（0 = 不自动重跑）。",
+            10, "text_muted", wrap=True))
+
+        delay_w = QWidget()
+        dl = QHBoxLayout(delay_w)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(10)
+        dl.addWidget(_label("重跑前等待", 12), 1)
+        self.spin_delay = NumberStepper(
+            int(s.get("retry_delay_sec") if s.get("retry_delay_sec") is not None else 30),
+            0, 600, 5, " 秒", 116)
+        dl.addWidget(self.spin_delay)
+        self.body.addWidget(delay_w)
+        self.body.addWidget(_label("失败后先等多久再二次启动（0 = 立即重跑）。",
+                                   10, "text_muted", wrap=True))
+        self.add_footer(ok_text="开始执行")
+
+    def options(self) -> dict:
+        return {"max_retries": int(self.spin_retries.value()),
+                "retry_delay_sec": int(self.spin_delay.value())}
+
+
 # ============================================================ 队列项卡片
 
 class QueueItemCard(Card):
@@ -1301,14 +1354,17 @@ class QueueItemCard(Card):
     run_requested = Signal(str)
 
     def __init__(self, index: int, total: int, item: dict, tags: list, st: dict,
-                 settings: dict, executable: bool, reason: str, parent=None):
+                 settings: dict, executable: bool, reason: str, cycle_done: bool = False,
+                 parent=None):
         super().__init__(parent, padding=0)
         self.item = item
+        self.executable = bool(executable)
+        self.cycle_done = bool(cycle_done)
         self._kind = qe.item_sched_kind(item.get("tags") or [], tags or [])
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(15, 8, 11, 8)
-        body.setSpacing(4)
+        body.setContentsMargins(16, 10, 14, 10)
+        body.setSpacing(5)
         self.lay.addLayout(body)
 
         iid = item.get("id") or ""
@@ -1318,11 +1374,6 @@ class QueueItemCard(Card):
         idx_lbl.setFixedWidth(22)
         top.addWidget(idx_lbl)
         top.addWidget(_label(item.get("name") or "未命名任务", 13, "text", bold=True))
-        prog_ref = str(item.get("program") or "").strip()
-        if prog_ref:
-            ref_badge = _TagBadge("库·%s" % prog_ref, "ref")
-            ref_badge.setToolTip("引用程序库条目：路径 / 参数 / 类型以程序库为准，实时同步")
-            top.addWidget(ref_badge)
         tag_ids = item.get("tags") or []
         for tid in tag_ids:
             t = qe.find_tag(tags, tid)
@@ -1395,14 +1446,18 @@ class QueueItemCard(Card):
             srow.addWidget(_label(reason, 10, "text_muted", wrap=True), 1)
             body.addLayout(srow)
 
+    def bar_color(self) -> str:
+        """左侧日常结果色条：已执行=绿 / 可执行=蓝 / 未完成=红。"""
+        p = THEME.p
+        return (p.success if self.cycle_done else
+                p.accent if self.executable else p.danger)
+
     def paintEvent(self, e) -> None:
-        """左侧运行状态色条：前台=强调色 / 后台=成功绿 / 单独运行=橙（v1.10.36）。"""
+        """左侧日常结果色条：已执行=绿 / 可执行=蓝 / 未完成=红。"""
         super().paintEvent(e)
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QPainter, QPainterPath
-        p = THEME.p
-        col = (p.warning if self._kind == qe.SCHED_SOLO else
-               p.success if self._kind == qe.SCHED_BG else p.accent)
+        col = self.bar_color()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         bar = QRectF(1.5, 9.0, 3.0, max(4.0, self.height() - 18.0))
@@ -1418,7 +1473,7 @@ class QueuePage(QWidget):
     """队列执行页：手动添加列表 + 标签管理 + 全局设置 + 可执行状态。"""
 
     config_changed = Signal()
-    run_requested = Signal()
+    run_requested = Signal(object)
     stop_requested = Signal()
     toast_msg = Signal(str)
 
@@ -1427,6 +1482,9 @@ class QueuePage(QWidget):
         self.cfg = cfg
         self._filter_tag_id = ""
         self._filter_sig = None
+        self._sort_mode = "exec_first"
+        self._n_executable = 0
+        self._display_order: list[int] = []
         self._running = False
         self._cards: list = []
         self.check_states_provider = None    # v1.10.17：由 app 注入「最近检查结果」来源
@@ -1442,25 +1500,29 @@ class QueuePage(QWidget):
 
         self._bar_card = QFrame()
         bc_lay = QVBoxLayout(self._bar_card)
-        bc_lay.setContentsMargins(8, 6, 8, 6)
+        bc_lay.setContentsMargins(12, 8, 12, 8)
         bc_lay.setSpacing(0)
         self._bar = QHBoxLayout()
         self._bar.setSpacing(5)
         self.summary_lbl = _label("", 12, "text", bold=True)
         self._bar.addWidget(self.summary_lbl)
         self._bar.addStretch(1)
-        self.combo_filter = ThemedCombo([("", "全部标签")], "", 120)
+        self.combo_sort = ThemedCombo([("exec_first", "可执行优先"), ("custom", "自定义顺序")],
+                                      "exec_first", 114)
+        self.combo_sort.changed.connect(self._on_sort_changed)
+        self._bar.addWidget(self.combo_sort)
+        self.combo_filter = ThemedCombo([("", "全部标签")], "", 106)
         self.combo_filter.changed.connect(self._on_filter_changed)
         self._bar.addWidget(self.combo_filter)
         self.btn_add = _compact_btn("＋ 添加", ghost=True)
         self.btn_add.clicked.connect(self._add_item)
         self._bar.addWidget(self.btn_add)
-        self.btn_import_prog = _compact_btn("从程序库导入", ghost=True)
+        self.btn_import_prog = _compact_btn("导入", ghost=True)
         self.btn_import_prog.setToolTip("把「自动化 → 程序库」里的程序批量加入队列；"
                                         "填了模拟器进程名的自动打前台标签")
         self.btn_import_prog.clicked.connect(self._import_from_programs)
         self._bar.addWidget(self.btn_import_prog)
-        self.btn_preview = _compact_btn("预览执行", ghost=True)
+        self.btn_preview = _compact_btn("预览", ghost=True)
         self.btn_preview.setToolTip("按真实调度规则模拟执行顺序：谁先谁后、谁和谁并发、预计用时")
         self.btn_preview.clicked.connect(self._open_preview)
         self._bar.addWidget(self.btn_preview)
@@ -1471,7 +1533,7 @@ class QueuePage(QWidget):
         self.btn_settings.clicked.connect(self._open_settings)
         self._bar.addWidget(self.btn_settings)
         self.btn_run = _compact_btn("▶ 执行", primary=True)
-        self.btn_run.clicked.connect(self.run_requested.emit)
+        self.btn_run.clicked.connect(self._on_run_clicked)
         self._bar.addWidget(self.btn_run)
         self.btn_stop = _compact_btn("■ 停止", danger=True)
         self.btn_stop.clicked.connect(self.stop_requested.emit)
@@ -1487,7 +1549,7 @@ class QueuePage(QWidget):
 
         # 列表区块标题（层次分隔）
         head_row = QHBoxLayout()
-        head_row.setContentsMargins(2, 2, 2, 0)
+        head_row.setContentsMargins(4, 6, 4, 0)
         head_row.setSpacing(6)
         self._list_bar = QFrame()
         self._list_bar.setFixedSize(4, 14)
@@ -1528,7 +1590,7 @@ class QueuePage(QWidget):
             self._filter_tag_id = ""
         old = self.combo_filter
         idx = self._bar.indexOf(old)
-        new = ThemedCombo(items, self._filter_tag_id, 120)
+        new = ThemedCombo(items, self._filter_tag_id, 106)
         new.changed.connect(self._on_filter_changed)
         self._bar.removeWidget(old)
         old.deleteLater()
@@ -1558,6 +1620,7 @@ class QueuePage(QWidget):
         now = time.time()
         items = q["items"]
         n_exec = 0
+        rows = []
         if not items:
             empty = QFrame()
             scoped(empty,
@@ -1587,7 +1650,21 @@ class QueuePage(QWidget):
                 ok, reason = False, "不满足当前标签筛选"
             if ok:
                 n_exec += 1
-            card = QueueItemCard(i, len(items), it, tags, ist, settings, ok, reason)
+            rp = qe.latest_refresh_point(now, qe.item_refresh_time(it, settings))
+            m = (cmeta_all or {}).get(iid) or {}
+            cycle_done = (str(m.get("source") or "") == "log"
+                          and float(m.get("match_ts") or 0) >= rp)
+            if not cycle_done and str(m.get("source") or "") == "state":
+                ls = qe.parse_time(str(ist.get("last_success") or ""))
+                cycle_done = ls is not None and ls >= rp
+            rows.append((i, it, ist, ok, reason, cycle_done))
+        order = (sorted(range(len(rows)), key=lambda k: (not rows[k][3], k))
+                 if self._sort_mode == "exec_first" else list(range(len(rows))))
+        self._display_order = list(order)
+        for disp, k in enumerate(order):
+            _orig, it, ist, ok, reason, cycle_done = rows[k]
+            card = QueueItemCard(disp, len(rows), it, tags, ist, settings,
+                                 ok, reason, cycle_done)
             card.edited.connect(self._edit_item)
             card.removed.connect(self._remove_item)
             card.moved.connect(self._move_item)
@@ -1595,6 +1672,7 @@ class QueuePage(QWidget):
             card.run_requested.connect(self._run_single)
             self.list_lay.addWidget(card)
             self._cards.append(card)
+        self._n_executable = n_exec
         self.list_lay.addStretch(1)
         self.summary_lbl.setText("共 %d 项 · 可执行 %d 项" % (len(items), n_exec))
         self.summary_lbl.setToolTip(
@@ -1682,10 +1760,39 @@ class QueuePage(QWidget):
         self.save()
         self.reload()
 
+    def _on_sort_changed(self, *_args) -> None:
+        self._sort_mode = self.combo_sort.value()
+        self.reload()
+
+    def _on_run_clicked(self) -> None:
+        """手动启动队列：弹出本次执行选项（可改重跑上限）。"""
+        s = qe.queue_cfg(self.cfg)["settings"]
+        tag_obj = qe.find_tag(qe.queue_cfg(self.cfg)["tags"], self._filter_tag_id)
+        dlg = ManualRunDialog(
+            self.window(), s, n_executable=self._n_executable,
+            tag_label=(tag_obj or {}).get("name", ""))
+        if dlg.exec():
+            self.run_requested.emit(dlg.options())
+
     def _move_item(self, item_id: str, delta: int) -> None:
-        if qe.move_item(self.cfg, item_id, delta):
-            self.save()
-            self.reload()
+        """按当前展示顺序移动；可执行优先时首次手动移动自动切自定义顺序。"""
+        q = qe.queue_cfg(self.cfg)
+        items = q["items"]
+        idx = next((i for i, x in enumerate(items) if str(x.get("id") or "") == item_id), -1)
+        if idx < 0:
+            return
+        order = list(self._display_order) if len(self._display_order) == len(items) else list(range(len(items)))
+        pos = order.index(idx)
+        tgt = pos + delta
+        if tgt < 0 or tgt >= len(order):
+            return
+        other = order[tgt]
+        if self._sort_mode == "exec_first":
+            self._sort_mode = "custom"
+            self.combo_sort.set_value("custom")
+        items[idx], items[other] = items[other], items[idx]
+        self.save()
+        self.reload()
 
     def _run_single(self, item_id: str) -> None:
         """单独运行任务程序：不经过队列调度 / 日志判定，立即启动（v1.10.36）。"""
@@ -1799,3 +1906,135 @@ class QueuePage(QWidget):
         self._style_hierarchy()
         retint_subtree(self)
         self.reload()
+
+# ============================================================ 定时强制暂停后的电源动作倒计时窗
+
+class PowerActionDialog(ThemedDialog):
+    """定时强制暂停后的动作倒计时窗：choice = "now" | "cancel" | "timeout"。"""
+
+    ACTION_TEXT = {
+        "reboot": ("重启电脑", "电脑将重启"),
+        "shutdown": ("关机", "电脑将关机"),
+        "sleep": ("睡眠", "电脑将进入睡眠"),
+    }
+
+    def __init__(self, parent=None, action: str = "shutdown", seconds: int = 30):
+        label, full = self.ACTION_TEXT.get(str(action), ("执行操作", str(action)))
+        super().__init__(parent, "定时强制暂停 · 即将%s" % label, 470)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.action = str(action)
+        self.action_label = label
+        self.full_text = full
+        self.total = max(1, int(seconds or 30))
+        self.left = self.total
+        self.choice = "cancel"
+
+        p = THEME.p
+        self.body.setSpacing(12)
+
+        hero = QFrame(self)
+        hero.setObjectName("relay_hero")
+        hl = QVBoxLayout(hero)
+        hl.setContentsMargins(18, 16, 18, 16)
+        hl.setSpacing(8)
+        self.count_lbl = QLabel("", hero)
+        cf = QFont("Microsoft YaHei UI")
+        cf.setPixelSize(28)
+        cf.setWeight(QFont.Bold)
+        self.count_lbl.setFont(cf)
+        self.count_lbl.setProperty("_fg_key", "accent")
+        tint(self.count_lbl, p.accent)
+        hl.addWidget(self.count_lbl)
+        self.action_lbl = QLabel("", hero)
+        nf = QFont("Microsoft YaHei UI")
+        nf.setPixelSize(14)
+        nf.setWeight(QFont.DemiBold)
+        self.action_lbl.setFont(nf)
+        self.action_lbl.setProperty("_fg_key", "text")
+        tint(self.action_lbl, p.text)
+        hl.addWidget(self.action_lbl)
+        self.progress = _Progress(hero)
+        hl.addWidget(self.progress)
+        self.body.addWidget(hero)
+
+        hint = QLabel(
+            "队列已按定时计划强制暂停并清理了当前任务。%s；若此刻还需要使用电脑，"
+            "请点「取消」终止本次动作。" % full, self)
+        hint.setWordWrap(True)
+        hint.setProperty("_fg_key", "text_muted")
+        tint(hint, p.text_muted)
+        hf = QFont("Microsoft YaHei UI")
+        hf.setPixelSize(11)
+        hint.setFont(hf)
+        self.body.addWidget(hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.btn_cancel = QPushButton("取消", self)
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFixedHeight(40)
+        self.btn_cancel.setMinimumWidth(140)
+        self.btn_cancel.setStyleSheet(
+            f"QPushButton{{background:{rgba(p.danger, 0.12)};"
+            f"border:1.5px solid {rgba(p.danger, 0.65)};"
+            f"border-radius:12px;color:{p.danger};font-weight:600;font-size:13px;}}"
+            f"QPushButton:hover{{background:{rgba(p.danger, 0.20)};}}")
+        self.btn_cancel.clicked.connect(self._cancel)
+        row.addWidget(self.btn_cancel, 1)
+        self.btn_now = QPushButton("立即执行", self)
+        self.btn_now.setCursor(Qt.PointingHandCursor)
+        self.btn_now.setFixedHeight(40)
+        self.btn_now.setMinimumWidth(140)
+        self.btn_now.setStyleSheet(
+            f"QPushButton{{background:{p.accent};border:none;border-radius:12px;"
+            f"color:{p.accent_on};font-weight:600;font-size:13px;}}"
+            f"QPushButton:hover{{background:{p.accent_hover};}}")
+        self.btn_now.clicked.connect(self._now)
+        row.addWidget(self.btn_now, 1)
+        self.body.addLayout(row)
+
+        self._sync()
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def _sync(self) -> None:
+        self.count_lbl.setText("%d 秒后%s" % (self.left, self.action_label))
+        self.action_lbl.setText("%s · 定时强制暂停动作" % self.full_text)
+        self.progress.set_ratio(self.left / float(self.total))
+
+    def _tick(self) -> None:
+        self.left -= 1
+        if self.left <= 0:
+            self.left = 0
+            self._sync()
+            self._timer.stop()
+            self.choice = "timeout"
+            self.accept()
+            return
+        self._sync()
+
+    def _now(self) -> None:
+        self._timer.stop()
+        self.choice = "now"
+        self.accept()
+
+    def _cancel(self) -> None:
+        self._timer.stop()
+        self.choice = "cancel"
+        self.reject()
+
+    def paintEvent(self, e):
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        hero = self.findChild(QFrame, "relay_hero")
+        if hero is not None:
+            r = QRectF(hero.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            path = QPainterPath()
+            path.addRoundedRect(r, 14, 14)
+            painter.fillPath(path, qc(p.accent, 0.10))
+            painter.setPen(QPen(qc(p.accent, 0.28), 1))
+            painter.drawPath(path)
+        painter.end()

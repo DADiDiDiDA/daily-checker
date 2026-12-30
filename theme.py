@@ -37,6 +37,7 @@ class Palette:
     accent_hover: str
     accent_on: str
     accent_soft: str
+    tag_bg: str
     success: str
     warning: str
     danger: str
@@ -73,7 +74,7 @@ ACRYLIC_DARK = Palette(
     bg="#15171C", card="#FFFFFF", card_alt="#FFFFFF", sidebar="#FFFFFF",
     border="#FFFFFF", text="#EEF1F7", text_dim="#BCC4D2", text_muted="#929AA9",
     accent="#5B8CFF", accent_hover="#7AA2FF", accent_on="#08101F",
-    accent_soft="#5B8CFF", success="#43C58A", warning="#F2B23E", danger="#F0655A",
+    accent_soft="#5B8CFF", tag_bg="#A78BFA", success="#43C58A", warning="#F2B23E", danger="#F0655A",
     radius_card=14, radius_btn=9, radius_chip=9,
     card_alpha=0.085, border_alpha=0.10, window_alpha=0.72, support_blur=True,
 )
@@ -83,7 +84,7 @@ ACRYLIC_LIGHT = Palette(
     bg="#F4F6FA", card="#FCFDFF", card_alt="#FCFDFF", sidebar="#FBFCFE",
     border="#0D1B2A", text="#14181F", text_dim="#49515F", text_muted="#6B7381",
     accent="#2F6BFF", accent_hover="#1E5AF0", accent_on="#FFFFFF",
-    accent_soft="#2F6BFF", success="#12996A", warning="#C77C10", danger="#D8453A",
+    accent_soft="#2F6BFF", tag_bg="#7C5CDF", success="#12996A", warning="#C77C10", danger="#D8453A",
     radius_card=14, radius_btn=9, radius_chip=9,
     card_alpha=0.66, border_alpha=0.075, window_alpha=0.80, support_blur=True,
 )
@@ -93,7 +94,7 @@ MONET_DARK = Palette(
     bg="#141218", card="#211F26", card_alt="#2B2830", sidebar="#1B1920",
     border="#CAC4D0", text="#E9E3EC", text_dim="#D2CCDB", text_muted="#A8A2B1",
     accent="#D0BCFF", accent_hover="#E4D6FF", accent_on="#2A1B4E",
-    accent_soft="#D0BCFF", success="#8DD6A3", warning="#F2C86B", danger="#FFB4A9",
+    accent_soft="#D0BCFF", tag_bg="#B4A0F5", success="#8DD6A3", warning="#F2C86B", danger="#FFB4A9",
     radius_card=26, radius_btn=22, radius_chip=18,
     card_alpha=0.90, border_alpha=0.16, window_alpha=0.86, support_blur=True,
 )
@@ -103,7 +104,7 @@ MONET_LIGHT = Palette(
     bg="#FDF7FF", card="#FEFBFF", card_alt="#F3EDF7", sidebar="#F7F1FB",
     border="#79747E", text="#1D1B20", text_dim="#443F49", text_muted="#605A64",
     accent="#6750A4", accent_hover="#7B62BD", accent_on="#FFFFFF",
-    accent_soft="#E8DEF8", success="#2E7D46", warning="#8A6100", danger="#B3261E",
+    accent_soft="#E8DEF8", tag_bg="#6750A4", success="#2E7D46", warning="#8A6100", danger="#B3261E",
     radius_card=26, radius_btn=22, radius_chip=18,
     card_alpha=0.92, border_alpha=0.13, window_alpha=0.90, support_blur=True,
 )
@@ -113,7 +114,7 @@ MIUIX_DARK = Palette(
     bg="#101012", card="#1D1D20", card_alt="#26262A", sidebar="#17171A",
     border="#FFFFFF", text="#F0F0F2", text_dim="#BCBCC4", text_muted="#95959D",
     accent="#3482FF", accent_hover="#4E93FF", accent_on="#08101F",
-    accent_soft="#3482FF", success="#37C46B", warning="#FFB020", danger="#FF5B4E",
+    accent_soft="#3482FF", tag_bg="#A88BFF", success="#37C46B", warning="#FFB020", danger="#FF5B4E",
     radius_card=20, radius_btn=16, radius_chip=14,
     card_alpha=0.96, border_alpha=0.06, window_alpha=0.97, support_blur=False,
 )
@@ -123,7 +124,7 @@ MIUIX_LIGHT = Palette(
     bg="#F0F0F5", card="#FCFCFD", card_alt="#F5F5F8", sidebar="#F6F6F9",
     border="#000000", text="#0D0D0F", text_dim="#54545C", text_muted="#6C6C75",
     accent="#0B6CFF", accent_hover="#0A5FD8", accent_on="#FFFFFF",
-    accent_soft="#0B6CFF", success="#15A854", warning="#C77A00", danger="#E23B2E",
+    accent_soft="#0B6CFF", tag_bg="#6B4EFF", success="#15A854", warning="#C77A00", danger="#E23B2E",
     radius_card=20, radius_btn=16, radius_chip=14,
     card_alpha=0.98, border_alpha=0.055, window_alpha=0.99, support_blur=False,
 )

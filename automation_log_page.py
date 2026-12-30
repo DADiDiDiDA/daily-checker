@@ -50,8 +50,8 @@ class AutomationLogPage(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 8, 0, 0)
-        root.setSpacing(10)
+        root.setContentsMargins(0, 12, 0, 0)
+        root.setSpacing(12)
 
         head = QHBoxLayout()
         head.setSpacing(10)
@@ -68,7 +68,7 @@ class AutomationLogPage(QWidget):
         title_col.setSpacing(2)
         self.title_lbl = _label("运行日志", 16, "text", bold=True)
         title_col.addWidget(self.title_lbl)
-        title_col.addWidget(_label("每一步的运行、完成、失败与重启接力均实时写入日志。",
+        title_col.addWidget(_label("每次队列执行的运行、完成、失败与调度记录均实时写入日志。",
                                    11, "text_muted", wrap=True))
         head.addLayout(title_col, 1)
         self.btn_refresh = _btn("刷新", ghost=True)
@@ -190,7 +190,7 @@ class AutomationLogPage(QWidget):
             self._empty_hint = True
             self.file_badge.setText("")
             self.lines_badge.setText("0 行")
-            self.log_box.setPlainText("还没有运行日志。运行任意脚本链后，日志会自动写入此处。")
+            self.log_box.setPlainText("还没有运行日志。执行队列任务后，日志会自动写入此处。")
 
     def _on_file_picked(self, item: QListWidgetItem | None, _prev=None) -> None:
         if item is None:
