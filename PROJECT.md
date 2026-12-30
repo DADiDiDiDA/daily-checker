@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.36"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.37"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -857,3 +857,10 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **程序库（programs_page.py / automation_page.py）**：列表上方新增「程序列表」区块标题（强调条 + 来源提示：最近检查来自日常记录 · 最近运行合并脚本链与队列执行）；`ProgramRow` 左侧按类型画色条（程序=强调蓝 / 脚本=橙 / 批处理=绿）。
 - **验证**：新增 `_test/verify_dc_v19136.py` 18 项全过（单独运行按钮/信号/launch 调用与异常提示/py 映射；执行窗分区与显隐；程序库层次与绘制）；既有队列页 / 执行窗回归通过。
 - **文档与版本**：README / PROJECT / update.md 同步；`core.APP_VERSION="1.10.36"`。
+
+## v1.10.37 补记：终末地（MaaEnd / MXU）完成判定修正
+
+- **规则修正（core.py）**：`DAILY_GAMES` 中终末地 `target` 与 `BUILTIN_RULES` 的 `r_endfield` 关键词由 `MXU_KILLPROC` 改为 `Tasker.Task.Succeeded] [details={"entry":"DailyRewardStart"`；原因：`MXU_KILLPROC` 只是 MXU 启动时注册自定义动作 `MXU_KILLPROC_ACTION` 的名字（`maafw.log` / `mxu-tauri.log` 每次启动必打印），用作关键词会让任意一次启动都被判为「日常已完成」；改为 MaaFW 事件行「日常奖励 DailyRewards 子任务成功」（entry=DailyRewardStart）。
+- **部署配置**：终末地移出 `check.removed_games`，`automation.programs` 与 `queue.items` 各新增终末地条目（`D:\Automate\MaaEnd\MaaEnd.exe`，`--autostart -i "快速日常" --quit-after-run`，`tag_foreground`、刷新 04:00、`game_process=Endfield.exe`）；同日恢复被旧实例回写的坎公骑冠剑 3 处 `-i "日常任务"`、Maa_bbb 2 处 `--force-restart`、链步骤名 4 处补右括号。
+- **验证**：今日 13:08–13:28「快速日常」有 DailyRewards / ProtocolSpace 失败，新规则下 `--check` 判终末地「未完成」（20 成功 / 1 失败）；旧规则曾误判「已完成」。
+- **文档与版本**：README / PROJECT / update.md 同步；`core.APP_VERSION="1.10.37"`。

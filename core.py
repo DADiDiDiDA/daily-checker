@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.36"
+APP_VERSION = "1.10.37"
 
 # ==================== 监控配置 ====================
 
@@ -273,7 +273,9 @@ DAILY_GAMES: List[GameConfig] = [
     GameConfig("崩坏三", r"D:\Automate\Maa_bbb", "所有任务都已完成", ".log", "崩坏三日常已完成！"),
     GameConfig("1999", r"D:\Automate\M9A", "任务已全部完成", ".log", "1999日常已完成！"),
     GameConfig("明日方舟", r"D:\Automate\MAA", "任务已全部完成！", ".log", "明日方舟日常已完成！"),
-    GameConfig("终末地", r"D:\Automate\MaaEnd", "MXU_KILLPROC", ".log", "终末地日常已完成！"),
+    GameConfig("终末地", r"D:\Automate\MaaEnd",
+               'Tasker.Task.Succeeded] [details={"entry":"DailyRewardStart"',
+               ".log", "终末地日常已完成！"),
     GameConfig("潮汐守望者", r"D:\Automate\My-maawork\MFAAWatcher-of-Realms", "任务已全部完成！", ".log", "潮汐守望者日常已完成！"),
     GameConfig("第七史诗", r"D:\Automate\My-maawork\MFAAE7", "任务已全部完成！", ".log", "第七史诗日常已完成！"),
     GameConfig("钢岚", r"D:\Automate\My-maawork\MFAAMecharashi", "任务已全部完成！", ".log", "钢岚日常已完成！"),
@@ -457,10 +459,13 @@ BUILTIN_RULES: List[Dict] = [
      "note": "M9A / MAA / MFAA 系列脚本通用的完成标记（多个关键字用 | 分隔，任一命中即可）："
              "手动运行时写「任务已全部完成」；队列自动运行（--autostart）成功时写"
              "「停止前状态：SUCCEEDED」（失败写 FAILED / NOT_STARTED 不会命中）"},
-    {"id": "r_endfield", "name": "终末地 · MXU_KILLPROC",
-     "methods": ["keyword"], "keyword": "MXU_KILLPROC",
+    {"id": "r_endfield", "name": "终末地 · 日常奖励领取成功",
+     "methods": ["keyword"],
+     "keyword": 'Tasker.Task.Succeeded] [details={"entry":"DailyRewardStart"',
      "file_target": "", "ext": "",
-     "note": "MaaEnd 结束进程时打印的标记"},
+     "note": "MaaEnd（MXU）日志里日常奖励 DailyRewards 子任务成功时的 MaaFW 事件行"
+             "（entry=DailyRewardStart + Tasker.Task.Succeeded）；"
+             "MXU_KILLPROC 只是 MXU 启动时注册自定义动作的名字，每次启动都会打印，不能当完成标记"},
 ]
 
 # 内置游戏默认引用的规则；自定义游戏由界面显式指定
