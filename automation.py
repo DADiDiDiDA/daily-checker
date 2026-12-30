@@ -1,17 +1,14 @@
 # -*- coding: utf-8 -*-
-"""自动化程序库与通知引擎。
+"""自动化程序库、通知与运行日志引擎。
 
-把「依次启动多个自动化程序、盯完一个再开下一个」的链式执行追加到日常检查器：
-- 链配置存在 config.json 的 "automation" 段（随主配置一起原子保存）；
-- **每一步**都写运行日志：cache_dir()/automation_logs/auto-YYYYMMDD.log，
-  逐行追加、即写即刷，中断后日志不会丢；
-- 断点状态持久化在 cache_dir()/automation_state.json，每次状态翻转都原子落盘；
-  程序重启 / 中途退出后可从「第一个未完成步」继续（done 的步自动跳过）；
-- 进程收尾参考 ScriptChainer 的 ProcessManager：taskkill /T /F 兜底清理
-  （完成后可选按窗口标题清理残留）。
+程序库配置存在 config.json 的 "automation.programs" 段；每次单独运行写
+cache_dir()/automation_logs/auto-YYYYMMDD.log（最多保留 7 天）。
+通知渠道与钉钉凭据在设置页集中配置：
+- 统一配置：自动化与日常检查共用 core.get_notify_channels() 与日常钉钉凭据；
+- 分别设置：由 automation.notify.channels 与独立凭据决定，未填独立 Webhook
+  且 dingtalk_source 为 daily 时沿用日常检查的钉钉机器人。
 
-本模块不依赖 PySide6，可直接命令行运行：
-    python automation.py --chain 链名 [--resume]
+队列执行的调度与运行由 queue_engine.py / queue_page.py 负责。
 """
 
 from __future__ import annotations
@@ -661,8 +658,15 @@ def notify_dingtalk_creds(cfg: dict, nf: Optional[dict] = None) -> Tuple[str, st
         d = d if isinstance(d, dict) else {}
         return (str(d.get("webhook") or "").strip(),
                 str(d.get("secret") or "").strip(), "daily")
-    return (str(n.get("webhook") or "").strip(),
-            str(n.get("secret") or "").strip(), "custom")
+    webhook = str(n.get("webhook") or "").strip()
+    secret = str(n.get("secret") or "").strip()
+    # 分别设置模式下未填独立 Webhook 且来源为 daily 时，沿用日常检查的钉钉凭据
+    if webhook or str(n.get("dingtalk_source") or "") != "daily":
+        return (webhook, secret, "custom")
+    d = cfg.get("dingtalk") if isinstance(cfg, dict) else None
+    d = d if isinstance(d, dict) else {}
+    return (str(d.get("webhook") or "").strip(),
+            str(d.get("secret") or "").strip(), "daily")
 
 
 def notify_timing_allows(nf: dict, status: str) -> bool:

@@ -840,6 +840,7 @@ class MainWindow(QWidget):
         page.config_changed.connect(self._save_cfg)
         page.autostart_requested.connect(self._set_autostart)
         page.test_ding_requested.connect(self._test_ding)
+        page.test_auto_ding_requested.connect(lambda: self._test_ding("auto"))
         page.templates_requested.connect(self.edit_templates)
         page.exclude_manage_requested.connect(self.manage_excludes)
         page.scan_dir_manage_requested.connect(self.manage_scan_dirs)
@@ -3030,15 +3031,22 @@ class MainWindow(QWidget):
         # 通知真正发完才回执/退出（转发的触发进程在等这个回执）
         self._complete_cli_round()
 
-    def _test_ding(self) -> None:
+    def _test_ding(self, target: str = "daily") -> None:
         w = getattr(self, "_ding_test_worker", None)
         if w is not None and w.isRunning():
             self.toast.show_text("测试消息正在发送中", ok=False)
             return
         if hasattr(self, "page_settings"):
             self.page_settings.set_test_result(None, "正在发送测试消息…")
-        w = TestDingWorker(core.Engine.send_dingtalk, self.cfg,
-                           "日常检查器测试消息：如果你看到这条，说明通知配置是通的。")
+        cfg = self.cfg
+        msg = "日常检查器测试消息：如果你看到这条，说明通知配置是通的。"
+        if target == "auto":
+            webhook, secret, _ = automation.notify_dingtalk_creds(self.cfg)
+            cfg = dict(self.cfg)
+            cfg["dingtalk"] = dict(self.cfg.get("dingtalk") or {},
+                                   webhook=webhook, secret=secret)
+            msg = "日常检查器测试消息（自动化机器人）：如果你看到这条，说明自动化通知配置是通的。"
+        w = TestDingWorker(core.Engine.send_dingtalk, cfg, msg)
         w.done.connect(self._on_ding_test_done)
         self._ding_test_worker = w
         w.start()

@@ -22,6 +22,7 @@ from widgets import (Card, Chip, ElideLabel, GameRow, Glyph, NumberStepper,
                      WrapLabel)
 
 import autostart
+import automation
 import core
 import history
 
@@ -2677,7 +2678,7 @@ class NotifyTemplateDialog(ThemedDialog):
 
 
 class DingtalkCredsDialog(ThemedDialog):
-    """钉钉机器人凭据配置（Webhook + 加签密钥 + 测试），设置页与自动化设置共用。"""
+    """钉钉机器人凭据配置（Webhook + 加签密钥 + 测试），设置页共用。"""
 
     def __init__(self, parent, webhook: str = "", secret: str = "",
                  title: str = "钉钉机器人配置", hint: str = "",
@@ -2736,6 +2737,7 @@ class SettingsPage(QWidget):
     config_changed = Signal()
     autostart_requested = Signal(bool)
     test_ding_requested = Signal()
+    test_auto_ding_requested = Signal()
     templates_requested = Signal()
     exclude_manage_requested = Signal()
     scan_dir_manage_requested = Signal()
@@ -2937,6 +2939,16 @@ class SettingsPage(QWidget):
         self._creds = {"webhook": str(ding.get("webhook") or ""),
                        "secret": str(ding.get("secret") or "")}
         self._creds_dlg = None
+        an = automation.notify_cfg(self.cfg)
+        self._auto_creds = {"webhook": str(an.get("webhook") or ""),
+                            "secret": str(an.get("secret") or "")}
+        self._auto_creds_dlg = None
+        raw_auto_ch = an.get("channels")
+        if isinstance(raw_auto_ch, str):
+            raw_auto_ch = [raw_auto_ch]
+        auto_ch = core.notify_channel_choice(
+            raw_auto_ch if isinstance(raw_auto_ch, list) else
+            (automation.notify_channels(self.cfg) if core.notify_separate(self.cfg) else []))
         ch = core.notify_channel_choice(core.get_notify_channels(self.cfg))
 
         # 合并原来的钉钉/Windows 两个开关为一个下拉（支持多选组合）
@@ -2966,8 +2978,34 @@ class SettingsPage(QWidget):
         self.sep_row = self._row(
             lay, "settings", "通知方式",
             "分别设置后，自动化与日常检查可各用一套渠道与钉钉机器人（如两个不同的群机器人）；"
-            "自动化的渠道与机器人到「自动化 → 定时与通知」配置",
+            "自动化通知渠道与机器人直接在下方配置",
             self.separate_seg)
+
+        # 分别设置模式下，自动化（队列执行）的通知渠道也集中在本页修改
+        self.combo_auto_channels = ThemedCombo(
+            list(core.NOTIFY_CHANNEL_CHOICES), auto_ch, 178)
+        self.combo_auto_channels.changed.connect(self._save_ding)
+        self.auto_chan_row = self._row(
+            lay, "rocket", "自动化通知渠道",
+            "分别设置时，队列执行与自动化任务推送到哪里；统一配置时沿用上方「通知渠道」",
+            self.combo_auto_channels)
+
+        self.btn_auto_creds = QPushButton("配置…")
+        self.btn_auto_creds.setObjectName("soft")
+        self.btn_auto_creds.setCursor(Qt.PointingHandCursor)
+        self.btn_auto_creds.setFixedHeight(30)
+        self.btn_auto_creds.clicked.connect(self._open_auto_creds)
+        self.lbl_auto_creds = _label("", 10, "text_muted", wrap=True)
+        acbox = QWidget()
+        flat(acbox)
+        acl = QHBoxLayout(acbox)
+        acl.setContentsMargins(0, 0, 0, 0)
+        acl.setSpacing(10)
+        acl.addWidget(self.btn_auto_creds)
+        acl.addWidget(self.lbl_auto_creds, 1)
+        self.auto_creds_row = self._row(
+            lay, "link", "自动化钉钉机器人",
+            "队列执行与自动化任务的钉钉机器人凭据，支持发送测试", acbox)
 
         # 合并 Webhook / 加签密钥 / 连通性测试到一个「钉钉机器人」按钮
         self.btn_creds = QPushButton("配置…")
@@ -2984,7 +3022,7 @@ class SettingsPage(QWidget):
         cl.addWidget(self.btn_creds)
         cl.addWidget(self.lbl_creds, 1)
         self.creds_row = self._row(lay, "link", "钉钉机器人",
-                                   "Webhook 与加签密钥集中配置，支持发送测试", cbox)
+                                   "日常检查的 Webhook 与加签密钥，支持发送测试", cbox)
 
         self.test_lbl = _label("", 11, "text_muted", wrap=True)
         test_btn = QPushButton("发送测试")
@@ -3005,6 +3043,7 @@ class SettingsPage(QWidget):
             "自定义四条日常检查通知的正文，支持 {占位符} 插入动态清单", tpl_btn)
 
         self._ding_rows = (self.creds_row, self.test_row)
+        self._auto_ding_rows = (self.auto_creds_row,)
         self._notify_rows = (self.auto_row, self.sep_row, self.tpl_row)
         self._update_ding_visible()
         self._style_segmented()
@@ -3018,7 +3057,8 @@ class SettingsPage(QWidget):
         dlg = DingtalkCredsDialog(
             self.window(), self._creds["webhook"], self._creds["secret"],
             "日常检查 · 钉钉机器人",
-            "日常检查的钉钉机器人凭据；开启「分别设置」后可与自动化通知用不同机器人。",
+            "日常检查的钉钉机器人凭据；开启「分别设置」后可与自动化通知用不同机器人"
+            "（自动化凭据在「自动化钉钉机器人」一行配置）。",
             on_test=_test)
         if dlg.exec():
             self._commit_creds_from(dlg)
@@ -3027,9 +3067,31 @@ class SettingsPage(QWidget):
         if self._creds_dlg is dlg:
             self._creds_dlg = None
 
+    def _open_auto_creds(self) -> None:
+        def _test(dlg):
+            self._commit_auto_creds_from(dlg)
+            self._commit_ding()
+            self._auto_creds_dlg = dlg
+            self.test_auto_ding_requested.emit()
+        dlg = DingtalkCredsDialog(
+            self.window(), self._auto_creds["webhook"], self._auto_creds["secret"],
+            "自动化 · 钉钉机器人",
+            "队列执行与自动化任务使用的钉钉机器人凭据；留空加签表示机器人未开启加签。",
+            on_test=_test)
+        if dlg.exec():
+            self._commit_auto_creds_from(dlg)
+            self._commit_ding()
+            self.config_changed.emit()
+        if self._auto_creds_dlg is dlg:
+            self._auto_creds_dlg = None
+
     def _commit_creds_from(self, dlg: DingtalkCredsDialog) -> None:
         self._creds["webhook"], self._creds["secret"] = dlg.values()
         self._refresh_creds_label()
+
+    def _commit_auto_creds_from(self, dlg: DingtalkCredsDialog) -> None:
+        self._auto_creds["webhook"], self._auto_creds["secret"] = dlg.values()
+        self._refresh_auto_creds_label()
 
     def _refresh_creds_label(self) -> None:
         w = self._creds.get("webhook") or ""
@@ -3037,15 +3099,32 @@ class SettingsPage(QWidget):
             ("已配置 · " + w[:38] + ("…" if len(w) > 38 else "")) if w
             else "未配置 Webhook（仅系统通知时可不填）")
 
+    def _refresh_auto_creds_label(self) -> None:
+        w = self._auto_creds.get("webhook") or ""
+        self.lbl_auto_creds.setText(
+            ("已配置 · " + w[:38] + ("…" if len(w) > 38 else "")) if w
+            else "未配置 Webhook（留空时自动化钉钉通知将沿用日常机器人）")
+
     def _update_ding_visible(self) -> None:
         chans = core.get_notify_channels(self.cfg)
         ding = "dingtalk" in chans
         for row in self._ding_rows:
             row.setVisible(ding)
+        sep = core.notify_separate(self.cfg)
+        an = automation.notify_cfg(self.cfg)
+        raw_auto = an.get("channels")
+        if isinstance(raw_auto, str):
+            raw_auto = [raw_auto]
+        auto_chans = ([c for c in (raw_auto or []) if c in ("dingtalk", "windows")]
+                      if sep else [])
+        self.auto_chan_row.setVisible(sep)
+        for row in self._auto_ding_rows:
+            row.setVisible(sep and "dingtalk" in auto_chans)
         self.auto_row.setVisible(True)
         self.sep_row.setVisible(True)
         self.tpl_row.setVisible(bool(chans))
         self._refresh_creds_label()
+        self._refresh_auto_creds_label()
         self.refresh_notify_state()
 
     def _on_auto_mode(self, _key: str) -> None:
@@ -3080,8 +3159,11 @@ class SettingsPage(QWidget):
         row.set_desc("仅每日首次：今天还没推送，下次检查结束后会自动发送")
 
     def set_test_result(self, ok: bool, info: str) -> None:
-        if self._creds_dlg is not None:
-            self._creds_dlg.set_test_result(ok, info)
+        dlg = self._creds_dlg if self._creds_dlg is not None else self._auto_creds_dlg
+        if dlg is not None:
+            dlg.set_test_result(ok, info)
+        if self._auto_creds_dlg is not None and self._creds_dlg is None:
+            return                           # 自动化测试不覆盖日常连通性测试标签
         if ok is None:                       # 发送中
             self.test_lbl.setText(info)
             return
@@ -3099,6 +3181,12 @@ class SettingsPage(QWidget):
         ding["secret"] = self._creds["secret"]
         core.set_auto_notify_mode(self.cfg, self.auto_seg.value())
         core.set_notify_separate(self.cfg, self.separate_seg.value() == "separate")
+        if core.notify_separate(self.cfg):
+            an = automation.notify_cfg(self.cfg)
+            an["channels"] = core.channels_of_choice(self.combo_auto_channels.value())
+            an["webhook"] = self._auto_creds["webhook"]
+            an["secret"] = self._auto_creds["secret"]
+            an["dingtalk_source"] = "custom" if self._auto_creds["webhook"] else "daily"
 
     def _save_ding(self, *_):
         self._commit_ding()

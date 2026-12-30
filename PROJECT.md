@@ -13,7 +13,7 @@
 | 问题 | 答案 |
 | --- | --- |
 | 解决什么 | 扫描本机**自动化程序**（MAA / BetterGI / March7thAssistant 等）写出的日志，判定内置 20 款 + 自定义游戏的「今日日常」是否完成；额外监控 `on_error` / `screencap` 异常目录、`debug` 日志体积、连续无错天数；GUI / 托盘 / 定时 / 钉钉通知 / 命令行一次性检查；「自动化」分类下的「队列执行」按刷新时间筛出可执行项，前台/后台标签配对调度并发执行，失败自动重跑 |
-| 不做什么 | 不读游戏客户端日志、不联网查游戏账号、不自动执行游戏操作、不修复异常、**不更新任何程序**（那是姊妹项目 automate-updater 的职责）；队列只执行用户在「队列执行」页显式添加的任务。**v1.10.38 起脚本链模块已彻底移除**（原 `chain_editor.py` / `chain_relay.py` / `chain_window.py` / `relay_dialog.py` 已删除，`automation.chains` 不再读写） |
+| 不做什么 | 不读游戏客户端日志、不联网查游戏账号、不自动执行游戏操作、不修复异常、**不更新任何程序**（那是姊妹项目 automate-updater 的职责）；队列只执行用户在「队列执行」页显式添加的任务。**v1.10.38 起脚本链模块已彻底移除**（原 `chain_editor.py` / `chain_relay.py` / `chain_window.py` / `relay_dialog.py` 已删除；`automation.chains` 仅余少量历史兼容读取，部署配置已清除该字段） |
 | 入口在哪 | 应用入口 `app.py` `MainWindow`、`main()`；纯逻辑引擎 `core.py` `Engine`（含 `scan_cycle` / `match_game_name` / `match_game_by_path` / `_keyword_hit_valid` / `DAILY_REFRESH_TIMES`）；自动化引擎 `automation.py`（纯标准库，程序库 CRUD / 参数探测 / 通知模板 / `_ChainLogger`）；队列引擎 `queue_engine.py`（纯标准库，`QueueRunner` / 标签模型 / 周期日志判定 `check_queue_cycles` + `build_execution_plan` / `judge_executable` 兜底 / 程序库引用解析 `resolve_program_ref` / 调度模拟 `simulate_schedule`）；页面 `pages.py` + `automation_page.py` + `programs_page.py` + `automation_log_page.py` + `queue_page.py`；执行窗口 `queue_window.py`；弹窗 `queue_page.PowerActionDialog`；Python 编辑器 `py_editor.py`；托盘 `tray.py`；自启 `autostart.py`（注册表值名固定 `DailyChecker`） |
 | 一轮检查 | `MainWindow.start_check()` → `CheckWorker` → `core.Engine.run_check()` → `expire_marks()` → `collect()` → 逐款 `_candidate_folders()` / `_files_of()` / `_match_method()`（关键字命中经 `_keyword_hit_valid()` 过滤 MFAA 0 秒假完成）→ `scan_errors()` → `update_streaks()` → `save_error_state()` / `save_daily_log()` → `build_all_messages()` → 通知；检查完成后 `page_programs.refresh_program_records()` 同步程序库状态 |
 | 核心约定 | 所有业务判定集中在 `core.py`，**不要在 UI 里复制一份**；`core.py` 只依赖标准库、不 import PySide6；程序库日常状态与游戏列表同源（复用 `GameRow` 判定字段）；与 automate-updater 共用同源 UI 框架（`app.py` 前 ~110 行、`theme.py`、`backdrop.py`、`widgets.py`），修通用控件坑时评估同步 |
@@ -230,7 +230,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - v1.7.34 起为 onedir：产物 `dist\DailyChecker\`（`DailyChecker.exe` + `_internal\`）；部署时 `DailyChecker.exe` 与 `_internal\` 必须同级整体复制，`config_dir()` / `data_root()` 取 exe 所在目录（不是 `_internal\`）。
 - 回归脚本惯例：放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
 - 测试隔离：`core.config_dir = lambda: TMP` 整体替换函数（改缓存变量无效）；截图/审计把 `core.data_root` 指到临时目录，避免误写「今天已推送」；截图前改 `core.APP_ID` 防撞单实例。
-- 当前有效回归（Python 3.15 + PySide6 6.12）：`verify_dc_v190_queue.py`、`verify_dc_v190_scheduler.py`、`verify_dc_v19111.py`（按钮文案已按 v1.10.38 的「预览」「导入」更新）、`verify_dc_v19112.py`、`verify_dc_v19114.py`–`verify_dc_v19118.py`、`verify_dc_v19120.py`、`verify_dc_v19127.py`–`verify_dc_v19129.py`、`verify_dc_v19132.py`–`verify_dc_v19134.py`、`verify_dc_v19136.py`、`verify_dc_v19138.py`；其中 `verify_dc_v19132.py` 覆盖 21 项刷新时间清单与 `08:00` 剑与远征启程、`verify_dc_v19138.py` 覆盖脚本链移除、三态色条、手动重跑上限、程序库状态同源、7 天日志与 IPC 隔离。
+- 当前有效回归（Python 3.15 + PySide6 6.12）：`verify_dc_v190_queue.py`、`verify_dc_v190_scheduler.py`、`verify_dc_v19111.py`（按钮文案已按 v1.10.38 的「预览」「导入」更新）、`verify_dc_v19112.py`、`verify_dc_v19114.py`–`verify_dc_v19118.py`、`verify_dc_v19120.py`、`verify_dc_v19127.py`–`verify_dc_v19129.py`、`verify_dc_v19132.py`–`verify_dc_v19134.py`、`verify_dc_v19136.py`、`verify_dc_v19138.py`、`verify_dc_v19139.py`；其中 `verify_dc_v19132.py` 覆盖 21 项刷新时间清单与 `08:00` 剑与远征启程、`verify_dc_v19138.py` 覆盖脚本链移除、三态色条、手动重跑上限、程序库状态同源、7 天日志与 IPC 隔离、`verify_dc_v19139.py` 覆盖设置页集中配置自动化通知渠道与钉钉凭据、统一/分别切换与 `--check` 归属。
 - 历史失效回归：针对已移除脚本链、旧导航索引或旧按钮文案的 `_test/verify_dc_v190_queue_page.py`、`verify_dc_v190_queue_cli.py`、`verify_dc_v190_queue_window.py`、`verify_dc_v191.py`–`verify_dc_v19110.py`、`verify_dc_v19119.py`、`verify_dc_v19130.py`、`verify_dc_v19135.py` 不再作为通过基准；其中 v1.9.0 三个窗口/CLI 脚本在本机 Python 3.15 下另有既有段错误/断言问题（与基线一致）。
 - 提交前确认：`config/config.json`、真实钉钉凭证、状态文件未入库；版本号与 `core.APP_VERSION` 一致；`crash.log` 无新增异常；`git status` 中无测试脚本或截图残留。
 
@@ -244,10 +244,10 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - **MFAA 假完成过滤**：`_keyword_hit_valid()` 过滤「命中行及后 2 行含 0 秒用时」或「同执行段控制器初始化失败」。若某脚本真实在 0 秒内完成并输出相同关键字，会被误过滤；当前业务场景不存在此类脚本。
 - **终末地完成判定**：`DailyRewardStart` 成功事件仅锚定「日常奖励」子任务成功，不代表整条 MaaEnd 链全部成功；若需要整链成功判定需在 `core.BUILTIN_RULES` 与部署规则同步调整。
 - **`build_execution_plan()` 手动执行口径**：手动执行仍受周期完成限制（已完成仍跳过），与「手动全部重跑」的直觉存在偏差；当前按既有语义保留，如需改动需同步回归与文档。
-- **计划任务命令**：当前仍为 `--run-queue --check --quit-after`，未擅自追加 `--force-queue`；是否追加需用户确认。
+- **通知配置集中化（v1.10.39）**：「设置 → 通知」页内同时管理日常检查与自动化的渠道、钉钉机器人凭据与连通性测试；分别设置时未填独立 Webhook 且 `dingtalk_source=daily` 回退日常凭据。`--check` 属日常检查（走 `core.get_notify_channels()`），`--run-queue` 属自动化（走 `automation.notify_channels()`）。
 - **队列执行（v1.9.0 起）**：调度器 / 页面 / 执行窗口 / CLI 通过离屏断言与端到端假进程测试，含真实子进程冒烟；真实大型自动化程序的前后台配对时序未逐个实测；任务 stdout/stderr 不落盘、`.lnk` 快捷方式暂不支持。
 - **程序库主 exe 探测**：依赖目录布局（同名 exe / "maa" 关键字 / 最大体积三层猜测），对多层嵌套目录（主 exe 在子目录）只扫顶层；「从游戏列表导入」未探测到主 exe 的不列出。
-- **wait 等待步骤历史数据（已移除功能）**：v1.10.38 移除脚本链，历史配置中的 `automation.chains` 不再读取；`automation.infer_refresh_times()` 仅保留从历史配置中补充默认表外刷新时间的兼容逻辑。
+- **wait 等待步骤历史数据（已移除功能）**：v1.10.38 移除脚本链，历史配置中的 `automation.chains` 仅由 `automation.infer_game_process_names()` / `infer_refresh_times()` / `migrate_finish_v11019()` 作兼容读取，不再作为功能配置；部署配置已清除该字段，21 项 `refresh_time` 与 21 项 `game_process` 均显式给出，不会回退到历史链。
 
 **未验证 / 待验证（不要写成通过）**：
 - UI 全量走查（不同字体缩放 / 深浅主题 / 窄窗口下的布局与交互）：已按示例图核验三页与执行弹窗，其余组合低优先级补测。
