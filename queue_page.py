@@ -1156,7 +1156,9 @@ class GlobalSettingsDialog(ThemedDialog):
         self.body.addLayout(frow)
         self.lbl_final_notify = _label(
             "开启后队列结束时的日常检查会按「设置 → 通知」里的渠道与"
-            "「额外通知」档位发送一次日常检查结果；自动化的结束汇总通知不受影响。",
+            "「额外通知」档位发送一次最终结果汇总；即使当天此前已推送过，"
+            "会话结束时仍会再发一次（额外通知档位为「不发送」时除外）。"
+            "自动化的结束汇总通知不受影响。",
             10, "text_muted", wrap=True)
         self.body.addWidget(self.lbl_final_notify)
 

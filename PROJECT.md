@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.38"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.40"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -230,7 +230,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - v1.7.34 起为 onedir：产物 `dist\DailyChecker\`（`DailyChecker.exe` + `_internal\`）；部署时 `DailyChecker.exe` 与 `_internal\` 必须同级整体复制，`config_dir()` / `data_root()` 取 exe 所在目录（不是 `_internal\`）。
 - 回归脚本惯例：放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
 - 测试隔离：`core.config_dir = lambda: TMP` 整体替换函数（改缓存变量无效）；截图/审计把 `core.data_root` 指到临时目录，避免误写「今天已推送」；截图前改 `core.APP_ID` 防撞单实例。
-- 当前有效回归（Python 3.15 + PySide6 6.12）：`verify_dc_v190_queue.py`、`verify_dc_v190_scheduler.py`、`verify_dc_v19111.py`（按钮文案已按 v1.10.38 的「预览」「导入」更新）、`verify_dc_v19112.py`、`verify_dc_v19114.py`–`verify_dc_v19118.py`、`verify_dc_v19120.py`、`verify_dc_v19127.py`–`verify_dc_v19129.py`、`verify_dc_v19132.py`–`verify_dc_v19134.py`、`verify_dc_v19136.py`、`verify_dc_v19138.py`、`verify_dc_v19139.py`；其中 `verify_dc_v19132.py` 覆盖 21 项刷新时间清单与 `08:00` 剑与远征启程、`verify_dc_v19138.py` 覆盖脚本链移除、三态色条、手动重跑上限、程序库状态同源、7 天日志与 IPC 隔离、`verify_dc_v19139.py` 覆盖设置页集中配置自动化通知渠道与钉钉凭据、统一/分别切换与 `--check` 归属。
+- 当前有效回归（Python 3.15 + PySide6 6.12）：`verify_dc_v190_queue.py`、`verify_dc_v190_scheduler.py`、`verify_dc_v19111.py`（按钮文案已按 v1.10.38 的「预览」「导入」更新）、`verify_dc_v19112.py`、`verify_dc_v19114.py`–`verify_dc_v19118.py`、`verify_dc_v19120.py`、`verify_dc_v19127.py`–`verify_dc_v19129.py`、`verify_dc_v19132.py`–`verify_dc_v19134.py`、`verify_dc_v19136.py`、`verify_dc_v19138.py`、`verify_dc_v19139.py`、`verify_dc_v19140.py`；其中 `verify_dc_v19132.py` 覆盖 21 项刷新时间清单与 `08:00` 剑与远征启程、`verify_dc_v19138.py` 覆盖脚本链移除、三态色条、手动重跑上限、程序库状态同源、7 天日志与 IPC 隔离、`verify_dc_v19139.py` 覆盖设置页集中配置自动化通知渠道与钉钉凭据、统一/分别切换与 `--check` 归属、`verify_dc_v19140.py` 覆盖刷新时间检查窗口、跨天日志行时间戳过滤与会话结束汇总通知。
 - 历史失效回归：针对已移除脚本链、旧导航索引或旧按钮文案的 `_test/verify_dc_v190_queue_page.py`、`verify_dc_v190_queue_cli.py`、`verify_dc_v190_queue_window.py`、`verify_dc_v191.py`–`verify_dc_v19110.py`、`verify_dc_v19119.py`、`verify_dc_v19130.py`、`verify_dc_v19135.py` 不再作为通过基准；其中 v1.9.0 三个窗口/CLI 脚本在本机 Python 3.15 下另有既有段错误/断言问题（与基线一致）。
 - 提交前确认：`config/config.json`、真实钉钉凭证、状态文件未入库；版本号与 `core.APP_VERSION` 一致；`crash.log` 无新增异常；`git status` 中无测试脚本或截图残留。
 
@@ -242,6 +242,8 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - 托盘图标不可用时（Server Core / 资源管理器异常）关窗退化为最小化到任务栏。
 - **onedir 分发（v1.7.34）**：`DailyChecker.exe` 必须与同级 `_internal\` 一起部署/移动，单独拷走 exe 不能运行；已在本机完成构建、隔离 `--check` 冒烟与部署重启，未做代码签名与多版本 Windows 矩阵实测。
 - **MFAA 假完成过滤**：`_keyword_hit_valid()` 过滤「命中行及后 2 行含 0 秒用时」或「同执行段控制器初始化失败」。若某脚本真实在 0 秒内完成并输出相同关键字，会被误过滤；当前业务场景不存在此类脚本。
+- **日常检查窗口按刷新时间（v1.10.40）**：`app.check_since_overrides(cfg)` 由队列任务 `refresh_time` 经 `queue_engine.latest_refresh_point()` 算出 `{游戏名: epoch}`，由 `MainWindow._apply_check_windows()` 写入 `Engine.since_overrides`（`start_check` / 规则变更 / 重扫 / 重载时刷新）；刷新时间 `00:00`、未配置或映射不到检查项目的任务沿用自然日 00:00。`_keyword_hit_valid(..., window_start)` 对带 `[YYYY-MM-DD HH:MM:SS]` 行首时间戳的日志只认 `>= window_start` 的命中行与控制器失败标记，无时间戳日志维持整文件语义。队列 `Engine.scan_cycle()` 与界面 `Engine.scan_item()` 必须保持同一刷新周期口径。
+- **队列结束汇总通知（v1.10.40）**：`_maybe_queue_final_notify()` 以 `already_today=False` 调 `core.plan_notify()`，使 `daily_first` 档位在会话结束时仍放行一次最终汇总；`off` 档位、`final_check_notify=False`、用户停止、结束前检查失败/取消、无通知渠道仍拦截；「已有通知 worker 在途」时跳过且不标记已发。
 - **终末地完成判定**：`DailyRewardStart` 成功事件仅锚定「日常奖励」子任务成功，不代表整条 MaaEnd 链全部成功；若需要整链成功判定需在 `core.BUILTIN_RULES` 与部署规则同步调整。
 - **`build_execution_plan()` 手动执行口径**：手动执行仍受周期完成限制（已完成仍跳过），与「手动全部重跑」的直觉存在偏差；当前按既有语义保留，如需改动需同步回归与文档。
 - **通知配置集中化（v1.10.39）**：「设置 → 通知」页内同时管理日常检查与自动化的渠道、钉钉机器人凭据与连通性测试；分别设置时未填独立 Webhook 且 `dingtalk_source=daily` 回退日常凭据。`--check` 属日常检查（走 `core.get_notify_channels()`），`--run-queue` 属自动化（走 `automation.notify_channels()`）。

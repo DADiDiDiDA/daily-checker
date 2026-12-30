@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.39"
+APP_VERSION = "1.10.40"
 
 # ==================== 监控配置 ====================
 
@@ -2783,10 +2783,12 @@ def format_size(size_bytes: int) -> str:
 
 _ZERO_DURATION_MARK = "用时 0h 0m 0s"
 _CTRL_FAIL_MARKS = ("初始化控制器失败", "初始化控制器时发生错误")
+# 行首时间戳：[2026-12-30 08:01:38.203][INF] …（MFAA / MAA / MFW 日志通用格式）
+_LINE_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})")
 
 
-def _keyword_hit_valid(path: str, kw: str) -> bool:
-    """关键字命中后排除 MFAA 的「假完成」日志。
+def _keyword_hit_valid(path: str, kw: str, window_start: Optional[float] = None) -> bool:
+    """关键字命中后排除 MFAA 的「假完成」与「窗口外的旧日志」干扰。
 
     MFAA 控制器初始化失败（如 Win32 控制器未选择窗口）时仍会打印：
         停止前状态：SUCCEEDED
@@ -2794,14 +2796,19 @@ def _keyword_hit_valid(path: str, kw: str) -> bool:
         (用时 0h 0m 0s)
     这些行会让「任务已全部完成|停止前状态：SUCCEEDED」在日志检查/队列周期
     判定被误判为完成（2026-12-30 凌晨 4 个 PC 前台项即因此假成功）。
-    只有命中完成类关键字、且文件里确实存在可疑标记时才逐行核对；
-    其余情况保持原 _file_contains 的快速路径。
+
+    v1.10.40：window_start 给出时，按行首 [YYYY-MM-DD HH:MM:SS] 只认窗口内
+    （>= window_start）的行。MFAA 的 debug/maafw.log 等调试日志跨天累积在同一个
+    文件里（如 12-29、12-30 合在一起），当天运行把文件 mtime 刷新后，整篇扫描
+    会把昨天的 SUCCEEDED 当成今天的完成；按行时间戳过滤即可只认当天/当周期。
+    没有行时间戳的日志（或无法解析）维持原有「整文件命中即有效」行为。
     """
     if not _file_contains(path, kw):
         return False
-    if ("任务已全部完成" not in kw) and ("停止前状态" not in kw):
-        return True
-    if not any(_file_contains(path, m) for m in (_ZERO_DURATION_MARK,) + _CTRL_FAIL_MARKS):
+    need_fake_check = ("任务已全部完成" in kw) or ("停止前状态" in kw)
+    has_fake_mark = need_fake_check and any(
+        _file_contains(path, m) for m in (_ZERO_DURATION_MARK,) + _CTRL_FAIL_MARKS)
+    if window_start is None and not has_fake_mark:
         return True
     try:
         with open(path, "rb") as f:
@@ -2814,13 +2821,36 @@ def _keyword_hit_valid(path: str, kw: str) -> bool:
     except OSError:
         return True
     ctrl_failed = False
+    cur_ts: Optional[float] = None
+    seen_ts = False
+    ts_cache: Dict[str, float] = {}
     for i, line in enumerate(lines):
-        if ("启动任务开始" in line or "开始任务：" in line
-                or "准备执行任务队列" in line):
-            ctrl_failed = False
-        if "初始化控制器失败" in line or "初始化控制器时发生错误" in line:
-            ctrl_failed = True
+        m = _LINE_TS_RE.match(line)
+        if m:
+            key = m.group(1) + " " + m.group(2)
+            ts = ts_cache.get(key)
+            if ts is None:
+                try:
+                    ts = time.mktime(time.strptime(key, "%Y-%m-%d %H:%M:%S"))
+                except (ValueError, OverflowError):
+                    ts = None
+                if ts is not None:
+                    ts_cache[key] = ts
+            if ts is not None:
+                cur_ts = ts
+                seen_ts = True
+        # 有时间的日志行按时间判断窗口；文件里还没有出现过时间戳时不做窗口过滤
+        in_window = (window_start is None or not seen_ts
+                     or cur_ts is None or cur_ts >= window_start)
+        if in_window:
+            if ("启动任务开始" in line or "开始任务：" in line
+                    or "准备执行任务队列" in line):
+                ctrl_failed = False
+            if "初始化控制器失败" in line or "初始化控制器时发生错误" in line:
+                ctrl_failed = True
         if kw not in line:
+            continue
+        if not in_window:
             continue
         # 用时行可能在命中行的下一行，向后多看两行
         if _ZERO_DURATION_MARK in "\n".join(lines[i:i + 3]):
@@ -3143,7 +3173,8 @@ class Engine:
             for _name, mt, path in items:
                 try:
                     scanned += 1
-                    if any(_keyword_hit_valid(path, kw) for kw in kws):
+                    if any(_keyword_hit_valid(path, kw, window_start=window_start)
+                           for kw in kws):
                         return True, scanned, "", float(mt)
                 except Exception:
                     continue

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import winreg
+from typing import Optional
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter,
@@ -170,6 +171,42 @@ def _auto_status_label(status: str) -> str:
 def _queue_trigger_label(trigger: str) -> str:
     return {"manual": "手动执行", "cli": "命令行执行"}.get(
         str(trigger or ""), "手动执行")
+
+
+def check_since_overrides(cfg: dict, now: Optional[float] = None) -> dict:
+    """按队列任务的日常刷新时间，计算日常检查「当天」窗口起点 {游戏名: epoch}。
+
+    v1.10.40：界面日常检查原先对所有游戏都用自然日 00:00 起算，刷新时间不在
+    00:00 的程序（如 08:00 的剑与远征启程、众神派对）一过午夜就被误报「未完成」，
+    与队列的「当周期日志」判定打架。这里复用队列的刷新时间与最近刷新点算法：
+    08:00 刷新的程序在次日 07:59 之前，检查窗口起点仍为前一天 08:00。
+    未配置刷新时间、刷新时间为 00:00 或映射不到检查项目的任务不放进 overrides，
+    沿用自然日 00:00 窗口。
+    """
+    out: dict = {}
+    now = time.time() if now is None else now
+    try:
+        q = qe.queue_cfg(cfg)
+        settings = q["settings"]
+        for it in q["items"]:
+            rt = qe.item_refresh_time(it, settings)
+            if not rt or rt == "00:00":
+                continue
+            rp = qe.latest_refresh_point(now, rt)
+            prog_name = str(it.get("program") or "").strip()
+            prog = qe.resolve_program_ref(cfg, prog_name) if prog_name else None
+            cands = [it.get("name"), prog_name,
+                     (prog or {}).get("name") if isinstance(prog, dict) else ""]
+            paths = [it.get("path"),
+                     (prog or {}).get("path") if isinstance(prog, dict) else ""]
+            gname = core.match_game_name(cfg, cands, paths=paths)
+            if not gname:
+                continue
+            prev = out.get(gname)
+            out[gname] = rp if prev is None else min(prev, rp)
+    except Exception:
+        return out
+    return out
 
 
 class AutoNotifySender:
@@ -2029,10 +2066,13 @@ class MainWindow(QWidget):
                                 only_ids=list(self._queue_only_ids or []) or None)
 
     def _maybe_queue_final_notify(self, status: str) -> bool:
-        """队列会话结束时是否发送一次日常检查通知（v1.10.31，final_check_notify）。
+        """队列会话结束时发送一次日常检查汇总通知（v1.10.31，final_check_notify）。
 
-        发送口径与日常检查完全一致：渠道、钉钉机器人与「额外通知」三档均遵循
-        「设置 → 通知」；不弹预览、不重复发（今日已推且档位为仅每日首次时跳过）。
+        发送口径：渠道、钉钉机器人与「额外通知」档位（不发送时不发）都遵循
+        「设置 → 通知」；不弹预览。
+        v1.10.40：不再受「仅每日首次 / 今日已推送」限制——会话开始时（或当天更早）
+        已经推过一次日常检查，结束时仍会再发一次最终结果汇总，避免早上收到的是
+        刚开始时的全未完成快照、真正跑完后的结果反而一条都不发。
         """
         if (status == "stopped" or getattr(self, "_force_pause_pending", None)
                 or getattr(self, "_queue_final_notified", False)
@@ -2046,10 +2086,11 @@ class MainWindow(QWidget):
             return False
         chans = core.get_notify_channels(self.cfg)
         mode = core.auto_notify_mode(self.cfg)
-        already = core.notified_today(self.cfg)
+        # 会话结束汇总按「本次会话的最终结果」发送：already_today 传 False，
+        # 让 daily_first 档位也放行（off 档位仍会由 plan_notify 拦下）。
         ok, source = core.plan_notify(
             cli_mode=False, cli_notify=False, auto=True,
-            cancelled=False, channels=chans, already_today=already,
+            cancelled=False, channels=chans, already_today=False,
             auto_mode=mode)
         if not ok or not getattr(self, "last_result", None):
             return False
@@ -2649,6 +2690,17 @@ class MainWindow(QWidget):
         if not self.isVisible() and self.tray is not None:
             self.tray.notify("正在检查", "正在检查游戏日常，完成后托盘角标会更新")
 
+    def _apply_check_windows(self) -> None:
+        """日常检查前按各程序刷新时间刷新「当天」窗口起点（v1.10.40）。
+
+        检查引擎的 since_overrides 为空时全部按自然日 00:00；有刷新时间（非
+        00:00）的程序按最近刷新点起算，避免刷新点之前的误报未完成。
+        """
+        try:
+            self.engine.since_overrides = check_since_overrides(self.cfg)
+        except Exception:
+            self.engine.since_overrides = {}
+
     def start_check(self, silent: bool = False, post_check: bool = False) -> None:
         if self.check_worker and self.check_worker.isRunning():
             if post_check:
@@ -2697,6 +2749,7 @@ class MainWindow(QWidget):
             self._complete_cli_round()
             return
 
+        self._apply_check_windows()
         self.check_worker = CheckWorker(self.engine, games)
         self.check_worker.item_ready.connect(self._on_item_checked)
         self.check_worker.progress.connect(self._on_check_progress)
@@ -3378,6 +3431,7 @@ class MainWindow(QWidget):
     def _after_rule_change(self, rescan: bool = False) -> None:
         """规则库变动后刷新页面；rescan=True 时把引用它的游戏全部重扫。"""
         if rescan:
+            self._apply_check_windows()
             for it in self.games:
                 self._sync_item_rule(it)
                 if not it.excluded:
@@ -3410,6 +3464,7 @@ class MainWindow(QWidget):
 
     def _reload_games(self) -> None:
         """游戏清单增删后重建条目：老游戏保留已有结果，新游戏立刻查一次。"""
+        self._apply_check_windows()
         fresh = {g.name: g for g in self.engine.collect()}
         old = {g.name: g for g in getattr(self, "games", [])}
         games = []
@@ -3446,6 +3501,7 @@ class MainWindow(QWidget):
 
     def _rescan_one(self, it) -> None:
         if not it.excluded:
+            self._apply_check_windows()
             self.engine.scan_item(it)
             self._refresh_game_row(it)
             self.page_home.refresh_stats()
