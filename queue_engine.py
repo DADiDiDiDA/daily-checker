@@ -1001,6 +1001,38 @@ def remove_item_state(item_id: str) -> None:
         save_queue_state(st)
 
 
+def last_queue_run_records() -> dict:
+    """从 queue_state 的 last_run 提取每个程序最近的运行记录（v1.10.35）。
+
+    返回 {名称: {"time": "MM-DD HH:MM", "status", "detail", "attempt",
+    "ts", "source": "queue"}}；名称优先用关联程序库条目名（program），
+    否则任务名。供程序库页与脚本链运行记录合并展示（信息共享）。"""
+    out: Dict[str, dict] = {}
+    lr = (load_queue_state().get("last_run") or {})
+    if not isinstance(lr, dict):
+        return out
+    for e in (lr.get("entries") or []):
+        if not isinstance(e, dict):
+            continue
+        status = str(e.get("status") or "")
+        if status not in ("done", "failed", "timeout", "skipped", "running"):
+            continue
+        ended = str(e.get("ended_at") or "")
+        ts = parse_time(ended) or 0.0
+        name = (str(e.get("program") or "").strip()
+                or str(e.get("name") or "").strip())
+        if not name:
+            continue
+        cur = out.get(name)
+        if cur is None or ts >= float(cur.get("ts") or 0.0):
+            out[name] = {"time": ended[5:16] if len(ended) >= 16 else ended,
+                         "status": status,
+                         "detail": str(e.get("detail") or ""),
+                         "attempt": max(0, int(_to_number(e.get("attempt", 0), 0))),
+                         "ts": ts, "source": "queue"}
+    return out
+
+
 # ==================== 可执行判定 ====================
 
 def item_refresh_time(item: dict, settings: dict) -> str:

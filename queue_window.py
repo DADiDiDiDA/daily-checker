@@ -98,8 +98,8 @@ class SlotCard(Card):
         self.entry = entry
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(11, 8, 11, 8)
-        body.setSpacing(4)
+        body.setContentsMargins(10, 7, 10, 7)
+        body.setSpacing(3)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.addLayout(body)
 
@@ -228,8 +228,8 @@ class QueueExecWindow(QWidget):
         super().__init__(parent, Qt.Window)
         self.cfg = cfg
         self.setWindowTitle("%s · 队列执行" % core.APP_NAME)
-        self.setMinimumSize(700, 480)
-        self.resize(920, 640)
+        self.setMinimumSize(660, 430)
+        self.resize(860, 560)
         self._running = False
         self._entries: list = []
         self._run_id = ""
@@ -244,6 +244,8 @@ class QueueExecWindow(QWidget):
         self._wait_ph = None
         self._show_completed = bool(
             qe.queue_cfg(cfg)["settings"].get("show_completed", False))
+        # v1.10.35：待执行行的「N 秒后重跑」倒计时逐秒刷新（行对象 + 对应条目）
+        self._pend_rows: list = []
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -255,8 +257,8 @@ class QueueExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 12)
-        root.setSpacing(8)
+        root.setContentsMargins(10, 8, 10, 10)
+        root.setSpacing(6)
 
         # 顶栏：标题 + 状态摘要 + 显示已完成 + 停止（紧凑一行）
         head = QHBoxLayout()
@@ -288,7 +290,7 @@ class QueueExecWindow(QWidget):
         self.pending_lbl = _label("", 11, "text_muted", bold=True)
         self.pending_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         root.addWidget(self.pending_lbl)
-        self._pend_scroll, self._pend_holder, self._pend_lay = self._make_list(118)
+        self._pend_scroll, self._pend_holder, self._pend_lay = self._make_list(92)
         root.addWidget(self._pend_scroll)
 
         # 已完成 / 失败列表（默认隐藏）
@@ -301,12 +303,14 @@ class QueueExecWindow(QWidget):
         self.done_scroll.setFrameShape(QFrame.NoFrame)
         self.done_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.done_scroll.setWidget(self.done_holder)
-        self.done_scroll.setFixedHeight(118)
+        self.done_scroll.setFixedHeight(92)
         self.done_scroll.setVisible(False)
         root.addWidget(self.done_scroll)
 
         # 调度日志
-        self.log_caption = _label("调度日志（不采集任务 stdout/stderr）", 10, "text_muted")
+        self.log_caption = _label("调度日志", 10, "text_muted")
+        self.log_caption.setToolTip("只记录调度与生命周期事件，不采集任务 stdout/stderr"
+                                    "（任务自身日志在自动化程序的 logs 目录）")
         root.addWidget(self.log_caption)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
@@ -572,6 +576,7 @@ class QueueExecWindow(QWidget):
 
     def _rebuild_pending(self) -> None:
         self._clear(self._pend_lay)
+        self._pend_rows = []
         pending = [(i, e) for i, e in enumerate(self._entries)
                    if e.get("status") == "pending"]
         if not pending and self._waiting and self._wait_items:
@@ -609,9 +614,13 @@ class QueueExecWindow(QWidget):
                 detail = str(e.get("detail") or "")
                 if e.get("extra_retry") and detail:
                     detail = "补跑一次 · " + detail
-            self._pend_lay.addWidget(_PlanRow(
+            row_w = _PlanRow(
                 i, kind, str(e.get("name") or "未命名任务"), detail,
-                status_txt, "text_muted"))
+                status_txt, "text_muted")
+            self._pend_lay.addWidget(row_w)
+            if ra and ra > now:
+                self._pend_rows.append((e, self._pend_lay.itemAt(
+                    self._pend_lay.count() - 1)))
         self._pend_lay.addStretch(1)
 
     def _rebuild_done(self) -> None:
@@ -665,6 +674,7 @@ class QueueExecWindow(QWidget):
                 self._wait_ph.setText(self._wait_placeholder_text())
             self._update_summary_status()
             return
+        self._tick_pending()
         if not self._slot_cards:
             return
         now = time.time()
@@ -677,6 +687,35 @@ class QueueExecWindow(QWidget):
             started = qe.parse_time(e.get("started_at"))
             elapsed = int(now - started) if started else int(e.get("elapsed_sec") or 0)
             card.update_entry(e, max(0, elapsed))
+
+    def _tick_pending(self) -> None:
+        """待执行行的重跑倒计时逐秒刷新；到点后重建一次（v1.10.35）。
+
+        任务状态翻转本身由 entry 事件即时重建（当前任务一结束，下一项立刻
+        从待执行进入槽位）；这里只负责等待中数字不走。"""
+        if not self._pend_rows:
+            return
+        now = time.time()
+        expired = False
+        for e, item in self._pend_rows:
+            row = item.widget() if item is not None else None
+            if row is None:
+                expired = True
+                continue
+            try:
+                ra = float(e.get("retry_after") or 0)
+            except (TypeError, ValueError):
+                ra = 0.0
+            if ra and ra > now:
+                left = int(ra - now)
+                d = ("%s 秒后重跑" % left) + (
+                    (" · " + str(e.get("detail") or "")) if e.get("detail") else "")
+                row.detail_lbl.setText(d)
+                row.detail_lbl.setToolTip(d)
+            else:
+                expired = True
+        if expired:
+            self._rebuild_pending()
 
     def _on_show_completed(self, on: bool) -> None:
         self._show_completed = bool(on)

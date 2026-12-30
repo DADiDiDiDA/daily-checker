@@ -19,6 +19,7 @@ from widgets import ThemedCombo
 import automation
 import core
 import history
+import queue_engine as qe
 from automation_page import (
     _Badge, _ConfirmDialog, _EmptyState, _IconBtn, _ProgramDialog,
     _ProgImportDialog, _SectionCard, _btn, _label, _line_edit,
@@ -150,7 +151,7 @@ class ProgramsPage(QWidget):
                 action_text="清除筛选", action_cb=self._clear_filter))
         else:
             daily = history.latest_by_game()
-            runs = automation.last_run_by_program()
+            runs = self._merged_runs()
             for p in progs:
                 stem = os.path.splitext(os.path.basename(str(p.get("path") or "")))[0]
                 row = ProgramRow(p, daily=daily.get(p["name"]),
@@ -164,10 +165,35 @@ class ProgramsPage(QWidget):
             "显示 %d / %d 个程序 · 步骤完成后可从中选择"
             % (len(progs), len(all_progs)) if all_progs else "")
 
+    def showEvent(self, e) -> None:
+        # v1.10.35：切到程序库页时即时刷新最近检查 / 最近运行，避免后台
+        # 检查或队列轮次结束后仍显示旧结果
+        super().showEvent(e)
+        try:
+            self.refresh_program_records()
+        except Exception:
+            pass
+
+    def _merged_runs(self) -> dict:
+        """脚本链运行记录 + 队列运行记录合并（v1.10.35 信息共享）。
+
+        同名取时间较新的一条：队列记录来自 queue_state 的 last_run
+        （queue_engine.last_queue_run_records），脚本链记录来自 auto-日期.log。"""
+        runs = dict(automation.last_run_by_program())
+        try:
+            q_runs = qe.last_queue_run_records()
+        except Exception:
+            q_runs = {}
+        for name, rec in q_runs.items():
+            cur = runs.get(name)
+            if cur is None or str(rec.get("time") or "") > str(cur.get("time") or ""):
+                runs[name] = rec
+        return runs
+
     def refresh_program_records(self) -> None:
-        """检查完成后刷新卡片的最近日常结果 / 最近运行记录（不重建、不丢展开态）。"""
+        """检查/队列结束后刷新卡片的最近日常结果 / 最近运行（不重建、不丢展开态）。"""
         daily = history.latest_by_game()
-        runs = automation.last_run_by_program()
+        runs = self._merged_runs()
         for row in self.findChildren(ProgramRow):
             stem = os.path.splitext(os.path.basename(row._path))[0]
             row.set_records(daily.get(row.prog_name),

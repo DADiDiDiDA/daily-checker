@@ -1821,16 +1821,33 @@ class ProgramRow(Card):
             ("最近一次日常检查：%s %s" % (d.get("time", ""), d.get("detail", "")))
             if d else "还没有该游戏的日常检查记录")
 
-        d_txt = ("最近检查 %s %s" % (str(d.get("time") or "")[5:16], d.get("detail") or "")
+        d_txt = ("最近检查 %s %s" % (str(d.get("time") or "")[5:16], badge[0])
                  if d else "最近检查 暂无记录")
         r = self._last_run
-        st_desc = {"running": "运行中", "done": "完成",
-                   "failed": "失败", "cancelled": "已取消"}.get(
-                       r.get("status") if r else "", "")
+        st_desc = {"running": "运行中", "done": "完成", "failed": "失败",
+                   "timeout": "失败", "skipped": "已跳过",
+                   "cancelled": "已取消"}.get(
+                       str(r.get("status") or "") if r else "", "")
         r_txt = ("最近运行 %s %s" % (r.get("time", ""), st_desc)
                  if r else "最近运行 暂无记录")
+        # v1.10.35：meta 行只放短词（未完成/完成…），完整说明进 tooltip，
+        # 不再出现长文案被省略/遮掩（如「日常未完成」被裁成「常未完成」）
         self.meta_lbl.setText("　·　".join((d_txt, r_txt)))
-        self.meta_lbl.setToolTip("　·　".join((d_txt, r_txt)))
+        tips = []
+        if d:
+            tips.append("最近检查：%s %s" % (d.get("time", ""), d.get("detail", "")))
+        if r:
+            src = "队列" if str(r.get("source") or "") == "queue" else "脚本链"
+            try:
+                att = int(r.get("attempt") or 0)
+            except (TypeError, ValueError):
+                att = 0
+            det = str(r.get("detail") or "")
+            tips.append("最近运行（%s）：%s %s%s%s" % (
+                src, r.get("time", ""), st_desc,
+                (" · 尝试 %d 次" % att) if att > 1 else "",
+                ("\n" + det) if det else ""))
+        self.meta_lbl.setToolTip("\n".join(tips) if tips else "　·　".join((d_txt, r_txt)))
 
         lines = []
         if self._path:

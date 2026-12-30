@@ -2240,7 +2240,15 @@ class MainWindow(QWidget):
             msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad)
         self.page_queue.set_status(msg + "（日志：queue_logs/）")
         self.toast.show_text(msg, ok=(status == "done"))
-        self._auto_notify_queue_summary(summary)
+        # v1.10.35：本轮有条目才发汇总（CLI 无可执行任务时不再发空汇总）
+        if entries:
+            self._auto_notify_queue_summary(summary)
+        if hasattr(self, "page_programs"):
+            # v1.10.35：队列轮次结束同步刷新程序库卡片的最近运行（队列 ↔ 链信息共享）
+            try:
+                self.page_programs.refresh_program_records()
+            except Exception:
+                pass
         if self.queue_win is not None:
             self.queue_win.apply_event({"kind": "run_done", "status": status,
                                         "last_run": summary})
@@ -2532,6 +2540,12 @@ class MainWindow(QWidget):
         self._stop_queue_watch()
         self.page_queue.set_running(False)
         self._maybe_queue_final_notify(status)
+        # v1.10.35：整个会话真正结束（非用户停止 / 非强制暂停 / 非 CLI）后
+        # 自动关闭执行窗口；最终汇总已在最后一轮 _on_queue_done 发出
+        if (status != "stopped" and self.queue_win is not None
+                and not getattr(self, "_force_pause_pending", None)
+                and not getattr(self, "_cli_seq_active", False)):
+            QTimer.singleShot(1500, self._close_queue_window)
         if getattr(self, "_force_pause_pending", None):
             if getattr(self, "_cli_seq_active", False):
                 self._cli_exit_code = 1
