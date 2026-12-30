@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.35"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.36"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -849,3 +849,11 @@ python app.py --check            # 命令行跑一轮，不发通知
 - **程序库（programs_page.py / automation_page.py）**：`_merged_runs()` 合并脚本链（auto-日期.log 解析）与队列运行记录（`queue_engine.last_queue_run_records()`，program 关联名优先、同名取较新）；`showEvent` 切页即时刷新；`ProgramRow.set_records()` meta 行改短词（最近检查 未完成 / 最近运行 完成…，timeout→失败、skipped→已跳过），完整说明（含来源「队列/脚本链」与尝试次数）进悬停提示——修复「日常未完成」等长文案在省略标签里被裁成「常未完成」的遮掩问题。
 - **验证**：新增 `_test/verify_dc_v19135.py` 22 项全过；既有回归通过。
 - **文档与版本**：README / PROJECT / update.md 同步；`core.APP_VERSION="1.10.35"`。
+
+## v1.10.36 补记：界面层次感优化 + 队列任务「单独运行」按钮
+
+- **队列执行页（queue_page.py）**：工具栏放入圆角面板卡片（`_bar_card`），列表上方增加「任务列表」区块标题（强调色竖条 + 副提示）；任务卡左侧按运行类别画色条（前台=强调蓝 / 后台=成功绿 / 单独运行=橙），名称字号 13 加粗；每张任务卡新增「▶ 单独运行」图标按钮（`QueueItemCard.run_requested` → `QueuePage._run_single()`）：解析程序库引用 / 任务路径并直调 `automation.launch_program()`，不经过队列调度与日志判定，py 类型映射 python；程序库缺失 / 无路径给出提示；通过 `QueuePage.toast_msg`（app 接线到全局 toast）与状态行反馈，并写一条队列日志。空任务列表改为带标题的空态卡片。
+- **队列执行窗（queue_window.py）**：顶栏强调色竖条 + 15px 标题 + 状态胶囊 + 分隔线；运行槽位卡 `SlotCard.paintEvent` 改用强调色边框 + 左侧强调色条（视觉主体）；待执行 / 已完成列表与调度日志分别装入圆角分区面板（`pend_panel` / `done_panel` / `log_panel`），日志面板凹陷区分；主题切换经 `_style_hierarchy()` 同步刷新分区样式；显隐逻辑保持旧接口兼容（`pending_lbl` / `_pend_scroll` / `done_scroll`）。
+- **程序库（programs_page.py / automation_page.py）**：列表上方新增「程序列表」区块标题（强调条 + 来源提示：最近检查来自日常记录 · 最近运行合并脚本链与队列执行）；`ProgramRow` 左侧按类型画色条（程序=强调蓝 / 脚本=橙 / 批处理=绿）。
+- **验证**：新增 `_test/verify_dc_v19136.py` 18 项全过（单独运行按钮/信号/launch 调用与异常提示/py 映射；执行窗分区与显隐；程序库层次与绘制）；既有队列页 / 执行窗回归通过。
+- **文档与版本**：README / PROJECT / update.md 同步；`core.APP_VERSION="1.10.36"`。

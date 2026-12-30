@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -918,6 +919,7 @@ class MainWindow(QWidget):
         self.page_queue.config_changed.connect(self._on_queue_cfg_changed)
         self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
+        self.page_queue.toast_msg.connect(lambda msg: self.toast.show_text(msg))
 
         for page in (self.page_home, self.page_games, mp.folder, mp.rules,
                      mp.games, self.page_auto, self.page_programs, self.page_logs,
@@ -4830,7 +4832,14 @@ def main() -> int:
         app.setWindowIcon(QIcon(icon_file))
 
     # ---------- 单实例 ----------
-    ipc_key = core.APP_ID + ".single"
+    # v1.10.36：IPC 名按配置目录隔离。源码调试实例（配置落在源码目录）与打包
+    # 实例（配置在部署目录）以前共用同一个 DailyChecker.single，调试实例会把
+    # 计划任务/CLI 的 --run-queue 请求抢走；它队列为空会直接「没有任务」退出，
+    # 导致 01:00 的自动化看似没启动（2026-12-30 凌晨事故）。
+    _cfg_tag = hashlib.sha1(
+        os.path.normcase(os.path.abspath(core.config_dir())).encode("utf-8")
+    ).hexdigest()[:10]
+    ipc_key = core.APP_ID + ".single." + _cfg_tag
     probe = QLocalSocket()
     probe.connectToServer(ipc_key)
     if probe.waitForConnected(400):

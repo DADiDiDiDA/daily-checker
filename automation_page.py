@@ -1705,6 +1705,7 @@ class ProgramRow(Card):
 
         path, args, interp = self._path, self._args, self._interp
         t = str(prog.get("type") or "exe")
+        self._type = t
 
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -1895,6 +1896,14 @@ class ProgramRow(Card):
         else:
             painter.setPen(QPen(qc(p.border, 0.16), 1))
         painter.drawPath(path)
+        # v1.10.36：左侧类型色条（程序=强调色 / 脚本=橙 / 批处理=绿），提升卡片层次
+        t = getattr(self, "_type", "exe")
+        col = (p.warning if t in ("python", "wait") else
+               p.success if t == "bat" else p.accent)
+        bar = QRectF(1.5, 9.0, 3.0, max(4.0, rect.height() - 18.0))
+        bp = QPainterPath()
+        bp.addRoundedRect(bar, 1.5, 1.5)
+        painter.fillPath(bp, qc(col, 0.85))
         painter.end()
 
 

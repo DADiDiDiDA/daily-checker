@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea,
                                QVBoxLayout, QWidget)
 
-from theme import GLYPH, THEME, glyph_font, rgba, tint
+from theme import GLYPH, THEME, glyph_font, rgba, scoped, tint
 from widgets import ThemedCombo
 
 import automation
@@ -91,6 +91,19 @@ class ProgramsPage(QWidget):
         filter_card.lay.addLayout(frow)
         root.addWidget(filter_card)
 
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(2, 2, 2, 0)
+        head_row.setSpacing(6)
+        self._sec_bar = QFrame()
+        self._sec_bar.setFixedSize(4, 14)
+        head_row.addWidget(self._sec_bar)
+        head_row.addWidget(_label("程序列表", 13, "text", bold=True))
+        self.sec_hint_lbl = _label("最近检查来自日常记录 · 最近运行合并脚本链与队列执行",
+                                   10, "text_muted")
+        head_row.addWidget(self.sec_hint_lbl)
+        head_row.addStretch(1)
+        root.addLayout(head_row)
+
         holder = QWidget()
         self.prog_lay = QVBoxLayout(holder)
         self.prog_lay.setContentsMargins(0, 0, 2, 0)
@@ -111,6 +124,11 @@ class ProgramsPage(QWidget):
         self.btn_view_logs.clicked.connect(self.open_logs_requested.emit)
         foot.addWidget(self.btn_view_logs)
         root.addLayout(foot)
+        self._style_hierarchy()
+
+    def _style_hierarchy(self) -> None:
+        p = THEME.p
+        scoped(self._sec_bar, f"background:{p.accent};border-radius:2px;")
 
     def _on_filter(self, *_args) -> None:
         self._query = self.ed_search.text().strip().lower()
@@ -298,5 +316,6 @@ class ProgramsPage(QWidget):
             self.toast_msg.emit("已从游戏列表导入 %d 个程序（自动填入可识别的启动参数）" % n)
 
     def refresh_theme(self) -> None:
+        self._style_hierarchy()
         _restyle_auto_ui(self)
         self.reload()

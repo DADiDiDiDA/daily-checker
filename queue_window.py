@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QRectF, QTimer, Signal
+from PySide6.QtGui import QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
 
-from theme import THEME, rgba, scoped, tint
+from theme import THEME, card_color, qc, rgba, scoped, tint
 from pages import retint_subtree
 from widgets import Card, ElideLabel, ToggleSwitch
 
@@ -161,6 +161,24 @@ class SlotCard(Card):
         self.detail_lbl.setText(detail)
         self.detail_lbl.setToolTip(detail)
 
+    def paintEvent(self, e) -> None:
+        """运行槽位卡：强调左边条 + 主题强调色边框，作为页面视觉焦点（v1.10.36）。"""
+        p = THEME.p
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        rad = self.radius()
+        path = QPainterPath()
+        path.addRoundedRect(rect, rad, rad)
+        painter.fillPath(path, card_color(p, hover=False))
+        painter.setPen(QPen(qc(p.accent, 0.42), 1))
+        painter.drawPath(path)
+        bar = QRectF(1.5, 9.0, 3.0, max(4.0, rect.height() - 18.0))
+        bp = QPainterPath()
+        bp.addRoundedRect(bar, 1.5, 1.5)
+        painter.fillPath(bp, qc(p.accent, 0.92))
+        painter.end()
+
 
 class _PlanRow(QFrame):
     """待执行 / 已完成列表里的紧凑行：序号 + 类型 + 名称 + 说明 + 状态/用时。"""
@@ -257,15 +275,19 @@ class QueueExecWindow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 10)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(8)
 
-        # 顶栏：标题 + 状态摘要 + 显示已完成 + 停止（紧凑一行）
+        # 顶栏：强调色条 + 标题 + 状态胶囊 + 显示已完成 + 停止（紧凑一行）
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.title_lbl = _label("队列执行", 14, "text", bold=True)
+        self._head_bar = QFrame()
+        self._head_bar.setFixedSize(4, 18)
+        head.addWidget(self._head_bar)
+        self.title_lbl = _label("队列执行", 15, "text", bold=True)
         head.addWidget(self.title_lbl)
-        self.status_lbl = _label("", 11, "text_muted")
+        self.status_lbl = _label("", 11, "text_dim")
+        self.status_lbl.setObjectName("queueStatusPill")
         head.addWidget(self.status_lbl, 1)
         head.addWidget(_label("显示已完成", 10, "text_muted"))
         self.sw_show = ToggleSwitch(self._show_completed)
@@ -277,8 +299,11 @@ class QueueExecWindow(QWidget):
         self.btn_stop.setVisible(False)
         head.addWidget(self.btn_stop)
         root.addLayout(head)
+        self._hsep = QFrame()
+        self._hsep.setFixedHeight(1)
+        root.addWidget(self._hsep)
 
-        # 运行槽位（单任务单槽 / 双任务左右分屏）
+        # 运行槽位（单任务单槽 / 双任务左右分屏）——视觉主体
         self.slots_wrap = QWidget()
         self.slots_wrap.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.slots_lay = QHBoxLayout(self.slots_wrap)
@@ -286,14 +311,25 @@ class QueueExecWindow(QWidget):
         self.slots_lay.setSpacing(8)
         root.addWidget(self.slots_wrap)
 
-        # 待执行计划（实时刷新：运行中新增/到刷新点的任务会出现在这里）
-        self.pending_lbl = _label("", 11, "text_muted", bold=True)
+        # 待执行计划（面板分组：实时刷新）
+        self.pend_panel = QFrame()
+        pp_lay = QVBoxLayout(self.pend_panel)
+        pp_lay.setContentsMargins(8, 6, 8, 8)
+        pp_lay.setSpacing(4)
+        self.pending_lbl = _label("", 11, "text_dim", bold=True)
         self.pending_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        root.addWidget(self.pending_lbl)
-        self._pend_scroll, self._pend_holder, self._pend_lay = self._make_list(92)
-        root.addWidget(self._pend_scroll)
+        pp_lay.addWidget(self.pending_lbl)
+        self._pend_scroll, self._pend_holder, self._pend_lay = self._make_list(86)
+        pp_lay.addWidget(self._pend_scroll)
+        self.pend_panel.setVisible(False)
+        root.addWidget(self.pend_panel)
 
         # 已完成 / 失败列表（默认隐藏）
+        self.done_panel = QFrame()
+        dp_lay = QVBoxLayout(self.done_panel)
+        dp_lay.setContentsMargins(8, 6, 8, 8)
+        dp_lay.setSpacing(4)
+        dp_lay.addWidget(_label("已完成 / 失败", 11, "text_dim", bold=True))
         self.done_holder = QWidget()
         self.done_lay = QVBoxLayout(self.done_holder)
         self.done_lay.setContentsMargins(0, 0, 0, 0)
@@ -303,26 +339,63 @@ class QueueExecWindow(QWidget):
         self.done_scroll.setFrameShape(QFrame.NoFrame)
         self.done_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.done_scroll.setWidget(self.done_holder)
-        self.done_scroll.setFixedHeight(92)
+        self.done_scroll.setFixedHeight(86)
         self.done_scroll.setVisible(False)
-        root.addWidget(self.done_scroll)
+        dp_lay.addWidget(self.done_scroll)
+        self.done_panel.setVisible(False)
+        root.addWidget(self.done_panel)
 
-        # 调度日志
-        self.log_caption = _label("调度日志", 10, "text_muted")
+        # 调度日志（凹陷面板，与上方卡片区分层次）
+        self.log_panel = QFrame()
+        lp_lay = QVBoxLayout(self.log_panel)
+        lp_lay.setContentsMargins(10, 7, 10, 9)
+        lp_lay.setSpacing(5)
+        lh = QHBoxLayout()
+        lh.setSpacing(6)
+        dot = QLabel("●")
+        fdot = QFont("Microsoft YaHei UI")
+        fdot.setPixelSize(8)
+        dot.setFont(fdot)
+        dot.setProperty("_fg_key", "accent")
+        tint(dot, THEME.p.accent)
+        lh.addWidget(dot)
+        self.log_caption = _label("调度日志", 10, "text_dim", bold=True)
         self.log_caption.setToolTip("只记录调度与生命周期事件，不采集任务 stdout/stderr"
                                     "（任务自身日志在自动化程序的 logs 目录）")
-        root.addWidget(self.log_caption)
+        lh.addWidget(self.log_caption)
+        lh.addWidget(_label("仅调度与生命周期，不采集 stdout/stderr", 10, "text_muted"), 1)
+        lp_lay.addLayout(lh)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumBlockCount(500)
         f = QFont("Consolas")
         f.setPixelSize(11)
         self.log_box.setFont(f)
+        self.log_box.setStyleSheet("QPlainTextEdit{background:transparent;border:none;"
+                                   "padding:0px;}")
+        lp_lay.addWidget(self.log_box, 1)
+        root.addWidget(self.log_panel, 1)
+        self._style_hierarchy()
+
+    def _style_hierarchy(self) -> None:
+        """主题/层级样式：顶栏条、状态胶囊、分区面板（v1.10.36）。"""
         p = THEME.p
+        scoped(self, f"background:{p.bg};color:{p.text};")
+        scoped(self._head_bar, f"background:{p.accent};border-radius:2px;")
+        scoped(self._hsep, f"background:{rgba(p.border, 0.12)};")
+        self.status_lbl.setStyleSheet(
+            f"QLabel{{background:{rgba(p.text, 0.055)};border-radius:9px;"
+            f"padding:2px 9px;color:{p.text_dim};}}")
+        panel_decl = (f"background:{rgba(p.text, 0.028)};"
+                      f"border:1px solid {rgba(p.border, 0.09)};border-radius:10px;")
+        for w in (self.pend_panel, self.done_panel):
+            scoped(w, panel_decl)
+        scoped(self.log_panel,
+               f"background:{rgba(p.text, 0.045)};"
+               f"border:1px solid {rgba(p.border, 0.10)};border-radius:10px;")
         self.log_box.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
-        root.addWidget(self.log_box, 1)
+            f"QPlainTextEdit{{background:transparent;border:none;padding:0px;"
+            f"color:{p.text_dim};}}")
 
     def _make_list(self, height: int):
         holder = QWidget()
@@ -512,7 +585,7 @@ class QueueExecWindow(QWidget):
         self._load_log_tail()
 
     def refresh_theme(self) -> None:
-        scoped(self, f"background:{THEME.p.bg};color:{THEME.p.text};")
+        self._style_hierarchy()
         retint_subtree(self)
         p = THEME.p
         self.btn_stop.setStyleSheet(
@@ -520,9 +593,6 @@ class QueueExecWindow(QWidget):
             f"border-radius:7px;padding:0 11px;}}"
             f"QPushButton:hover{{background:{rgba(p.danger,0.24)};color:#FFFFFF;}}")
         self.sw_show.update()
-        self.log_box.setStyleSheet(
-            f"QPlainTextEdit{{background:{rgba(p.text,0.05)};border:none;"
-            f"border-radius:8px;color:{p.text_dim};padding:7px;}}")
         self._rebuild()
         self._update_summary_status()
 
@@ -583,6 +653,7 @@ class QueueExecWindow(QWidget):
             self.pending_lbl.setText("等待刷新点（%d）" % len(self._wait_items))
             self.pending_lbl.setVisible(True)
             self._pend_scroll.setVisible(True)
+            self.pend_panel.setVisible(True)
             for i, w in enumerate(self._wait_items):
                 rt = str(w.get("refresh_time") or "")
                 self._pend_lay.addWidget(_PlanRow(
@@ -595,6 +666,7 @@ class QueueExecWindow(QWidget):
         self.pending_lbl.setText("待执行（%d）" % len(pending) if pending else "")
         self.pending_lbl.setVisible(bool(pending))
         self._pend_scroll.setVisible(bool(pending))
+        self.pend_panel.setVisible(bool(pending))
         if not pending:
             return
         now = time.time()
@@ -629,6 +701,7 @@ class QueueExecWindow(QWidget):
                     if e.get("status") in ("done", "failed", "timeout", "skipped")]
         show = bool(self._show_completed) and bool(finished)
         self.done_scroll.setVisible(show)
+        self.done_panel.setVisible(show)
         if not show:
             return
         for i, e in finished:

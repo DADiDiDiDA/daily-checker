@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEd
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from theme import GLYPH, THEME, flat, glyph_font, icon_font_family, rgba, scoped, tint
+from theme import GLYPH, THEME, flat, glyph_font, icon_font_family, qc, rgba, scoped, tint
 from widgets import (Card, Chip, ElideLabel, NumberStepper, SegmentedControl,
                      ThemedCombo, ToggleSwitch, WrapLabel)
 from pages import ThemedDialog, retint_subtree
@@ -1298,24 +1298,26 @@ class QueueItemCard(Card):
     removed = Signal(str)
     moved = Signal(str, int)
     toggled = Signal(str, bool)
+    run_requested = Signal(str)
 
     def __init__(self, index: int, total: int, item: dict, tags: list, st: dict,
                  settings: dict, executable: bool, reason: str, parent=None):
         super().__init__(parent, padding=0)
         self.item = item
+        self._kind = qe.item_sched_kind(item.get("tags") or [], tags or [])
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(11, 7, 11, 7)
-        body.setSpacing(3)
+        body.setContentsMargins(15, 8, 11, 8)
+        body.setSpacing(4)
         self.lay.addLayout(body)
 
         iid = item.get("id") or ""
         top = QHBoxLayout()
         top.setSpacing(5)
-        idx_lbl = _label("%02d" % (index + 1), 12, "accent", bold=True)
+        idx_lbl = _label("%02d" % (index + 1), 11, "accent", bold=True)
         idx_lbl.setFixedWidth(22)
         top.addWidget(idx_lbl)
-        top.addWidget(_label(item.get("name") or "未命名任务", 12, "text", bold=True))
+        top.addWidget(_label(item.get("name") or "未命名任务", 13, "text", bold=True))
         prog_ref = str(item.get("program") or "").strip()
         if prog_ref:
             ref_badge = _TagBadge("库·%s" % prog_ref, "ref")
@@ -1333,18 +1335,23 @@ class QueueItemCard(Card):
             top.addWidget(_label(reason, 10, "text_dim"))
         top.addStretch(1)
 
+        # v1.10.36：单独运行按钮（不经过队列调度，立即启动该任务程序）
+        btn_run = _mini_btn(GLYPH["play"], "单独运行此程序（不经过队列调度，立即启动）")
         btn_up = _mini_btn(GLYPH["chevron_up"], "上移")
         btn_down = _mini_btn(GLYPH["chevron_down"], "下移")
         btn_edit = _mini_btn(GLYPH["edit"], "编辑")
         btn_del = _mini_btn(GLYPH["close"], "删除", danger=True)
+        self.btn_run = btn_run
         btn_up.setEnabled(index > 0)
         btn_down.setEnabled(index < total - 1)
+        top.addWidget(btn_run)
         top.addWidget(btn_up)
         top.addWidget(btn_down)
         top.addWidget(btn_edit)
         top.addWidget(btn_del)
         self.sw = ToggleSwitch(bool(item.get("enabled", True)))
         top.addWidget(self.sw)
+        btn_run.clicked.connect(lambda: self.run_requested.emit(iid))
         btn_up.clicked.connect(lambda: self.moved.emit(iid, -1))
         btn_down.clicked.connect(lambda: self.moved.emit(iid, 1))
         btn_edit.clicked.connect(lambda: self.edited.emit(iid))
@@ -1388,6 +1395,22 @@ class QueueItemCard(Card):
             srow.addWidget(_label(reason, 10, "text_muted", wrap=True), 1)
             body.addLayout(srow)
 
+    def paintEvent(self, e) -> None:
+        """左侧运行状态色条：前台=强调色 / 后台=成功绿 / 单独运行=橙（v1.10.36）。"""
+        super().paintEvent(e)
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPainter, QPainterPath
+        p = THEME.p
+        col = (p.warning if self._kind == qe.SCHED_SOLO else
+               p.success if self._kind == qe.SCHED_BG else p.accent)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        bar = QRectF(1.5, 9.0, 3.0, max(4.0, self.height() - 18.0))
+        path = QPainterPath()
+        path.addRoundedRect(bar, 1.5, 1.5)
+        painter.fillPath(path, qc(col, 0.85))
+        painter.end()
+
 
 # ============================================================ 队列页
 
@@ -1397,6 +1420,7 @@ class QueuePage(QWidget):
     config_changed = Signal()
     run_requested = Signal()
     stop_requested = Signal()
+    toast_msg = Signal(str)
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -1416,9 +1440,13 @@ class QueuePage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(5)
 
+        self._bar_card = QFrame()
+        bc_lay = QVBoxLayout(self._bar_card)
+        bc_lay.setContentsMargins(8, 6, 8, 6)
+        bc_lay.setSpacing(0)
         self._bar = QHBoxLayout()
         self._bar.setSpacing(5)
-        self.summary_lbl = _label("", 12, "text_dim", bold=True)
+        self.summary_lbl = _label("", 12, "text", bold=True)
         self._bar.addWidget(self.summary_lbl)
         self._bar.addStretch(1)
         self.combo_filter = ThemedCombo([("", "全部标签")], "", 120)
@@ -1449,12 +1477,27 @@ class QueuePage(QWidget):
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         self._bar.addWidget(self.btn_stop)
-        outer.addLayout(self._bar)
+        bc_lay.addLayout(self._bar)
+        outer.addWidget(self._bar_card)
 
         # 状态行仅在有运行/筛选提示时显示，平时收起避免常驻空白
         self.status_lbl = _label("", 11, "text_muted")
         self.status_lbl.setVisible(False)
         outer.addWidget(self.status_lbl)
+
+        # 列表区块标题（层次分隔）
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(2, 2, 2, 0)
+        head_row.setSpacing(6)
+        self._list_bar = QFrame()
+        self._list_bar.setFixedSize(4, 14)
+        head_row.addWidget(self._list_bar)
+        head_row.addWidget(_label("任务列表", 13, "text", bold=True))
+        self.list_hint_lbl = _label("按从上到下顺序调度 · 支持单独运行与运行中热加入",
+                                    10, "text_muted")
+        head_row.addWidget(self.list_hint_lbl)
+        head_row.addStretch(1)
+        outer.addLayout(head_row)
 
         self.list_holder = QWidget()
         self.list_lay = QVBoxLayout(self.list_holder)
@@ -1466,6 +1509,15 @@ class QueuePage(QWidget):
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sc.setWidget(self.list_holder)
         outer.addWidget(sc, 1)
+        self._style_hierarchy()
+
+    def _style_hierarchy(self) -> None:
+        """工具栏卡片 / 列表标题色条层级样式（v1.10.36）。"""
+        p = THEME.p
+        scoped(self._bar_card,
+               f"background:{rgba(p.text, 0.032)};"
+               f"border:1px solid {rgba(p.border, 0.10)};border-radius:10px;")
+        scoped(self._list_bar, f"background:{p.accent};border-radius:2px;")
 
     # ---------- 数据 / 刷新 ----------
     def _rebuild_filter_combo(self) -> None:
@@ -1507,12 +1559,21 @@ class QueuePage(QWidget):
         items = q["items"]
         n_exec = 0
         if not items:
-            self.list_lay.addWidget(_label(
-                "还没有任务。点「添加任务」把要自动执行的程序加进来：新任务默认打「前台标签」"
+            empty = QFrame()
+            scoped(empty,
+                   f"background:{rgba(THEME.p.text, 0.028)};"
+                   f"border:1px solid {rgba(THEME.p.border, 0.09)};border-radius:10px;")
+            el = QVBoxLayout(empty)
+            el.setContentsMargins(16, 14, 16, 14)
+            el.setSpacing(5)
+            el.addWidget(_label("还没有任务", 13, "text", bold=True))
+            el.addWidget(_label(
+                "点「添加」把要自动执行的程序加进来：新任务默认打「前台标签」"
                 "（等后台程序与游戏进程全部拉起后逐个运行、结束立刻接下一个）；"
                 "打「后台标签」的任务优先启动，结束后等前台结束再起下一个，"
                 "无前台时不同设备/游戏的后台可并发（上限 2）。",
-                12, "text_muted", wrap=True))
+                12, "text_dim", wrap=True))
+            self.list_lay.addWidget(empty)
         cmeta_all = self._cycle_meta() if callable(getattr(self, "cycle_meta_provider", None)) else None
         for i, it in enumerate(items):
             iid = it.get("id") or ""
@@ -1531,6 +1592,7 @@ class QueuePage(QWidget):
             card.removed.connect(self._remove_item)
             card.moved.connect(self._move_item)
             card.toggled.connect(self._toggle_item)
+            card.run_requested.connect(self._run_single)
             self.list_lay.addWidget(card)
             self._cards.append(card)
         self.list_lay.addStretch(1)
@@ -1625,6 +1687,42 @@ class QueuePage(QWidget):
             self.save()
             self.reload()
 
+    def _run_single(self, item_id: str) -> None:
+        """单独运行任务程序：不经过队列调度 / 日志判定，立即启动（v1.10.36）。"""
+        it = qe.get_item(self.cfg, item_id)
+        if it is None:
+            return
+        pn = str(it.get("program") or "").strip()
+        prog = qe.resolve_program_ref(self.cfg, pn) if pn else None
+        if pn and prog is None:
+            msg = "程序库中不存在「%s」，无法单独运行" % pn
+            self.set_status(msg)
+            self.toast_msg.emit(msg)
+            return
+        path = str((prog or {}).get("path") or it.get("path") or "").strip()
+        if not path:
+            msg = "未填写程序路径，无法单独运行"
+            self.set_status(msg)
+            self.toast_msg.emit(msg)
+            return
+        typ = str((prog or {}).get("type") or it.get("type") or "exe")
+        if typ == "py":
+            typ = "python"
+        entry = {
+            "name": str(it.get("name") or (prog or {}).get("name") or path),
+            "path": path,
+            "type": typ,
+            "args": str((prog or {}).get("args") if prog is not None else (it.get("args") or "")),
+            "interpreter": str((prog or {}).get("interpreter") or "") if prog is not None else "",
+        }
+        ok, info, pid = automation.launch_program(entry)
+        msg = info + (("（PID=%d，不经过队列调度）" % pid) if ok and pid else "")
+        self.set_status(msg if ok else ("单独运行失败：" + info))
+        self.toast_msg.emit(msg)
+        if ok:
+            qe.log.write("单独运行任务「%s」：%s（PID=%d，不经过队列调度）"
+                         % (entry["name"], path, pid))
+
     def _toggle_item(self, item_id: str, on: bool) -> None:
         if qe.set_item_enabled(self.cfg, item_id, on):
             self.save()
@@ -1698,5 +1796,6 @@ class QueuePage(QWidget):
             self.reload()
 
     def refresh_theme(self) -> None:
+        self._style_hierarchy()
         retint_subtree(self)
         self.reload()

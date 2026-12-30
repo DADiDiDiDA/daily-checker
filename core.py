@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.35"
+APP_VERSION = "1.10.36"
 
 # ==================== 监控配置 ====================
 
@@ -2776,6 +2776,56 @@ def format_size(size_bytes: int) -> str:
 
 # ==================== 引擎 ====================
 
+_ZERO_DURATION_MARK = "用时 0h 0m 0s"
+_CTRL_FAIL_MARKS = ("初始化控制器失败", "初始化控制器时发生错误")
+
+
+def _keyword_hit_valid(path: str, kw: str) -> bool:
+    """关键字命中后排除 MFAA 的「假完成」日志。
+
+    MFAA 控制器初始化失败（如 Win32 控制器未选择窗口）时仍会打印：
+        停止前状态：SUCCEEDED
+        任务已全部完成！
+        (用时 0h 0m 0s)
+    这些行会让「任务已全部完成|停止前状态：SUCCEEDED」在日志检查/队列周期
+    判定被误判为完成（2026-12-30 凌晨 4 个 PC 前台项即因此假成功）。
+    只有命中完成类关键字、且文件里确实存在可疑标记时才逐行核对；
+    其余情况保持原 _file_contains 的快速路径。
+    """
+    if not _file_contains(path, kw):
+        return False
+    if ("任务已全部完成" not in kw) and ("停止前状态" not in kw):
+        return True
+    if not any(_file_contains(path, m) for m in (_ZERO_DURATION_MARK,) + _CTRL_FAIL_MARKS):
+        return True
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030", errors="replace")
+        lines = text.splitlines()
+    except OSError:
+        return True
+    ctrl_failed = False
+    for i, line in enumerate(lines):
+        if ("启动任务开始" in line or "开始任务：" in line
+                or "准备执行任务队列" in line):
+            ctrl_failed = False
+        if "初始化控制器失败" in line or "初始化控制器时发生错误" in line:
+            ctrl_failed = True
+        if kw not in line:
+            continue
+        # 用时行可能在命中行的下一行，向后多看两行
+        if _ZERO_DURATION_MARK in "\n".join(lines[i:i + 3]):
+            continue
+        if ctrl_failed:
+            continue
+        return True
+    return False
+
+
 def _file_contains(path: str, target: str) -> bool:
     """分块读取判断文件是否含关键字，避免超大日志一次性 read() 撑爆内存。
 
@@ -3088,7 +3138,7 @@ class Engine:
             for _name, mt, path in items:
                 try:
                     scanned += 1
-                    if any(_file_contains(path, kw) for kw in kws):
+                    if any(_keyword_hit_valid(path, kw) for kw in kws):
                         return True, scanned, "", float(mt)
                 except Exception:
                     continue
