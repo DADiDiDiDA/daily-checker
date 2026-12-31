@@ -205,3 +205,53 @@ def export_to(path: str, data: dict | None = None) -> tuple:
     if not p.lower().endswith(".csv"):
         p += ".csv"
     return p, export_csv(p, data)
+
+
+# ---------------------------------------------------------------- 单次检查报告（v1.10.46）
+
+def build_report_md(run: dict) -> str:
+    """把一次检查 run 生成 Markdown 报告文本（失败 / 存疑 / 目录错误的明细）。"""
+    r = run if isinstance(run, dict) else {}
+    succ = [str(x) for x in (r.get("success") or [])]
+    fails = [str(x) for x in (r.get("failed") or [])]
+    susps = [str(x) for x in (r.get("suspicious") or [])]
+    errs = [str(x) for x in (r.get("folder_errors") or [])]
+    n_total = len(succ) + len(fails)
+    lines = [
+        "# 日常检查报告",
+        "",
+        "- 时间：%s" % str(r.get("time") or "—"),
+        "- 用时：%s" % fmt_elapsed(r.get("elapsed")),
+        "- 结果：成功 %d · 未完成 %d · 存疑 %d · 目录异常 %d"
+        % (len(succ), len(fails), len(susps), len(errs)),
+    ]
+    if n_total:
+        lines.append("- 完成率：%.1f%%" % (100.0 * len(succ) / n_total))
+    lines += ["", "## 未完成（%d）" % len(fails)]
+    lines += (["- %s" % x for x in fails] or ["- 无"])
+    lines += ["", "## 存疑（%d）" % len(susps)]
+    lines += (["- %s" % x for x in susps] or ["- 无"])
+    lines += ["", "## 目录异常（%d）" % len(errs)]
+    lines += (["- %s" % x for x in errs] or ["- 无"])
+    lines += ["", "## 已完成（%d）" % len(succ)]
+    lines += (["- %s" % x for x in succ] or ["- 无"])
+    return "\n".join(lines) + "\n"
+
+
+def build_report_csv(run: dict) -> str:
+    """把一次检查 run 生成 CSV（游戏名, 结果）。结果：已完成/未完成/存疑/目录异常。"""
+    r = run if isinstance(run, dict) else {}
+    rows = [("游戏", "结果")]
+    for x in (r.get("success") or []):
+        rows.append((str(x), "已完成"))
+    for x in (r.get("failed") or []):
+        rows.append((str(x), "未完成"))
+    for x in (r.get("suspicious") or []):
+        rows.append((str(x), "存疑"))
+    for x in (r.get("folder_errors") or []):
+        rows.append((str(x), "目录异常"))
+    out = []
+    for name, res in rows:
+        n = ("\"" + name.replace("\"", "\"\"") + "\"") if ("," in name or "\"" in name or "\n" in name) else name
+        out.append("%s,%s" % (n, res))
+    return "\n".join(out) + "\n"

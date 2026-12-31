@@ -326,6 +326,10 @@ class QueueWorker(QThread):
         """运行中加入任务（队列运行中编辑/刷新点到点自动加入）。"""
         return self.runner.add_entries(entries)
 
+    def set_paused(self, on: bool) -> None:
+        """v1.10.46：暂停 / 继续调度（运行中的任务照常结束）。"""
+        self.runner.set_paused(on)
+
     def run(self):
         try:
             prev_sink = qe.log._sink
@@ -523,6 +527,11 @@ class MainWindow(QWidget):
         self._force_pause_timer.setInterval(1000)
         self._force_pause_timer.timeout.connect(self._on_force_pause_tick)
         self._force_pause_timer.start()
+        # v1.10.46：队列每天固定时刻自动执行（queue_auto_time，当天闸门在 settings）
+        self._queue_auto_timer = QTimer(self)
+        self._queue_auto_timer.setInterval(60_000)
+        self._queue_auto_timer.timeout.connect(self._on_queue_auto_tick)
+        self._queue_auto_timer.start()
         self.queue_worker = None
         self.queue_win = None
         # 当前这轮推送的来源与「系统通知是否已弹」：发送完成时据此记录
@@ -792,6 +801,7 @@ class MainWindow(QWidget):
         self.page_home.summary_sort_changed.connect(self.set_summary_sort)
         self.page_home.state_requested.connect(self.set_manual_state)
         self.page_home.history_export_requested.connect(self.export_history)
+        self.page_home.report_requested.connect(self.export_latest_report)
 
         self.page_games = GamesPage()
         self.page_games.list.set_config(self.cfg)   # 与主窗口共用同一份配置对象
@@ -845,6 +855,8 @@ class MainWindow(QWidget):
         self.page_queue.config_changed.connect(self._on_queue_cfg_changed)
         self.page_queue.run_requested.connect(self._start_queue_from_page)
         self.page_queue.stop_requested.connect(self.stop_queue)
+        self.page_queue.pause_requested.connect(self.toggle_queue_pause)
+        self.page_queue.retry_failed_requested.connect(self.retry_last_queue_failed)
         self.page_queue.toast_msg.connect(lambda msg: self.toast.show_text(msg))
 
         for page in (self.page_home, self.page_games, mp.folder, mp.rules,
@@ -1358,11 +1370,13 @@ class MainWindow(QWidget):
         self.start_queue(False, filter_tag_id=self.page_queue.current_filter_tag_id())
 
     def start_queue(self, cli_mode: bool = False, tag_ids=None,
-                    trigger: str = "manual", filter_tag_id: str = "") -> bool:
+                    trigger: str = "manual", filter_tag_id: str = "",
+                    only_ids=None) -> bool:
         """开始一轮队列执行（手动）：打开执行窗口并启动 QueueWorker。
 
         filter_tag_id：界面「全部标签」下拉当前选中的标签 id（空 = 不筛选，
         跑全部可执行任务）；CLI 的 tag_ids 参数优先。
+        only_ids（v1.10.46）：仅执行这些任务 id（失败重试场景；None = 不限定）。
         v1.10.25：没有立即可执行任务、但当天还有任务的刷新点未到时，不提示失败
         也不退出——进入「等待刷新点」状态，到最近刷新点后重新评估并执行。
         """
@@ -1392,6 +1406,16 @@ class MainWindow(QWidget):
             self.cfg, now=now, tag_ids=want or None,
             check_states=self._check_states(),
             cycle_meta=cycle_meta, manual=(trigger == "manual"))
+        if only_ids is not None:
+            # v1.10.46：只重试指定任务（失败重试）：过滤执行项与跳过项
+            self._queue_only_ids = [str(x) for x in only_ids if str(x or "").strip()]
+            idset = set(self._queue_only_ids)
+            entries = [e for e in entries
+                       if str(e.get("item_id") or "") in idset]
+            skipped = [s for s in skipped
+                       if str(s.get("item_id") or "") in idset]
+        elif not cli_mode:
+            self._queue_only_ids = []
         if not want:
             self._queue_last_skipped = skipped
         else:
@@ -1438,6 +1462,96 @@ class MainWindow(QWidget):
                   + "运行中可编辑队列；到刷新点的任务会自动加入。")
         self._begin_queue_round(entries, want, trigger, status_text=status)
         return True
+
+    # ---------- v1.10.46 队列增强：暂停 / 失败重试 / 定时自动运行 / 报告 ----------
+    def toggle_queue_pause(self, paused: bool = True) -> None:
+        """暂停 / 继续队列调度（运行中的任务照常结束，待跑列表保留）。"""
+        if not getattr(self, "_queue_running", False) or self.queue_worker is None:
+            return
+        try:
+            self.queue_worker.set_paused(bool(paused))
+        except Exception:
+            return
+        self.page_queue.set_paused(bool(paused))
+        self.toast.show_text("队列已暂停（运行中的任务照常结束，继续后接着调度）"
+                             if paused else "队列已继续")
+
+    def retry_last_queue_failed(self) -> None:
+        """仅重跑上一轮失败 / 超时的队列任务（v1.10.46）。"""
+        if getattr(self, "_queue_waiting", False):
+            self.toast.show_text("队列正在等待刷新点", ok=False)
+            return
+        if getattr(self, "_queue_post_state", "idle") != "idle":
+            self.toast.show_text("队列正在检查日志结果，请稍候", ok=False)
+            return
+        if (self._queue_running
+                or (self.queue_worker is not None and self.queue_worker.isRunning())):
+            self.toast.show_text("队列正在运行中", ok=False)
+            return
+        st = qe.load_queue_state()
+        lr = st.get("last_run") or {}
+        ids = []
+        for e in (lr.get("entries") or []):
+            if e.get("status") in ("failed", "timeout") and e.get("item_id"):
+                iid = str(e.get("item_id"))
+                if iid not in ids:
+                    ids.append(iid)
+        if not ids:
+            self.toast.show_text("上一轮没有失败或超时的任务", ok=False)
+            return
+        if self.start_queue(False, trigger="manual", only_ids=ids):
+            self.toast.show_text("重试上一轮失败任务：%d 项" % len(ids))
+
+    def _on_queue_auto_tick(self) -> None:
+        """每天固定时刻自动执行一轮队列（queue_auto_time；空 = 关闭）。"""
+        try:
+            q = qe.queue_cfg(self.cfg)
+            s = q["settings"]
+            want = qe.norm_hhmm(s.get("queue_auto_time"))
+            if not want:
+                return
+            if time.strftime("%H:%M") != want:
+                return
+            today = time.strftime("%Y-%m-%d")
+            if str(s.get("queue_auto_last") or "") == today:
+                return
+            if getattr(self, "_queue_waiting", False):
+                return
+            if getattr(self, "_queue_post_state", "idle") != "idle":
+                return
+            if (self._queue_running
+                    or (self.queue_worker is not None and self.queue_worker.isRunning())):
+                return
+            if self.start_queue(False, trigger="auto"):
+                # 闸门写回配置（下次 load 仍在）
+                self.cfg.setdefault("queue", {}).setdefault("settings", {})[
+                    "queue_auto_last"] = today
+                core.save_config(self.cfg)
+        except Exception:
+            pass
+
+    def export_latest_report(self) -> None:
+        """导出最近一次检查的报告（Markdown / CSV）（v1.10.46）。"""
+        runs = history.load().get("runs") or []
+        if not runs:
+            self.toast.show_text("还没有检查记录可导出报告", ok=False)
+            return
+        default = "检查报告-%s.md" % time.strftime("%Y%m%d")
+        path, _sel = QFileDialog.getSaveFileName(
+            self, "导出本次检查报告", default,
+            "Markdown 报告 (*.md);;CSV 表格 (*.csv)")
+        if not path:
+            return
+        try:
+            text = (history.build_report_csv(runs[0])
+                    if path.lower().endswith(".csv")
+                    else history.build_report_md(runs[0]))
+            with open(path, "w", encoding="utf-8-sig") as f:
+                f.write(text)
+        except OSError as e:
+            self.toast.show_text("导出失败：%s" % e, ok=False)
+            return
+        self.toast.show_text("已导出检查报告 → %s" % os.path.basename(path))
 
     def _begin_queue_round(self, entries: list, tag_filter: list, trigger: str,
                            status_text: str = "", only_ids=None) -> None:

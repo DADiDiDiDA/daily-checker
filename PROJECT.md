@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.45"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.46"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -229,7 +229,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 ```
 
 - v1.7.34 起为 onedir：产物 `dist\DailyChecker\`（`DailyChecker.exe` + `_internal\`）；部署时 `DailyChecker.exe` 与 `_internal\` 必须同级整体复制，`config_dir()` / `data_root()` 取 exe 所在目录（不是 `_internal\`）。
-- 回归脚本惯例：放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
+- 常驻一键冒烟：仓库根 `verify_smoke.py`（ruff F/B/E9 + 文档一致性 + 报告 / 队列时间 / 诊断包纯逻辑，约 1 秒）与 `check_docs.py`（版本号 ↔ README / update.md / PROJECT.md）；详细回归仍放 `_test/`（不入库），命名 `verify_dc_v<版本>.py`；核心逻辑改动补纯 Python 断言，UI 改动补离屏完整构建 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，否则写真实配置）。
 - 测试隔离：`core.config_dir = lambda: TMP` 整体替换函数（改缓存变量无效）；截图/审计把 `core.data_root` 指到临时目录，避免误写「今天已推送」；截图前改 `core.APP_ID` 防撞单实例。
 - 当前有效回归（Python 3.15 + PySide6 6.12）：`verify_dc_v190_queue.py`、`verify_dc_v190_scheduler.py`、`verify_dc_v19111.py`（按钮文案已按 v1.10.38 的「预览」「导入」更新）、`verify_dc_v19112.py`、`verify_dc_v19114.py`–`verify_dc_v19118.py`、`verify_dc_v19120.py`、`verify_dc_v19127.py`–`verify_dc_v19129.py`、`verify_dc_v19132.py`–`verify_dc_v19134.py`、`verify_dc_v19136.py`、`verify_dc_v19138.py`、`verify_dc_v19139.py`、`verify_dc_v19140.py`；其中 `verify_dc_v19132.py` 覆盖 21 项刷新时间清单与 `08:00` 剑与远征启程、`verify_dc_v19138.py` 覆盖脚本链移除、三态色条、手动重跑上限、程序库状态同源、7 天日志与 IPC 隔离、`verify_dc_v19139.py` 覆盖设置页集中配置自动化通知渠道与钉钉凭据、统一/分别切换与 `--check` 归属、`verify_dc_v19140.py` 覆盖刷新时间检查窗口、跨天日志行时间戳过滤与会话结束汇总通知。
 - 历史失效回归：针对已移除脚本链、旧导航索引或旧按钮文案的 `_test/verify_dc_v190_queue_page.py`、`verify_dc_v190_queue_cli.py`、`verify_dc_v190_queue_window.py`、`verify_dc_v191.py`–`verify_dc_v19110.py`、`verify_dc_v19119.py`、`verify_dc_v19130.py`、`verify_dc_v19135.py` 不再作为通过基准；其中 v1.9.0 三个窗口/CLI 脚本在本机 Python 3.15 下另有既有段错误/断言问题（与基线一致）。

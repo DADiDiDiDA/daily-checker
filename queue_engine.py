@@ -78,6 +78,9 @@ DEFAULT_SETTINGS = {
     "final_check_notify": False,
     # v1.10.45 任务最终失败时 Windows 托盘弹窗提醒（远程推送不受影响）
     "win_notify_failed": True,
+    # v1.10.46 每天固定时刻自动执行一轮队列（HH:MM，空 = 关闭）；last = 上次触发日期闸门
+    "queue_auto_time": "",
+    "queue_auto_last": "",
     # v1.10.26 定时强制暂停规则：[{"time": "HH:MM", "action": "stop|exit|reboot|shutdown|sleep"}]
     "force_pause_rules": [],
     # 定时强制暂停后，执行电源动作前的倒计时秒数（可取消）
@@ -122,9 +125,9 @@ def default_queue_cfg() -> dict:
 # ==================== 时间工具 ====================
 
 def parse_hhmm(text) -> Optional[Tuple[int, int]]:
-    """解析 "HH:MM"（24 小时制），非法返回 None。"""
+    """解析 "HH:MM"（24 小时制），非法返回 None。兼容全角冒号（v1.10.46）。"""
     try:
-        parts = str(text or "").strip().split(":")
+        parts = str(text or "").strip().replace("：", ":").split(":")
         if len(parts) != 2:
             return None
         hh, mm = int(parts[0]), int(parts[1])
@@ -515,6 +518,9 @@ def sanitize_queue(q: dict) -> bool:
     s_out["auto_rerun"] = bool(raw_s.get("auto_rerun", True))
     s_out["final_check"] = bool(raw_s.get("final_check", True))
     s_out["final_check_notify"] = bool(raw_s.get("final_check_notify", False))
+    # v1.10.46：队列每天自动执行时刻 + 当天闸门
+    s_out["queue_auto_time"] = norm_hhmm(raw_s.get("queue_auto_time")) or ""
+    s_out["queue_auto_last"] = str(raw_s.get("queue_auto_last") or "").strip()[:10]
     # 定时强制暂停规则：时间合法 + 动作合法 + 去重，最多 30 条
     raw_rules = raw_s.get("force_pause_rules")
     rules_out = []
@@ -2475,6 +2481,7 @@ class QueueRunner:
         self._skip_inbox: List[Tuple[str, str]] = []
         self._inbox_lock = threading.Lock()
         self._finished = False
+        self._paused = threading.Event()   # v1.10.46：暂停（不启动新任务，运行中的照常结束）
         self.state = default_state()
         self.last_run = None
         self.status = "running"
@@ -2709,6 +2716,13 @@ class QueueRunner:
             if self.cancel.is_set():
                 stopped = True
                 break
+            if self._paused.is_set():
+                # v1.10.46 暂停：不启动新任务；运行中的照常收割/判超时，
+                # 待跑列表原样保留，继续后从断点接着调度
+                now = time.time()
+                self._reap(now)
+                self.cancel.wait(self.tick_sec)
+                continue
             self._drain_inbox()
             now = time.time()
             self._track_games(now)
@@ -2735,6 +2749,16 @@ class QueueRunner:
         else:
             self._finish(time.time())
         return self.last_run
+
+    def set_paused(self, on: bool) -> None:
+        """v1.10.46：暂停 / 继续（只影响启动新任务；运行中的照常结束）。"""
+        if on:
+            self._paused.set()
+        else:
+            self._paused.clear()
+
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
 
     def _reap(self, now: float) -> None:
         for _iid, slot in list(self.running.items()):

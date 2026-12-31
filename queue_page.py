@@ -1182,6 +1182,19 @@ class GlobalSettingsDialog(ThemedDialog):
         self.ed_refresh = _line_edit("04:00", s.get("default_refresh_time", "04:00"))
         self.body.addWidget(self.ed_refresh)
 
+        # v1.10.46：队列每天固定时刻自动执行（空 = 关闭）
+        qarow = QHBoxLayout()
+        qarow.setSpacing(8)
+        qarow.addWidget(_label("队列每天自动执行时刻", 12), 1)
+        self.ed_queue_auto = _line_edit("HH:MM（留空=关闭）",
+                                        s.get("queue_auto_time", ""))
+        self.ed_queue_auto.setMaximumWidth(170)
+        qarow.addWidget(self.ed_queue_auto)
+        self.body.addLayout(qarow)
+        self.body.addWidget(_label(
+            "到点自动执行一轮队列（当天只执行一次；正在运行或等待刷新点时跳过）。",
+            10, "text_muted", wrap=True))
+
         # 合并原「结束后自动检查日志 / 队列结束时触发一次日常检查」两个开关
         self.seg_end_check = SegmentedControl(
             [("none", "不检查"), ("final", "仅日常检查"), ("rerun", "检查并自动重跑")],
@@ -1338,7 +1351,13 @@ class GlobalSettingsDialog(ThemedDialog):
         if not rt:
             self.lbl_err.setText("全局刷新时间格式应为 HH:MM（如 04:00）")
             return
+        qa_raw = self.ed_queue_auto.text().strip()
+        qa = qe.norm_hhmm(qa_raw) if qa_raw else ""
+        if qa_raw and not qa:
+            self.lbl_err.setText("队列自动执行时刻格式应为 HH:MM（如 03:00），留空关闭")
+            return
         s = qe.queue_cfg(self.cfg)["settings"]
+        s["queue_auto_time"] = qa
         s["default_refresh_time"] = rt
         s["default_timeout_min"] = int(self.spin_timeout.value())
         s["bg_delay_sec"] = int(self.spin_delay.value())
@@ -1422,7 +1441,7 @@ class QueueItemCard(Card):
 
     def __init__(self, index: int, total: int, item: dict, tags: list, st: dict,
                  settings: dict, executable: bool, reason: str, cycle_done: bool = False,
-                 parent=None):
+                 deps_names: list | None = None, parent=None):
         super().__init__(parent, padding=0)
         self.item = item
         self.executable = bool(executable)
@@ -1448,6 +1467,12 @@ class QueueItemCard(Card):
                 top.addWidget(_TagBadge(t["name"], t.get("kind")))
         if not tag_ids:
             top.addWidget(_TagBadge("无标签 · 按前台", qe.KIND_SPECIAL))
+        # v1.10.46 依赖可视化：前置任务以「前置：名称」小badge展示在标签后
+        if deps_names:
+            dep_badge = _TagBadge("前置：" + "、".join(deps_names), qe.KIND_SPECIAL)
+            dep_badge.setToolTip("执行前需等待前置任务完成：" + "、".join(deps_names))
+            self.dep_badge = dep_badge
+            top.addWidget(dep_badge)
         if executable:
             top.addWidget(_StatusBadge("可执行", True))
             top.addWidget(_label(reason, 10, "text_dim"))
@@ -1541,6 +1566,8 @@ class QueuePage(QWidget):
     config_changed = Signal()
     run_requested = Signal(object)
     stop_requested = Signal()
+    pause_requested = Signal(bool)          # v1.10.46：暂停 / 继续
+    retry_failed_requested = Signal()       # v1.10.46：只重跑上一轮失败 / 超时任务
     toast_msg = Signal(str)
 
     def __init__(self, cfg: dict, parent=None):
@@ -1552,6 +1579,7 @@ class QueuePage(QWidget):
         self._n_executable = 0
         self._display_order: list[int] = []
         self._running = False
+        self._paused = False
         self._cards: list = []
         self.check_states_provider = None    # v1.10.17：由 app 注入「最近检查结果」来源
         self.cycle_meta_provider = None      # v1.10.26：按周期日志判定的元信息
@@ -1605,6 +1633,15 @@ class QueuePage(QWidget):
         self.btn_stop.clicked.connect(self.stop_requested.emit)
         self.btn_stop.setVisible(False)
         self._bar.addWidget(self.btn_stop)
+        self.btn_pause = _compact_btn("⏸ 暂停", ghost=True)
+        self.btn_pause.setToolTip("暂停调度：运行中的任务照常结束，待跑任务保留，继续后接着执行")
+        self.btn_pause.clicked.connect(self._on_pause_clicked)
+        self.btn_pause.setVisible(False)
+        self._bar.addWidget(self.btn_pause)
+        self.btn_retry_failed = _compact_btn("重试失败", ghost=True)
+        self.btn_retry_failed.setToolTip("只重跑上一轮失败 / 超时的任务（不重跑全部）")
+        self.btn_retry_failed.clicked.connect(self.retry_failed_requested.emit)
+        self._bar.addWidget(self.btn_retry_failed)
         bc_lay.addLayout(self._bar)
         outer.addWidget(self._bar_card)
 
@@ -1704,6 +1741,8 @@ class QueuePage(QWidget):
                 12, "text_dim", wrap=True))
             self.list_lay.addWidget(empty)
         cmeta_all = self._cycle_meta() if callable(getattr(self, "cycle_meta_provider", None)) else None
+        id_name = {str(x.get("id") or ""): str(x.get("name") or "未命名任务")
+                   for x in items}
         for i, it in enumerate(items):
             iid = it.get("id") or ""
             ist = qe.item_state(st, iid)
@@ -1729,8 +1768,10 @@ class QueuePage(QWidget):
         self._display_order = list(order)
         for disp, k in enumerate(order):
             _orig, it, ist, ok, reason, cycle_done = rows[k]
+            deps_names = [id_name.get(str(d), str(d))
+                          for d in (it.get("deps") or []) if str(d or "").strip()]
             card = QueueItemCard(disp, len(rows), it, tags, ist, settings,
-                                 ok, reason, cycle_done)
+                                 ok, reason, cycle_done, deps_names=deps_names)
             card.edited.connect(self._edit_item)
             card.removed.connect(self._remove_item)
             card.moved.connect(self._move_item)
@@ -1752,6 +1793,9 @@ class QueuePage(QWidget):
         self.btn_run.setVisible(not self._running)
         self.btn_run.setEnabled(has_items)
         self.btn_stop.setVisible(self._running)
+        self.btn_pause.setVisible(self._running)
+        self.btn_pause.setText("▶ 继续" if self._paused else "⏸ 暂停")
+        self.btn_retry_failed.setEnabled(not self._running and has_items)
         self.btn_preview.setEnabled(not self._running)
         self.btn_settings.setEnabled(not self._running)
         # v1.10.24：运行中仍可编辑队列（新增/启用/修改任务会热加入当前轮次），
@@ -1770,9 +1814,20 @@ class QueuePage(QWidget):
     def set_running(self, running: bool) -> None:
         self._running = bool(running)
         if not running:
+            self._paused = False
             self.reload()
         else:
             self._sync_buttons()
+
+    def _on_pause_clicked(self) -> None:
+        self._paused = not self._paused
+        self.pause_requested.emit(self._paused)
+        self._sync_buttons()
+
+    def set_paused(self, paused: bool) -> None:
+        """app 侧状态回写（暂停 / 继续）。"""
+        self._paused = bool(paused)
+        self._sync_buttons()
 
     def set_status(self, text: str) -> None:
         self.status_lbl.setText(text)

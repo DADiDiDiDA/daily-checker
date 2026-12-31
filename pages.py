@@ -24,6 +24,7 @@ from widgets import (Card, Chip, ElideLabel, GameRow, Glyph, NumberStepper,
 import autostart
 import automation
 import core
+import diag
 import history
 
 
@@ -1276,7 +1277,15 @@ class HistorySpark(QWidget):
             h = max(4.0, hmax * (elts[i] / emax))
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(col))
-            p.drawRoundedRect(QRectF(x0 + i * (bw + gap), base - h, bw, h), 2.0, 2.0)
+            x = x0 + i * (bw + gap)
+            p.drawRoundedRect(QRectF(x, base - h, bw, h), 2.0, 2.0)
+            # v1.10.46 失败分布：柱脚叠加红色段（高 ∝ 未完成占比）
+            nf = len(r.get("failed") or [])
+            if nf:
+                ns = len(r.get("success") or [])
+                seg = min(h, max(2.0, h * nf / max(1, nf + ns)))
+                p.setBrush(QColor(THEME.p.danger))
+                p.drawRoundedRect(QRectF(x, base - seg, bw, seg), 2.0, 2.0)
             infos.append("%s · %s · 用时 %s" % (
                 str(r.get("time") or "")[5:16], st,
                 history.fmt_elapsed(r.get("elapsed"))))
@@ -1295,6 +1304,7 @@ class DashboardView(QWidget):
     state_requested = Signal(str, str)     # 右键手动设置状态：名称 + done/failed/空=清除
     summary_sort_changed = Signal(str)     # 关注列表排序方式
     history_export_requested = Signal()    # 导出检查历史（v1.10.44）
+    report_requested = Signal()            # 导出本次检查报告 Markdown/CSV（v1.10.46）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1390,6 +1400,14 @@ class DashboardView(QWidget):
         self.history_export.setToolTip("把全部检查历史导出为 CSV 表格或文本文件")
         self.history_export.clicked.connect(self.history_export_requested.emit)
         hhead.addWidget(self.history_export)
+        # v1.10.46：只导出最近一次检查的详细报告（Markdown / CSV）
+        self.history_report = QPushButton("本次报告")
+        self.history_report.setObjectName("ghost")
+        self.history_report.setCursor(Qt.PointingHandCursor)
+        self.history_report.setFixedHeight(26)
+        self.history_report.setToolTip("把最近一次检查的结果（未完成 / 存疑 / 目录异常明细）导出为 Markdown 或 CSV")
+        self.history_report.clicked.connect(self.report_requested.emit)
+        hhead.addWidget(self.history_report)
         hhead.addStretch(1)
         self.history_more = QPushButton("展开更多")
         self.history_more.setObjectName("ghost")
@@ -3426,6 +3444,7 @@ class SettingsPage(QWidget):
         self._row(lay, "info", f"{core.APP_NAME}", f"版本 v{core.APP_VERSION}")
         self._row(lay, "folder", "配置目录", core.cache_dir(),
                   self._small_btn("打开", lambda: core.open_in_explorer(core.cache_dir())))
+        self._row(lay, "folder", "日志与诊断", diag.log_dir(), self._diag_buttons())
         self._row(lay, "check", "检查范围",
                   f"日常检测 {len(core.all_games(self.cfg))} 款游戏 · "
                   f"异常监控 {len(core.get_scan_dirs(self.cfg))} 个目录")
@@ -3444,6 +3463,35 @@ class SettingsPage(QWidget):
                                   or core.default_cache_root())
         os.makedirs(target, exist_ok=True)
         core.open_in_explorer(target)
+
+    def _diag_buttons(self) -> QWidget:
+        """关于页「日志与诊断」行的两个按钮（v1.10.46）。"""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        b_dir = self._small_btn("打开日志目录", lambda: diag.open_log_dir())
+        b_dir.setToolTip("打开崩溃日志、队列日志与自动化日志所在目录")
+        lay.addWidget(b_dir)
+        b_exp = self._small_btn("导出诊断包", self._export_diag)
+        b_exp.setToolTip("最近 7 天日志 + 脱敏后的配置摘要打成 zip，便于反馈问题")
+        lay.addWidget(b_exp)
+        return box
+
+    def _export_diag(self) -> None:
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出诊断包", diag.default_export_path(), "ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            out = diag.collect(path)
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", "没能生成诊断包：%s" % e)
+            return
+        QMessageBox.information(self, "已导出诊断包", out)
 
     # ---------- 主题刷新 ----------
     def refresh_theme(self) -> None:
