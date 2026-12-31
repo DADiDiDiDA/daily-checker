@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import (QEasingCurve, QEvent, QEventLoop, QPoint, QPointF, QPropertyAnimation, QRectF,
-                            QSize, Qt, QTimer, Property, Signal, QObject)
+from PySide6.QtCore import (QEasingCurve, QEvent, QEventLoop, QPoint, QPointF, QPropertyAnimation, QRect,
+                            QRectF, QSize, Qt, QTimer, Property, Signal, QObject)
 from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
                            QPen, QDrag, QAction)
 from PySide6.QtCore import QMimeData
 from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-                               QLineEdit, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+                               QLineEdit, QLayout, QMenu, QPushButton, QSizePolicy, QSpacerItem,
+                               QVBoxLayout, QWidget)
 
 import core
 
@@ -598,6 +599,144 @@ class ToggleSwitch(QWidget):
         painter.setBrush(qc("#FBFCFE", 0.98) if self._checked else qc(p.text, 0.75))
         painter.drawEllipse(QRectF(x, 3, d, d))
         painter.end()
+
+
+class FlowLayout(QLayout):
+    """流式布局：一行放不下时自动折行（队列执行页工具栏用）。
+
+    固定单行的 QHBoxLayout 在窗口变窄 / 运行态多出「停止 / 暂停 / 重试失败」
+    按钮时会把尾部按钮截掉；FlowLayout 保证每个按钮完整可见，放不下就换行。
+    """
+
+    def __init__(self, parent=None, spacing: int = 5):
+        super().__init__(parent)
+        self.setSpacing(spacing)
+        self._items: list = []
+
+    def __del__(self):
+        while self.count():
+            self.takeAt(0)
+
+    # ---------- QLayout 必需接口 ----------
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i: int):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i: int):
+        if 0 <= i < len(self._items):
+            return self._items.pop(i)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientations:
+        return Qt.Orientations(Qt.Horizontal)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, w: int) -> int:
+        return self._do_layout(QRect(0, 0, w, 0), True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    # ---------- 排版 ----------
+    def addStretch(self, _stretch: int = 0) -> None:
+        """兼容 QHBoxLayout 用法：流式布局里弹性占位无意义，忽略即可。"""
+        pass
+
+    def insertWidget(self, index: int, w: QWidget) -> int:
+        """兼容 QHBoxLayout 用法：插入到第 index 个部件之前。"""
+        from PySide6.QtWidgets import QWidgetItem
+        index = max(0, min(index, len(self._items)))
+        self._items.insert(index, QWidgetItem(w))
+        self.addChildWidget(w)
+        self.update()
+        return index
+
+    def _visible_items(self) -> list:
+        """参与排版的项；显式隐藏的按钮（停止/暂停）不占位置也不占间距。"""
+        out = []
+        for it in self._items:
+            if isinstance(it, QSpacerItem):
+                continue
+            w = it.widget()
+            if w is not None and w.isHidden():
+                continue
+            out.append(it)
+        return out
+
+    def _split_lines(self, avail_w: int) -> list:
+        """按最小宽度分行；同 QHBox：最小宽度放得下就同一行，放不下才折行。"""
+        lines = []
+        cur: list = []
+        cur_min = 0
+        space = self.spacing()
+        for item in self._visible_items():
+            mw = max(item.minimumSize().width(), 0)
+            add = mw + (space if cur else 0)
+            if cur and cur_min + add > avail_w:
+                lines.append(cur)
+                cur = [item]
+                cur_min = mw
+            else:
+                cur.append(item)
+                cur_min += add
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        space = self.spacing()
+        avail_w = max(eff.width(), 0)
+        y = eff.y()
+        for line in self._split_lines(avail_w):
+            n = len(line)
+            # 先按 sizeHint 求「理想宽」，总宽超行时按 QHBox 的方式压回最小宽
+            hints = [it.sizeHint().width() for it in line]
+            mins = [max(it.minimumSize().width(), 0) for it in line]
+            hs = [it.sizeHint().height() for it in line]
+            total_hint = sum(hints) + space * (n - 1)
+            if total_hint <= avail_w:
+                widths = hints            # 全放得下，各自用理想宽
+            else:
+                # 可压缩空间 = 行宽 - 最小宽合计 - 项间间距，按差值比例分配
+                total_min = sum(mins) + space * (n - 1)
+                pool = max(avail_w - total_min, 0)
+                widths = list(mins)
+                gaps = [hints[i] - mins[i] for i in range(n)]
+                gap_sum = sum(g for g in gaps if g > 0) or 1
+                for i, g in enumerate(gaps):
+                    if g > 0 and pool > 0:
+                        give = min(int(pool * g / gap_sum), g, pool)
+                        widths[i] += give
+                        pool -= give
+            x = eff.x()
+            for i, item in enumerate(line):
+                if not test_only:
+                    item.setGeometry(QRect(QPoint(x, y),
+                                           QSize(widths[i], hs[i])))
+                x += widths[i] + space
+            line_h = max(hs) if hs else 0
+            y += line_h + space
+        return y - rect.y() + m.bottom()
 
 
 class Badge(QWidget):

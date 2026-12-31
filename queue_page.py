@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEd
                                QWidget)
 
 from theme import GLYPH, THEME, flat, glyph_font, icon_font_family, qc, rgba, scoped, tint
-from widgets import (Card, Chip, ElideLabel, NumberStepper, SegmentedControl,
+from widgets import (Card, Chip, ElideLabel, FlowLayout, NumberStepper, SegmentedControl,
                      ThemedCombo, ToggleSwitch, WrapLabel)
 from pages import ThemedDialog, retint_subtree
 
@@ -1596,13 +1596,19 @@ class QueuePage(QWidget):
         bc_lay = QVBoxLayout(self._bar_card)
         bc_lay.setContentsMargins(12, 8, 12, 8)
         bc_lay.setSpacing(0)
-        self._bar = QHBoxLayout()
-        self._bar.setSpacing(5)
-        self.summary_lbl = _label("", 12, "text", bold=True)
+        self._bar = FlowLayout(spacing=5)
+        # 摘要可省略收缩：按钮组最小总宽已经很满（1120 内宽 860，各控件
+        # 最小宽合计 ~807），摘要再不可缩就差几像素把尾部按钮挤到第二行
+        self.summary_lbl = ElideLabel("")
+        sf = self.summary_lbl.font()
+        sf.setPixelSize(12)
+        sf.setBold(True)
+        self.summary_lbl.setFont(sf)
+        self.summary_lbl.setToolTip("")
         self._bar.addWidget(self.summary_lbl)
         self._bar.addStretch(1)
         self.combo_sort = ThemedCombo([("exec_first", "可执行优先"), ("custom", "自定义顺序")],
-                                      "exec_first", 114)
+                                      "exec_first", 96)
         self.combo_sort.changed.connect(self._on_sort_changed)
         self._bar.addWidget(self.combo_sort)
         self.combo_filter = ThemedCombo([("", "全部标签")], "", 106)
@@ -1671,7 +1677,8 @@ class QueuePage(QWidget):
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.NoFrame)
-        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # v1.10.49：窗口收窄时显示横向滚动条而不是静默裁掉行尾开关/按钮
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         sc.setWidget(self.list_holder)
         outer.addWidget(sc, 1)
         self._style_hierarchy()

@@ -202,7 +202,8 @@ class GameListView(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # v1.10.49：窗口收窄时显示横向滚动条而不是静默裁掉行尾的开关/按钮
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         holder = QWidget()
         self.list_lay = QVBoxLayout(holder)
         self.list_lay.setContentsMargins(0, 0, 6, 4)
