@@ -240,7 +240,7 @@ class QueueItemDialog(ThemedDialog):
         self.body.addWidget(_label("程序路径", 11, "text_muted"))
         prow = QHBoxLayout()
         prow.setSpacing(6)
-        self.ed_path = _line_edit("exe / bat / py（暂不支持 .lnk）", it.get("path", ""))
+        self.ed_path = _line_edit("exe / bat / py / .lnk 快捷方式", it.get("path", ""))
         prow.addWidget(self.ed_path, 1)
         self.btn_link_prog = _btn("从程序库选择", ghost=True)
         self.btn_link_prog.clicked.connect(self._pick_program)
@@ -461,7 +461,7 @@ class QueueItemDialog(ThemedDialog):
     def _pick(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "选择程序或脚本", "",
-            "程序/脚本 (*.exe *.bat *.cmd *.py *.pyw);;所有文件 (*.*)")
+            "程序/脚本 (*.exe *.lnk *.bat *.cmd *.py *.pyw);;所有文件 (*.*)")
         if not path:
             return
         self.ed_path.setText(path)
@@ -512,7 +512,7 @@ class QueueItemDialog(ThemedDialog):
 # ============================================================ 程序库选择 / 导入 / 预览（v1.10.11）
 
 def _queue_type_of_prog(prog: dict) -> str:
-    """程序库类型 → 队列项类型映射；.lnk 等不支持的类型返回空。"""
+    """程序库类型 → 队列项类型映射（.lnk 按 exe 处理，启动时解析目标程序）。"""
     t = str(prog.get("type") or "exe")
     if t == "python":
         return "py"
@@ -523,6 +523,8 @@ def _queue_type_of_prog(prog: dict) -> str:
         return "py"
     if low.endswith((".bat", ".cmd")):
         return "bat"
+    if low.endswith((".exe", ".com", ".lnk")):
+        return "exe"
     return ""
 
 

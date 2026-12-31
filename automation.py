@@ -25,6 +25,7 @@ import time
 from typing import List, Optional, Tuple
 
 import core
+import shortcut
 
 CREATE_NO_WINDOW = 0x08000000
 LOG_KEEP_DAYS = 7            # 运行日志保留天数（最多保留 7 天）
@@ -960,6 +961,12 @@ def build_program_cmd(entry) -> list[str]:
         return [interp, path] + args
     if t == "bat":
         return ["cmd.exe", "/c", path] + args
+    # .lnk 快捷方式先解析出目标程序：直接 Popen .lnk 会报 WinError 193
+    if str(path).lower().endswith(".lnk"):
+        target = shortcut.resolve_shortcut(path)
+        if not target:
+            raise ValueError(f"无法解析快捷方式（目标不存在或文件损坏）：{path}")
+        path = target
     return [path] + args
 
 
@@ -972,7 +979,8 @@ def launch_program(prog: dict) -> tuple[bool, str, int]:
         cmd = build_program_cmd(prog)
     except Exception as e:
         return False, str(e), 0
-    wd = os.path.dirname(os.path.expandvars(os.path.expanduser(str(prog.get("path") or ""))))
+    raw = os.path.expandvars(os.path.expanduser(str(prog.get("path") or "")))
+    wd = os.path.dirname(shortcut.resolve_shortcut(raw) or raw)
     if not os.path.isdir(wd):
         wd = None
     try:

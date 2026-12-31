@@ -31,6 +31,7 @@ import uuid
 from typing import Dict, List, Optional, Tuple
 
 import core
+import shortcut
 
 # ==================== 常量 / 默认值 ====================
 
@@ -2214,6 +2215,12 @@ def _default_spawn(entry: dict):
     elif typ == "bat":
         cmd = ["cmd.exe", "/c", path] + args
     else:
+        # .lnk 快捷方式先解析出目标程序：直接 Popen .lnk 会报 WinError 193
+        if str(path).lower().endswith(".lnk"):
+            target = shortcut.resolve_shortcut(path)
+            if not target:
+                raise ValueError(f"无法解析快捷方式（目标不存在或文件损坏）：{path}")
+            path = target
         cmd = [path] + args
     wd = os.path.expandvars(os.path.expanduser(str(entry.get("workdir") or "").strip()))
     if not (wd and os.path.isdir(wd)):
