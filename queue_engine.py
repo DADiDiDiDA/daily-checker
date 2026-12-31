@@ -247,7 +247,11 @@ def next_force_pause_ts(settings: dict, now: Optional[float] = None) -> Optional
             continue
         ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
         if ts <= now:
-            ts += 86400
+            # 用日历「次日」而非 +86400：跨夏令时切换日后者会偏移 1 小时
+            try:
+                ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, hh, mm, 0, 0, 0, -1))
+            except (OverflowError, ValueError):
+                ts += 86400
         if best is None or ts < best:
             best = ts
     return best
@@ -2508,7 +2512,7 @@ class QueueRunner:
         return self.last_run
 
     def _reap(self, now: float) -> None:
-        for iid, slot in list(self.running.items()):
+        for _iid, slot in list(self.running.items()):
             proc = slot["proc"]
             try:
                 rc = proc.poll()

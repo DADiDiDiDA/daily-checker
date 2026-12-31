@@ -1286,7 +1286,7 @@ def kill_tree(pid: int) -> None:
 
 def close_windows_by_title(keyword: str) -> int:
     n = 0
-    for hwnd, pid, _title in windows_by_title(keyword):
+    for _hwnd, pid, _title in windows_by_title(keyword):
         kill_tree(pid)
         n += 1
     return n

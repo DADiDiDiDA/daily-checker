@@ -1431,7 +1431,7 @@ class DashboardView(QWidget):
                 f.setPixelSize(10)
                 lbl.setFont(f)
                 lbl.setProperty("_fg_key", "text_muted")
-                tint(lbl, getattr(THEME.p, "text_muted"))
+                tint(lbl, THEME.p.text_muted)
                 lbl.setToolTip(detail)
                 rl.addWidget(lbl, 1)
             else:
@@ -1610,15 +1610,15 @@ class DashboardView(QWidget):
             h.addStretch(1)
             fixed = core.is_fixed(self._cfg, it)
             manual = core.manual_state_of(self._cfg, it)
-            seq = 0
+            seq = [0]
 
-            def add_badge(text: str, color: str, tip: str = "") -> None:
-                nonlocal seq
-                b = _badge(text, color, f"summaryBadge_{idx}_{seq}")
-                seq += 1
+            def add_badge(text: str, color: str, tip: str = "",
+                          _idx=idx, _h=h, _seq=seq) -> None:
+                b = _badge(text, color, f"summaryBadge_{_idx}_{_seq[0]}")
+                _seq[0] += 1
                 if tip:
                     b.setToolTip(tip)
-                h.addWidget(b)
+                _h.addWidget(b)
 
             if it.has_error:
                 # v1.10.33：on_error / screencap 拆成各自独立标签

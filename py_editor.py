@@ -92,7 +92,7 @@ class _Editor(QPlainTextEdit):
         digits = max(2, len(str(max(1, self.document().blockCount()))))
         return 10 + int(QFontMetricsF(self.font()).horizontalAdvance("9") * digits)
 
-    def resizeEvent(self, e) -> None:  # noqa: N802（Qt 命名）
+    def resizeEvent(self, e) -> None:  # noqa: N802  # Qt 命名
         super().resizeEvent(e)
         self.relayout_area()
 
