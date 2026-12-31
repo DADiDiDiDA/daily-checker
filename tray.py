@@ -9,12 +9,21 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QSystemTrayIcon
 
 import core
 from widgets import ThemedMenu
+
+
+def _taskbar_hwnd() -> int:
+    """当前任务栏（Shell_TrayWnd）窗口句柄；explorer 未运行时为 0。"""
+    try:
+        import ctypes
+        return int(ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None))
+    except Exception:
+        return 0
 
 
 def _elapsed_text(stamp: str) -> str:
@@ -129,8 +138,30 @@ class TrayIcon(QSystemTrayIcon):
         self._build_menu()
         self.activated.connect(self._on_activated)
         self.set_tooltip("", 0)
+        # 任务栏重建自愈：explorer 重启后 Qt 收到 TaskbarCreated 会自动重挂
+        # 图标，但广播瞬间新任务栏可能尚未就绪、重注册会静默失败。这里 15 秒
+        # 兜底比对一次任务栏句柄，变化即强制重挂；Qt 已自愈成功时重复挂一次
+        # 是幂等无害操作。
+        self._shell_hwnd = _taskbar_hwnd()
+        self._shell_guard = QTimer(self)
+        self._shell_guard.timeout.connect(self._guard_taskbar)
+        self._shell_guard.start(15000)
 
     # ---------- 菜单 ----------
+    def _guard_taskbar(self) -> None:
+        """任务栏句柄变化（explorer 重启）时强制重挂托盘图标。"""
+        if not self.isVisible():
+            return
+        hwnd = _taskbar_hwnd()
+        if not hwnd or hwnd == self._shell_hwnd:
+            return
+        self._shell_hwnd = hwnd
+        try:
+            self.setVisible(False)
+            self.setVisible(True)
+        except Exception:
+            pass
+
     def _build_menu(self) -> None:
         m = self._menu
         self.act_open = m.addAction("打开主界面")
