@@ -1369,6 +1369,29 @@ class MainWindow(QWidget):
         self._queue_manual_retry = dict(options) if options else None
         self.start_queue(False, filter_tag_id=self.page_queue.current_filter_tag_id())
 
+    def _cleanup_old_logs_before(self, scene: str) -> None:
+        """检查 / 队列执行前的旧日志清理（v1.10.48）；结果写自动化日志。
+
+        总开关关闭或没有程序被清过时静默返回；删了东西才写日志并刷新
+        运行日志页。任何异常都吞掉，绝不阻塞检查 / 队列主流程。
+        """
+        try:
+            r = automation.cleanup_old_logs(self.cfg)
+        except Exception:
+            return
+        if r.get("skipped") or not r.get("count"):
+            return
+        names = "、".join(os.path.basename(d.rstrip("\\/")) for d in r["dirs"]) or "-"
+        automation.log.write("%s前旧日志清理：删除 %d 个文件（%s）"
+                             % (scene, r["count"], names))
+        for err in r["errors"][:3]:
+            automation.log.write("旧日志清理失败：%s" % err, "WARN")
+        if hasattr(self, "page_logs"):
+            try:
+                self.page_logs.reload_files()
+            except Exception:
+                pass
+
     def start_queue(self, cli_mode: bool = False, tag_ids=None,
                     trigger: str = "manual", filter_tag_id: str = "",
                     only_ids=None) -> bool:
@@ -1389,6 +1412,8 @@ class MainWindow(QWidget):
         if self._queue_running or (self.queue_worker is not None and self.queue_worker.isRunning()):
             self.toast.show_text("队列正在运行中", ok=False)
             return False
+        # 队列执行前先清旧日志（v1.10.48）：总开关 + 程序条目勾选才生效
+        self._cleanup_old_logs_before("队列执行")
         q = qe.queue_cfg(self.cfg)
         if not q["items"]:
             if not cli_mode:
@@ -2847,6 +2872,8 @@ class MainWindow(QWidget):
         self._silent_check = silent
         self._check_post = bool(post_check)
         try:
+            # 检查前先清旧日志（v1.10.48）：总开关 + 程序条目勾选才生效
+            self._cleanup_old_logs_before("检查")
             # 检查前先同步扫描目录：新装的自动化程序自动进清单（只新增，不删除）
             self._sync_programs(notify=not silent)
             self.engine.cancel.clear()
@@ -3538,7 +3565,8 @@ class MainWindow(QWidget):
         gp = (old or {}).get("game_process", "")
         automation.upsert_program(self.cfg, name, path,
                                   args, automation.type_of_path(path),
-                                  (old or {}).get("interpreter", ""), gp)
+                                  (old or {}).get("interpreter", ""), gp,
+                                  bool((old or {}).get("log_cleanup")))
         if hasattr(self, "page_programs"):
             self.page_programs.reload()
 

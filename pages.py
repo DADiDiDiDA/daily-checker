@@ -1120,6 +1120,41 @@ class FolderMapView(QWidget):
             None, lf_box)
         body.addWidget(self.lf_row)
 
+        # 旧日志清理（v1.10.48）：总开关 + 立即清理按钮；勾选哪些程序在程序库编辑对话框
+        import automation as _auto
+        lc_box = QWidget()
+        flat(lc_box)
+        lcl = QVBoxLayout(lc_box)
+        lcl.setContentsMargins(39, 0, 0, 0)
+        lcl.setSpacing(8)
+        lc_line = QHBoxLayout()
+        lc_line.setSpacing(10)
+        self.lc_toggle = ToggleSwitch(_auto.log_cleanup_enabled(cfg))
+        self.lc_toggle.setFixedSize(34, 19)
+        self.lc_toggle.setToolTip("开启后每次检查与队列执行前，自动删除勾选程序的非当日日志")
+        self.lc_toggle.toggled.connect(self._save_log_cleanup)
+        self.lc_btn = QPushButton("立即清理")
+        self.lc_btn.setObjectName("soft")
+        self.lc_btn.setCursor(Qt.PointingHandCursor)
+        self.lc_btn.setFixedHeight(30)
+        self.lc_btn.clicked.connect(self._run_log_cleanup)
+        lc_line.addWidget(self.lc_toggle)
+        lc_line.addWidget(self.lc_btn)
+        lc_line.addStretch(1)
+        lcl.addLayout(lc_line)
+        self.lc_result = _label("", 11, "text_muted", wrap=True)
+        lcl.addWidget(self.lc_result)
+        lcl.addWidget(_label(
+            "删除勾选程序目录下 logs / log / debug 文件夹顶层的非当日 "
+            ".log、onerror* / cap* 文件（不进子文件夹，今天的日志保留）；"
+            "勾选哪些程序在「自动化 → 程序库」编辑对话框的「旧日志清理」开关。",
+            11, "text_muted", wrap=True))
+        self.lc_row = SettingRow(
+            "delete", "旧日志清理",
+            "删除非当日日志（log 与 debug 都删），可按程序勾选",
+            None, lc_box)
+        body.addWidget(self.lc_row)
+
         self.map_title = _label("", 13, "text", bold=True)
         body.addWidget(self.map_title)
         # 芯片收进白卡片、三列排布：原来两列裸排在背景上，右侧大片空白
@@ -1164,6 +1199,30 @@ class FolderMapView(QWidget):
         ck = self.cfg.setdefault("check", {})
         ck["log_folder_check"] = self.lf_toggle.isChecked()
         core.set_log_folders(self.cfg, self.lf_edit.text())
+
+    def _save_log_cleanup(self, on: bool) -> None:
+        """旧日志清理总开关落盘（v1.10.48）。"""
+        import automation as _auto
+        _auto.set_log_cleanup_enabled(self.cfg, on)
+        core.save_config(self.cfg)
+
+    def _run_log_cleanup(self) -> None:
+        """手动执行一次旧日志清理并把结果写进当前卡片（v1.10.48）。"""
+        import automation as _auto
+        r = _auto.cleanup_old_logs(self.cfg)
+        if r.get("skipped"):
+            self.lc_result.setText(
+                "总开关未开启：请先打开上面的开关（清理只对程序库里勾选了"
+                "「旧日志清理」的程序生效）。")
+            return
+        if not r["dirs"]:
+            self.lc_result.setText(
+                "没有勾选「旧日志清理」的程序：先在「自动化 → 程序库」编辑对话框里勾选。")
+            return
+        text = "已删除 %d 个旧日志文件（%d 个程序目录）" % (r["count"], len(r["dirs"]))
+        if r["errors"]:
+            text += "；%d 项失败（详见自动化日志）" % len(r["errors"])
+        self.lc_result.setText(text)
 
     def flush_edits(self) -> None:
         """退出前提交还没失焦的「日志文件夹」输入框（同 SettingsPage.flush_edits）。"""

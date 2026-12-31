@@ -669,6 +669,18 @@ class _ProgramDialog(ThemedDialog):
                 str(editing.get("name") or "").strip(), "")
             if inferred:
                 self.ed_game_process.setText(inferred)
+
+        # 旧日志清理（v1.10.48）：勾选后检查 / 队列执行前自动删非当日日志
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        self.sw_cleanup = ToggleSwitch(bool(editing.get("log_cleanup")))
+        crow.addWidget(self.sw_cleanup)
+        crow.addWidget(_label(
+            "检查与队列执行前自动删除非当日日志：程序目录下 logs / log / debug "
+            "文件夹顶层的 .log、onerror* / cap* 文件（不进子文件夹，今天的保留）。"
+            "需在 设置 → 检查设置 开启「旧日志清理」总开关。",
+            10, "text_muted", wrap=True), 1)
+        base_card.lay.addWidget(_field("旧日志清理", crow)[0])
         self.body.addWidget(base_card)
 
         # ---- 组二：启动参数 ----
@@ -778,7 +790,8 @@ class _ProgramDialog(ThemedDialog):
                 "args": self.ed_args.text().strip(),
                 "type": self.combo_type.value(),
                 "interpreter": self.ed_interp.text().strip(),
-                "game_process": self.ed_game_process.text().strip()}
+                "game_process": self.ed_game_process.text().strip(),
+                "log_cleanup": bool(self.sw_cleanup.isChecked())}
 
 
 class _ProgImportDialog(ThemedDialog):

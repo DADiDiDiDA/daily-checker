@@ -241,7 +241,8 @@ class ProgramsPage(QWidget):
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
                                       prog["args"], prog["type"],
                                       prog.get("interpreter", ""),
-                                      prog.get("game_process", ""))
+                                      prog.get("game_process", ""),
+                                      bool(prog.get("log_cleanup")))
             self.save()
             self.reload()
 
@@ -263,7 +264,8 @@ class ProgramsPage(QWidget):
             automation.upsert_program(self.cfg, prog["name"], prog["path"],
                                       prog["args"], prog["type"],
                                       prog.get("interpreter", ""),
-                                      prog.get("game_process", ""))
+                                      prog.get("game_process", ""),
+                                      bool(prog.get("log_cleanup")))
             self.save()
             self.reload()
 
@@ -291,12 +293,13 @@ class ProgramsPage(QWidget):
         for it in dlg.selected():
             args = automation.detect_args_for(it["path"])
             old = progs.get(it["name"])
-            # 重复导入不覆盖用户已填的游戏进程名 / 解释器
+            # 重复导入不覆盖用户已填的游戏进程名 / 解释器 / 旧日志清理勾选
             if automation.upsert_program(
                     self.cfg, it["name"], it["path"],
                     args, automation.type_of_path(it["path"]),
                     (old or {}).get("interpreter", ""),
-                    (old or {}).get("game_process", "")):
+                    (old or {}).get("game_process", ""),
+                    bool((old or {}).get("log_cleanup"))):
                 n += 1
         self.save()
         self.reload()

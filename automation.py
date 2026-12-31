@@ -83,6 +83,7 @@ def automation_cfg(cfg: dict) -> dict:
         cfg["automation"] = a
     a.setdefault("action_done", "none")       # none | shutdown | sleep
     a.setdefault("shutdown_delay", 60)
+    a.setdefault("log_cleanup", False)        # 旧日志清理总开关（v1.10.48）
     return a
 
 
@@ -102,7 +103,8 @@ def _prog_norm(d: dict) -> dict:
     return {"name": name, "path": path, "args": str(d.get("args") or "").strip(),
             "type": t,
             "interpreter": str(d.get("interpreter") or "").strip(),
-            "game_process": str(d.get("game_process") or "").strip()}
+            "game_process": str(d.get("game_process") or "").strip(),
+            "log_cleanup": bool(d.get("log_cleanup"))}
 
 
 def get_programs(cfg: dict) -> list[dict]:
@@ -128,7 +130,7 @@ def get_programs(cfg: dict) -> list[dict]:
 
 def upsert_program(cfg: dict, name: str, path: str, args: str = "",
                    type_: str = "exe", interpreter: str = "",
-                   game_process: str = "") -> bool:
+                   game_process: str = "", log_cleanup: bool = False) -> bool:
     """添加/覆盖一个程序（按名称唯一）；name/path 为空返回 False。"""
     name = str(name or "").strip()
     path = str(path or "").strip()
@@ -140,7 +142,8 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
                                       and str(d.get("name") or "").strip() == name)]
     progs.append(_prog_norm({"name": name, "path": path, "args": args,
                              "type": type_, "interpreter": interpreter,
-                             "game_process": game_process}))
+                             "game_process": game_process,
+                             "log_cleanup": log_cleanup}))
     a["programs"] = progs
     return True
 
@@ -345,6 +348,99 @@ def delete_program(cfg: dict, name: str) -> int:
     if removed:
         a["programs"] = keep
     return removed
+
+
+# ---------------------------------------------------------------- 旧日志清理（v1.10.48）
+
+LOG_CLEANUP_PREFIXES = ("onerror", "cap")   # 报错转储 / 截图产物文件名前缀（大小写不敏感）
+
+
+def log_cleanup_enabled(cfg: dict) -> bool:
+    """总开关：automation.log_cleanup；真正清理还需要程序条目自己勾选。"""
+    return bool(automation_cfg(cfg).get("log_cleanup"))
+
+
+def set_log_cleanup_enabled(cfg: dict, on: bool) -> None:
+    automation_cfg(cfg)["log_cleanup"] = bool(on)
+
+
+def cleanup_program_dirs(prog: dict) -> str:
+    """程序条目对应的清理根目录：路径是文件取所在目录，是目录取本身。"""
+    path = str(prog.get("path") or "").strip()
+    if not path:
+        return ""
+    return path if os.path.isdir(path) else (os.path.dirname(path) or "")
+
+
+def _cleanup_stale(path: str, today: str) -> bool:
+    """旧 = 文件修改日期（本地时区）不是今天。"""
+    try:
+        m = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+    except OSError:
+        return False
+    return m != today
+
+
+def cleanup_old_logs(cfg: dict, now: Optional[float] = None) -> dict:
+    """删除勾选程序的旧日志（v1.10.48）。
+
+    总开关开启时，对勾选了 ``log_cleanup`` 的程序：在其根目录与全局日志
+    文件夹（logs / log / debug 等）顶层，删除修改日期不是今天的
+    .log 文件与 onerror* / cap* 文件；只删文件、不进子文件夹，今天的
+    日志一律保留。返回 {"skipped", "count", "dirs", "errors"}。
+    """
+    if not log_cleanup_enabled(cfg):
+        return {"skipped": True, "count": 0, "dirs": [], "errors": []}
+    now = time.time() if now is None else now
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    folders = core.get_log_folders(cfg)
+    seen: set = set()
+    dirs: list = []
+    for p in get_programs(cfg):
+        if not p.get("log_cleanup"):
+            continue
+        d = cleanup_program_dirs(p)
+        key = os.path.normcase(d)
+        if not d or key in seen:
+            continue
+        seen.add(key)
+        dirs.append(d)
+    count, errors = 0, []
+    for d in dirs:
+        try:
+            root_names = os.listdir(d)
+        except OSError as exc:
+            errors.append("%s: %s" % (d, exc))
+            continue
+        # 程序根目录顶层的 onerror* / cap* / *.log 一并纳入候选
+        # （框架常把报错转储与截图直接写在根目录；最终仍由名称规则过滤）
+        cands: list = [os.path.join(d, n) for n in root_names]
+        for name in folders:
+            if name.startswith("."):
+                continue               # ".log" 条目：根目录 *.log 已在上面覆盖
+            base = os.path.join(d, name)
+            if not os.path.isdir(base):
+                continue
+            try:
+                names = os.listdir(base)
+            except OSError as exc:
+                errors.append("%s: %s" % (base, exc))
+                continue
+            cands.extend(os.path.join(base, n) for n in names)
+        for full in dict.fromkeys(cands):
+            if not os.path.isfile(full):
+                continue               # 子文件夹与目录一律不动
+            low = os.path.basename(full).lower()
+            if not (low.endswith(".log") or low.startswith(LOG_CLEANUP_PREFIXES)):
+                continue
+            if not _cleanup_stale(full, today):
+                continue
+            try:
+                os.remove(full)
+                count += 1
+            except OSError as exc:
+                errors.append("%s: %s" % (full, exc))
+    return {"skipped": False, "count": count, "dirs": dirs, "errors": errors}
 
 
 class GameInfo:
