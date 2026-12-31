@@ -76,6 +76,8 @@ DEFAULT_SETTINGS = {
     "final_check": True,
     # v1.10.31 队列结束后的日常检查是否发送日常检查通知（默认关闭，避免与自动化汇总重复）
     "final_check_notify": False,
+    # v1.10.45 任务最终失败时 Windows 托盘弹窗提醒（远程推送不受影响）
+    "win_notify_failed": True,
     # v1.10.26 定时强制暂停规则：[{"time": "HH:MM", "action": "stop|exit|reboot|shutdown|sleep"}]
     "force_pause_rules": [],
     # 定时强制暂停后，执行电源动作前的倒计时秒数（可取消）
@@ -434,12 +436,47 @@ def sanitize_queue(q: dict) -> bool:
             "args": args, "workdir": workdir, "timeout_min": timeout_min,
             "refresh_time": refresh_time, "tags": cleaned_tags,
             "enabled": enabled,
+            "deps": [str(d or "").strip()
+                     for d in (raw.get("deps") or [] if isinstance(raw.get("deps"), list) else [])],
             "program": (str(raw.get("program") or "").strip()
                         if isinstance(raw.get("program"), str) else ""),
         })
         if not isinstance(raw.get("program"), str) and raw.get("program"):
             changed = True
     q["items"] = items_out
+
+    # ---- 任务依赖（v1.10.45）：deps 只保留真实存在的任务 id，去自身/去重；
+    # 成环的整链清空（否则调度互相等待会死锁）。----
+    id_set = {x["id"] for x in items_out}
+    graph: Dict[str, List[str]] = {}
+    for x in items_out:
+        cleaned: List[str] = []
+        for d in x.get("deps") or []:
+            if d and d in id_set and d != x["id"] and d not in cleaned:
+                cleaned.append(d)
+        if cleaned != (x.get("deps") or []):
+            x["deps"] = cleaned
+            changed = True
+        graph[x["id"]] = cleaned
+
+    def _reaches_self(nid: str) -> bool:
+        stack = list(graph.get(nid) or [])
+        seen: set = set()
+        while stack:
+            u = stack.pop()
+            if u == nid:
+                return True
+            if u in seen:
+                continue
+            seen.add(u)
+            stack.extend(graph.get(u) or [])
+        return False
+
+    for x in items_out:
+        if _reaches_self(x["id"]):
+            if x.get("deps"):
+                x["deps"] = []
+                changed = True
 
     # ---- 全局设置 ----
     raw_s = q.get("settings")
@@ -707,12 +744,15 @@ def resolve_item_refs(cfg: dict, refs) -> Tuple[bool, List[str], str]:
 
 # ==================== 队列项 CRUD ====================
 
-def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, str]:
+def _normalize_item_fields(data: dict, tags: List[dict],
+                           items: Optional[List[dict]] = None,
+                           exclude_id: str = "") -> Tuple[bool, dict, str]:
     """校验并规范化 add/update 的字段（不含 id）。
 
     program（v1.10.11）：引用的程序库条目名（空 = 独立手动任务）。引用任务执行时
     path/args/type/interpreter 以程序库当前值为准（实时同步），本条目上的字段仅作
     展示快照。
+    deps（v1.10.45）：前置任务 id 列表；只保留真实存在的其它任务 id，去自身/去重。
     """
     data = data or {}
     path = str(data.get("path") or "").strip()
@@ -732,6 +772,13 @@ def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, st
     if not ok:
         return False, {}, err
     name = str(data.get("name") or "").strip() or os.path.basename(path) or "未命名任务"
+    # 依赖：只留存在的其它任务 id（顺序保持用户选择，去重）
+    valid_ids = {str(x.get("id") or "") for x in (items or []) if x.get("id")}
+    deps: List[str] = []
+    for d in (data.get("deps") or []):
+        d = str(d or "").strip()
+        if (d and d in valid_ids and d != exclude_id and d not in deps):
+            deps.append(d)
     return True, {
         "name": name, "path": path, "type": typ,
         "args": str(data.get("args") or "").strip(),
@@ -739,13 +786,14 @@ def _normalize_item_fields(data: dict, tags: List[dict]) -> Tuple[bool, dict, st
         "timeout_min": _norm_timeout(data.get("timeout_min", 0)),
         "refresh_time": rt, "tags": cleaned,
         "enabled": bool(data.get("enabled", True)),
+        "deps": deps,
         "program": str(data.get("program") or "").strip(),
     }, ""
 
 
 def add_item(cfg: dict, data: dict) -> Tuple[bool, object]:
     q = queue_cfg(cfg)
-    ok, fields, err = _normalize_item_fields(data, q["tags"])
+    ok, fields, err = _normalize_item_fields(data, q["tags"], items=q["items"])
     if not ok:
         return False, err
     item = {"id": _new_id("q_")}
@@ -769,7 +817,8 @@ def update_item(cfg: dict, item_id: str, data: dict) -> Tuple[bool, str]:
         return False, "任务不存在"
     merged = dict(it)
     merged.update(data or {})
-    ok, fields, err = _normalize_item_fields(merged, q["tags"])
+    ok, fields, err = _normalize_item_fields(merged, q["tags"],
+                                             items=q["items"], exclude_id=item_id)
     if not ok:
         return False, err
     it.update(fields)
@@ -1399,6 +1448,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "workdir": it.get("workdir") or "",
             "timeout_min": item_timeout_min(it, settings),
             "tags": list(it.get("tags") or []),
+            "deps": [str(d or "").strip() for d in (it.get("deps") or [])],
             "kind": item_sched_kind(it.get("tags") or [], tag_map),
             "program": prog_name,
             "game_process": (str((prog or {}).get("game_process") or "").strip()
@@ -2356,6 +2406,8 @@ class QueueRunner:
         for e in entries or []:
             it = dict(e)
             it["tags"] = list(it.get("tags") or [])
+            it["deps"] = [str(d or "").strip()
+                          for d in (it.get("deps") or []) if str(d or "").strip()]
             it["status"] = "pending"
             it["attempt"] = 0
             it["started_at"] = ""
@@ -2363,6 +2415,27 @@ class QueueRunner:
             it["elapsed_sec"] = 0
             it["detail"] = str(it.get("detail") or "")
             self.entries.append(it)
+        # 环剪除（v1.10.45）：配置载入由 sanitize_queue 兜底，但运行中热加入
+        # （add_entries）可能绕过清洗；能环回自身的条目 deps 清空，避免互相等待死锁
+        graph = {e.get("item_id"): list(e.get("deps") or []) for e in self.entries}
+
+        def _reaches(nid, target):
+            stack = list(graph.get(nid) or ())
+            seen = set()
+            while stack:
+                u = stack.pop()
+                if u == target:
+                    return True
+                if u in seen:
+                    continue
+                seen.add(u)
+                stack.extend(graph.get(u) or ())
+            return False
+
+        for e in self.entries:
+            iid = e.get("item_id")
+            if iid and _reaches(iid, iid):
+                e["deps"] = []
         self.settings = dict(settings or {})
         self.cancel = cancel
         self._emit = emit
@@ -2528,17 +2601,69 @@ class QueueRunner:
         self._event(kind="entry", run_id=self.run_id, entry=dict(entry))
 
     def _has_pending(self, kind: str, now: Optional[float] = None) -> bool:
-        """是否存在「到点可启动」的某类待跑任务（重跑等待中的不计）。"""
+        """是否存在「到点可启动」的某类待跑任务（重跑等待中 / 依赖未满足的不计）。"""
         now = time.time() if now is None else now
         return any(e.get("kind") == kind and _retry_ready(e, now)
+                   and not self._dep_waiting_names(e)
                    for e in self.pending)
 
     def _pop_pending(self, kind: str, now: Optional[float] = None) -> Optional[dict]:
         now = time.time() if now is None else now
         for i, e in enumerate(self.pending):
-            if e.get("kind") == kind and _retry_ready(e, now):
+            if (e.get("kind") == kind and _retry_ready(e, now)
+                    and not self._dep_waiting_names(e)):
                 return self.pending.pop(i)
         return None
+
+    # ---------- 任务依赖（v1.10.45） ----------
+    def _dep_failed_names(self, entry: dict) -> List[str]:
+        """entry 的依赖里已失败（failed/timeout）的任务名列表。"""
+        deps = entry.get("deps") or []
+        if not deps:
+            return []
+        by_id = {e.get("item_id"): e for e in self.entries}
+        out: List[str] = []
+        for d in deps:
+            de = by_id.get(d)
+            if de is None or de is entry:
+                continue            # 依赖任务不在本轮列表 → 不约束
+            if de.get("status") in ("failed", "timeout"):
+                out.append(str(de.get("name") or d))
+        return out
+
+    def _dep_waiting_names(self, entry: dict) -> List[str]:
+        """entry 的依赖里还没出结果（待跑/运行中/重跑等待）的任务名列表。
+
+        依赖任务不在本轮列表、已成功或被跳过/取消 → 视为满足，不算等待。
+        """
+        deps = entry.get("deps") or []
+        if not deps:
+            return []
+        by_id = {e.get("item_id"): e for e in self.entries}
+        out: List[str] = []
+        for d in deps:
+            de = by_id.get(d)
+            if de is None or de is entry:
+                continue
+            st = str(de.get("status") or "")
+            if st in ("done", "skipped", "failed", "timeout"):
+                continue            # 有结论的都不算等待（失败由 _dep_failed_names 处理）
+            out.append(str(de.get("name") or d))
+        return out
+
+    def _fail_dep_blocked(self, now: float) -> None:
+        """依赖任务已失败的待跑条目：标失败并移出队列（不执行、不重跑、
+        不写持久失败记录——与「用户停止」的未执行条目同一待遇）。"""
+        for e in list(self.pending):
+            bad = self._dep_failed_names(e)
+            if not bad:
+                continue
+            self.pending.remove(e)
+            e["status"] = "failed"
+            e["ended_at"] = format_time(now)
+            e["detail"] = "未执行：依赖任务「%s」失败" % "、".join(bad)
+            log.write("任务「%s」%s（不执行、不重跑）" % (e["name"], e["detail"]), "WARN")
+            self._entry_ev(e)
 
     # ---------- 主流程 ----------
     def run(self) -> dict:
@@ -2657,13 +2782,29 @@ class QueueRunner:
            （同游戏）一次只跑 1 个，不同设备可并发（受 concurrency 上限约束）。
         """
         while len(self.running) < self.concurrency and self.pending:
+            # v1.10.45：依赖任务已失败的待跑条目先标失败移出（不执行、不重跑）
+            self._fail_dep_blocked(now)
+            if not self.pending:
+                break   # 依赖级联可能清空待跑列表，避免越界
             if any(s["entry"].get("kind") == SCHED_SOLO
                    for s in self.running.values()):
                 break
             if self.pending[0].get("kind") == SCHED_SOLO:
                 if self.running or not _retry_ready(self.pending[0], now):
                     break   # 独占轮到队首：等槽位全部清空 / 重跑等待到点
-                entry = self._pop_pending(SCHED_SOLO, now)
+                if self._dep_waiting_names(self.pending[0]):
+                    # v1.10.45：队首独占条目在等依赖，而依赖任务可能排在它后面
+                    # （优先级排序会把独占沉到队首）——先放行后面第一个可启动的
+                    # 任务，依赖链走完后独占自然轮到队首，不会死锁
+                    alt = next((e for e in self.pending[1:]
+                                if _retry_ready(e, now)
+                                and not self._dep_waiting_names(e)), None)
+                    if alt is None:
+                        break
+                    self.pending.remove(alt)
+                    self._start(alt, now)
+                    continue
+                entry = self.pending.pop(0)
                 self._start(entry, now)
                 continue
             fg_running = any(s["entry"].get("kind") == SCHED_FG

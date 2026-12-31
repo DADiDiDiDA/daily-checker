@@ -1225,6 +1225,19 @@ class MainWindow(QWidget):
             detail = str(entry.get("detail") or "")
             if detail.startswith("未执行"):
                 return
+            # Windows 托盘弹窗（v1.10.45）：任务最终失败时本地即时提醒。
+            # 独立于远程推送（钉钉等关了也照样弹）；只认「重跑耗尽 / 补跑仍失败」
+            # 的终态，重跑中间态不打扰；依赖级联失败（根因任务已提醒过）不弹。
+            if status in ("failed", "timeout"):
+                try:
+                    s = qe.queue_cfg(self.cfg).get("settings") or {}
+                    if (bool(s.get("win_notify_failed", True))
+                            and self.tray is not None
+                            and ("失败待处理" in detail or "补跑仍失败" in detail)):
+                        self.tray.notify("日常检查器 · 任务失败", "「%s」%s" % (
+                            str(entry.get("name") or "未命名任务"), detail))
+                except Exception:
+                    pass
             nf = automation.notify_cfg(self.cfg)
             if not nf.get("enabled") or not nf.get("step_enabled", True):
                 return

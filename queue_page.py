@@ -229,6 +229,7 @@ class QueueItemDialog(ThemedDialog):
         self.item = dict(item) if editing else None
         q = qe.queue_cfg(cfg)
         self.tags = q["tags"]
+        self.items_all = list(q["items"])
         it = self.item or {}
         selected = list(it.get("tags") or []) if editing else qe.default_item_tags(self.tags)
         self.data: dict = {}
@@ -332,6 +333,32 @@ class QueueItemDialog(ThemedDialog):
         self.body.addWidget(tag_wrap)
         self.lbl_tag_state = _label("", 10, "text_muted")
         self.body.addWidget(self.lbl_tag_state)
+
+        # 前置任务（v1.10.45）：所选任务本轮成功后才启动本任务
+        self._deps_items = [x for x in self.items_all
+                            if x.get("id") and x.get("id") != (it.get("id") or "")]
+        self._dep_btns: dict = {}
+        if self._deps_items:
+            self.body.addWidget(_label("前置任务（所选任务本轮成功后才启动本任务；"
+                                       "依赖失败则本任务跳过不重跑）", 11, "text_muted"))
+            dwrap = QWidget()
+            dl = QHBoxLayout(dwrap)
+            dl.setContentsMargins(0, 0, 0, 0)
+            dl.setSpacing(6)
+            sel_deps = [str(d) for d in (it.get("deps") or [])]
+            for x in self._deps_items:
+                did = x["id"]
+                b = Chip(str(x.get("name") or did))
+                b.setToolTip("前置任务「%s」：本轮它成功后才启动本任务" % x.get("name"))
+                b.set_active(did in sel_deps)
+                b.clicked.connect(lambda _=False, did=did: self._toggle_dep(did))
+                self._dep_btns[did] = b
+                dl.addWidget(b)
+            dl.addStretch(1)
+            self.body.addWidget(dwrap)
+            self.lbl_dep_state = _label("", 10, "text_muted")
+            self.body.addWidget(self.lbl_dep_state)
+            self._sync_dep_state()
 
         erow = QHBoxLayout()
         erow.setSpacing(10)
@@ -445,6 +472,29 @@ class QueueItemDialog(ThemedDialog):
     def selected_tags(self) -> list:
         return [tid for tid, b in self._tag_btns.items() if b.is_active()]
 
+    # ---- 前置任务（v1.10.45）----
+    def _toggle_dep(self, did: str) -> None:
+        b = self._dep_btns.get(did)
+        if b is None:
+            return
+        b.set_active(not b.is_active())
+        self._sync_dep_state()
+
+    def selected_deps(self) -> list:
+        return [did for did, b in self._dep_btns.items() if b.is_active()]
+
+    def _sync_dep_state(self) -> None:
+        if not self._dep_btns:
+            return
+        sel = self.selected_deps()
+        if not sel:
+            self.lbl_dep_state.setText("当前无前置任务（按队列顺序直接执行）")
+            return
+        name_of = {x["id"]: str(x.get("name") or x["id"]) for x in self._deps_items}
+        self.lbl_dep_state.setText(
+            "将等待：本轮先跑完 %s 并成功后，再启动本任务"
+            % "、".join(name_of.get(d, d) for d in sel))
+
     def _sync_tag_state(self) -> None:
         sel = self.selected_tags()
         if not sel:
@@ -498,6 +548,7 @@ class QueueItemDialog(ThemedDialog):
             "timeout_min": float(self.spin_timeout.value()),
             "refresh_time": rt,
             "tags": cleaned,
+            "deps": self.selected_deps(),
             "enabled": self.sw_enabled.isChecked(),
             "program": self._linked,
         }
@@ -1156,6 +1207,18 @@ class GlobalSettingsDialog(ThemedDialog):
         frow.addWidget(_label("结束后发送通知（日常检查）", 12))
         frow.addStretch(1)
         self.body.addLayout(frow)
+
+        # 任务失败本地弹窗提醒（v1.10.45）
+        self.sw_win_notify = ToggleSwitch(bool(s.get("win_notify_failed", True)))
+        wrow = QHBoxLayout()
+        wrow.setSpacing(10)
+        wrow.addWidget(self.sw_win_notify)
+        wrow.addWidget(_label("任务失败时 Windows 弹窗提醒", 12))
+        wrow.addStretch(1)
+        self.body.addLayout(wrow)
+        self.body.addWidget(_label(
+            "任务最终失败（重跑耗尽）时在系统托盘弹窗提醒，不用一直盯着窗口；"
+            "远程推送（如钉钉）不受影响，两者可同时开。", 10, "text_muted", wrap=True))
         self.lbl_final_notify = _label(
             "开启后队列结束时的日常检查会按「设置 → 通知」里的渠道与"
             "「额外通知」档位发送一次最终结果汇总；即使当天此前已推送过，"
@@ -1291,6 +1354,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["final_check"] = end_check in ("final", "rerun")
         s["final_check_notify"] = (end_check != "none"
                                    and bool(self.sw_final_notify.isChecked()))
+        s["win_notify_failed"] = bool(self.sw_win_notify.isChecked())
         s["force_pause_rules"] = [dict(r) for r in self._pause_rules]
         s["force_pause_delay_sec"] = int(self._pause_delay)
         super().accept()

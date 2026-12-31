@@ -1215,6 +1215,75 @@ class MethodsPages:
         self.folder.refresh(self.cfg)
 
 
+class HistorySpark(QWidget):
+    """检查历史趋势条（v1.10.45）：每次检查一根柱，高度 ∝ 用时、颜色 = 结果。
+
+    数据来自 history.load() 的 runs；最多画 30 根（旧的在左、新的在右）。
+    只画不存，没有任何交互；主题切换后下一次重绘自动跟随。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._runs: list = []
+        self.setMinimumHeight(46)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_runs(self, runs) -> None:
+        # runs 为新→旧；只保留最近 30 次，绘制时反转成旧→左、新→右
+        self._runs = [r for r in (runs or []) if isinstance(r, dict)][:30]
+        self._runs.reverse()
+        self.update()
+
+    def _run_state(self, r: dict) -> tuple:
+        errs = r.get("folder_errors") or []
+        fails = r.get("failed") or []
+        susps = r.get("suspicious") or []
+        if errs:
+            return "异常 %d" % len(errs), THEME.p.danger
+        if fails:
+            return "未完成 %d" % len(fails), THEME.p.warning
+        if susps:
+            return "存疑 %d" % len(susps), THEME.p.warning
+        return "全部完成", THEME.p.success
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), Qt.transparent)
+        runs = self._runs
+        if not runs:
+            p.setPen(QPen(THEME.p.text_muted, 1))
+            p.drawText(self.rect(), Qt.AlignCenter, "还没有趋势数据")
+            p.end()
+            return
+        elts = []
+        for r in runs:
+            try:
+                elts.append(max(1, int(r.get("elapsed") or 0)))
+            except (TypeError, ValueError):
+                elts.append(1)
+        emax = max(elts) or 1
+        n = len(runs)
+        gap = 3.0
+        bw = max(3.0, min(26.0, (self.width() - 8.0 - gap * (n - 1)) / max(1, n)))
+        total_w = bw * n + gap * (n - 1)
+        x0 = 4.0 + max(0.0, (self.width() - 8.0 - total_w) / 2.0)
+        base = self.height() - 6.0
+        hmax = base - 8.0
+        infos = []
+        for i, r in enumerate(runs):
+            st, col = self._run_state(r)
+            h = max(4.0, hmax * (elts[i] / emax))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(col))
+            p.drawRoundedRect(QRectF(x0 + i * (bw + gap), base - h, bw, h), 2.0, 2.0)
+            infos.append("%s · %s · 用时 %s" % (
+                str(r.get("time") or "")[5:16], st,
+                history.fmt_elapsed(r.get("elapsed"))))
+        self.setToolTip("最近 %d 次检查（旧→左、新→右）\n%s" % (n, "\n".join(infos)))
+        p.end()
+
+
 class DashboardView(QWidget):
     """总览仪表盘：统计卡片 + 需要关注的游戏摘要（列表在独立页）。"""
 
@@ -1329,6 +1398,10 @@ class DashboardView(QWidget):
         self.history_more.clicked.connect(self._toggle_history_more)
         hhead.addWidget(self.history_more)
         hl.addLayout(hhead)
+        # 趋势条（v1.10.45）：每次检查一根柱，高度 ∝ 用时、颜色 = 结果
+        self.history_spark = HistorySpark()
+        self.history_spark.setFixedHeight(52)
+        hl.addWidget(self.history_spark)
         self.history_lay = QVBoxLayout()
         self.history_lay.setSpacing(4)
         hl.addLayout(self.history_lay)
@@ -1391,6 +1464,7 @@ class DashboardView(QWidget):
         self._history_runs = list(runs or [])
         self.history_count.setText("共 %d 次" % total if total else "")
         self.history_more.setVisible(total > 3)
+        self.history_spark.set_runs(self._history_runs)
         self._rebuild_history()
 
     def _rebuild_history(self) -> None:
