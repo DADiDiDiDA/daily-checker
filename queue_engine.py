@@ -302,6 +302,8 @@ def _norm_refresh(v) -> str:
 
 def sanitize_queue(q: dict) -> bool:
     """就地清洗 queue 段（幂等）；返回是否发生了修改。"""
+    if not isinstance(q, dict):
+        return False
     changed = False
 
     # ---- 标签 ----
