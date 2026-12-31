@@ -976,7 +976,8 @@ def item_state(st: dict, item_id: str) -> dict:
     if not isinstance(v, dict):
         return {"last_success": "", "last_failure": "", "fail_count": 0,
                 "last_status": "", "extra_retry_date": "",
-                "auto_rerun_date": "", "auto_rerun_cycle": ""}
+                "auto_rerun_date": "", "auto_rerun_cycle": "",
+                "last_output_tail": ""}
     return {
         "last_success": v.get("last_success") if isinstance(v.get("last_success"), str) else "",
         "last_failure": v.get("last_failure") if isinstance(v.get("last_failure"), str) else "",
@@ -988,6 +989,8 @@ def item_state(st: dict, item_id: str) -> dict:
                             if isinstance(v.get("auto_rerun_date"), str) else ""),
         "auto_rerun_cycle": (v.get("auto_rerun_cycle")
                              if isinstance(v.get("auto_rerun_cycle"), str) else ""),
+        "last_output_tail": (v.get("last_output_tail")
+                             if isinstance(v.get("last_output_tail"), str) else ""),
     }
 
 
@@ -2226,7 +2229,97 @@ def _default_spawn(entry: dict):
     if not (wd and os.path.isdir(wd)):
         d = os.path.dirname(path)
         wd = d if d and os.path.isdir(d) else ""
-    return subprocess.Popen(cmd, cwd=wd or None)
+    # v1.10.44：任务输出重定向到临时文件——成功即删，失败 / 超时 / 被停止时
+    # 只读末尾若干行写进调度日志（见 read_output_tail / _on_failure）。
+    tail_path, tail_fh = _tail_file_new()
+    kw = {"stdout": tail_fh, "stderr": subprocess.STDOUT} if tail_fh is not None else {}
+    try:
+        proc = subprocess.Popen(cmd, cwd=wd or None, **kw)
+    except Exception:
+        if tail_fh is not None:
+            try:
+                tail_fh.close()
+            except Exception:
+                pass
+            try:
+                if tail_path:
+                    os.remove(tail_path)
+            except OSError:
+                pass
+        raise
+    if tail_fh is not None:
+        proc._dc_tail_path = tail_path
+        proc._dc_tail_file = tail_fh
+    return proc
+
+
+TAIL_LINES = 20                 # 失败任务保留的输出末尾行数（v1.10.44）
+TAIL_CHARS = 2000               # 保留的输出末尾最大字符数
+TAIL_READ_BYTES = 64 * 1024     # 最多回读临时文件末尾多少字节
+
+
+def _tail_file_new():
+    """创建失败输出采集用的临时文件；创建失败返回 ("", None)，不影响任务启动。"""
+    try:
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="dc_task_", suffix=".out")
+        return path, os.fdopen(fd, "wb")
+    except OSError:
+        return "", None
+
+
+def read_output_tail(proc, lines: int = TAIL_LINES, max_chars: int = TAIL_CHARS) -> str:
+    """取任务输出末尾若干行（只在失败 / 超时 / 被停止时调用，成功任务不保留）。"""
+    path = getattr(proc, "_dc_tail_path", "") if proc is not None else ""
+    if not path:
+        return ""
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) <= 0:
+            return ""
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - TAIL_READ_BYTES))
+            raw = f.read(TAIL_READ_BYTES)
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # 中文 Windows 控制台程序多数输出 GBK
+        text = raw.decode("gbk", "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n\x00")
+    if not text.strip():
+        return ""
+    out = "\n".join(text.split("\n")[-max(1, int(lines)):])
+    if len(out) > max_chars:
+        out = out[-max_chars:]
+    return out
+
+
+def cleanup_output_tail(proc) -> None:
+    """关闭并删除临时输出文件（成功与失败都清理，不占磁盘）。"""
+    if proc is None:
+        return
+    fh = getattr(proc, "_dc_tail_file", None)
+    path = getattr(proc, "_dc_tail_path", "") or ""
+    if fh is not None:
+        try:
+            fh.close()
+        except Exception:
+            pass
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        proc._dc_tail_file = None
+        proc._dc_tail_path = ""
+    except Exception:
+        pass
 
 
 def _retry_ready(e: dict, now: float) -> bool:
@@ -3002,17 +3095,22 @@ class QueueRunner:
         now_txt = format_time(now)
         self._close_task_script(slot)
         self._close_task_game(entry)
+        # v1.10.44：先把输出末尾读出来（仅失败时保留），临时文件无论成败都删掉
+        proc = slot.get("proc")
+        tail = "" if ok else read_output_tail(proc)
+        cleanup_output_tail(proc)
         if timeout:
             detail = "超时（%g 分钟），已强杀进程树" % slot["timeout_min"]
             log.write("任务「%s」超时（%g 分钟），已强杀进程树"
                       % (entry["name"], slot["timeout_min"]), "ERROR")
-            self._on_failure(entry, now_txt, "timeout", detail)
+            self._on_failure(entry, now_txt, "timeout", detail, tail=tail)
             return
         if ok:
             entry["status"] = "done"
             entry["detail"] = detail or "完成"
+            entry.pop("output_tail", None)
             set_item_state(self.state, entry["item_id"], last_success=now_txt,
-                           fail_count=0, last_status="done")
+                           fail_count=0, last_status="done", last_output_tail="")
             log.write("任务「%s」完成：%s，用时 %d 秒"
                       % (entry["name"], entry["detail"], elapsed))
             self._entry_ev(entry)
@@ -3020,14 +3118,20 @@ class QueueRunner:
             return
         detail = detail or ("退出码 %s" % (rc if rc is not None else "?"))
         log.write("任务「%s」失败：%s" % (entry["name"], detail), "ERROR")
-        self._on_failure(entry, now_txt, "failed", detail)
+        self._on_failure(entry, now_txt, "failed", detail, tail=tail)
 
-    def _on_failure(self, entry: dict, now_txt: str, status: str, detail: str) -> None:
+    def _on_failure(self, entry: dict, now_txt: str, status: str, detail: str,
+                    tail: str = "") -> None:
         iid = entry["item_id"]
         cur = item_state(self.state, iid)
+        extra_state = {"last_output_tail": tail} if tail else {}
         set_item_state(self.state, iid, last_failure=now_txt,
                        fail_count=int(cur.get("fail_count", 0)) + 1,
-                       last_status=status)
+                       last_status=status, **extra_state)
+        if tail:
+            entry["output_tail"] = tail
+            log.write("任务「%s」输出末尾（最后 %d 行）：\n%s"
+                      % (entry["name"], TAIL_LINES, tail), "ERROR")
         retries_used = max(0, int(entry.get("attempt", 0)) - 1)
         if retries_used < self.max_retries and not entry.get("extra_retry"):
             entry["status"] = "pending"
@@ -3068,16 +3172,23 @@ class QueueRunner:
                 slot["proc"].wait(timeout=2)
             except Exception:
                 pass
+            tail = read_output_tail(slot["proc"])
+            cleanup_output_tail(slot["proc"])
             entry["ended_at"] = now_txt
             entry["elapsed_sec"] = max(0, int(now - slot["started_at"]))
             entry["status"] = "failed"
             entry["detail"] = "用户停止（强杀进程树）"
             self._close_task_game(entry)
             cur = item_state(self.state, iid)
+            extra_state = {"last_output_tail": tail} if tail else {}
             set_item_state(self.state, iid, last_failure=now_txt,
                            fail_count=int(cur.get("fail_count", 0)) + 1,
-                           last_status="failed")
+                           last_status="failed", **extra_state)
             log.write("任务「%s」被用户停止强杀（记失败，本次不重跑）" % entry["name"], "WARN")
+            if tail:
+                entry["output_tail"] = tail
+                log.write("任务「%s」输出末尾（最后 %d 行）：\n%s"
+                          % (entry["name"], TAIL_LINES, tail), "WARN")
             self._entry_ev(entry)
         self.running.clear()
         for entry in self.pending:

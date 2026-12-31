@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)。
-> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.43"`。
+> 代码事实核对基线：`core.py:29 APP_VERSION = "1.10.44"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -248,7 +248,7 @@ python -m PyInstaller DailyChecker.spec --noconfirm --clean
 - **终末地完成判定**：`DailyRewardStart` 成功事件仅锚定「日常奖励」子任务成功，不代表整条 MaaEnd 链全部成功；若需要整链成功判定需在 `core.BUILTIN_RULES` 与部署规则同步调整。
 - **`build_execution_plan()` 手动执行口径**：手动执行仍受周期完成限制（已完成仍跳过），与「手动全部重跑」的直觉存在偏差；当前按既有语义保留，如需改动需同步回归与文档。
 - **通知配置集中化（v1.10.39）**：「设置 → 通知」页内同时管理日常检查与自动化的渠道、钉钉机器人凭据与连通性测试；分别设置时未填独立 Webhook 且 `dingtalk_source=daily` 回退日常凭据。`--check` 属日常检查（走 `core.get_notify_channels()`），`--run-queue` 属自动化（走 `automation.notify_channels()`）。
-- **队列执行（v1.9.0 起）**：调度器 / 页面 / 执行窗口 / CLI 通过离屏断言与端到端假进程测试，含真实子进程冒烟；真实大型自动化程序的前后台配对时序未逐个实测；任务 stdout/stderr 不落盘；`.lnk` 快捷方式（v1.10.43）由 `shortcut.resolve_shortcut()` 解析真实目标后启动（仅覆盖目标可执行文件，目标为 UWP/协议链接等非文件目标不支持）。
+- **队列执行（v1.9.0 起）**：调度器 / 页面 / 执行窗口 / CLI 通过离屏断言与端到端假进程测试，含真实子进程冒烟；真实大型自动化程序的前后台配对时序未逐个实测；任务 stdout/stderr 不落盘（v1.10.44 起失败任务会把输出末尾 20 行读进日志与详情，临时文件即用即删）；`.lnk` 快捷方式（v1.10.43）由 `shortcut.resolve_shortcut()` 解析真实目标后启动（仅覆盖目标可执行文件，目标为 UWP/协议链接等非文件目标不支持）。
 - **程序库主 exe 探测**：依赖目录布局（同名 exe / "maa" 关键字 / 最大体积三层猜测），对多层嵌套目录（主 exe 在子目录）只扫顶层；「从游戏列表导入」未探测到主 exe 的不列出。
 - **wait 等待步骤历史数据（已移除功能）**：v1.10.38 移除脚本链，历史配置中的 `automation.chains` 仅由 `automation.infer_game_process_names()` / `infer_refresh_times()` / `migrate_finish_v11019()` 作兼容读取，不再作为功能配置；部署配置已清除该字段，21 项 `refresh_time` 与 21 项 `game_process` 均显式给出，不会回退到历史链。
 

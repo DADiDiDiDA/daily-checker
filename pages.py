@@ -1225,6 +1225,7 @@ class DashboardView(QWidget):
     fixed_requested = Signal(str)          # 切换某个游戏的「已修复」标记
     state_requested = Signal(str, str)     # 右键手动设置状态：名称 + done/failed/空=清除
     summary_sort_changed = Signal(str)     # 关注列表排序方式
+    history_export_requested = Signal()    # 导出检查历史（v1.10.44）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1313,6 +1314,13 @@ class DashboardView(QWidget):
         hhead.addWidget(_label("最近检查历史", 13, "text", bold=True))
         self.history_count = _label("", 10, "text_muted")
         hhead.addWidget(self.history_count)
+        self.history_export = QPushButton("导出记录")
+        self.history_export.setObjectName("ghost")
+        self.history_export.setCursor(Qt.PointingHandCursor)
+        self.history_export.setFixedHeight(26)
+        self.history_export.setToolTip("把全部检查历史导出为 CSV 表格或文本文件")
+        self.history_export.clicked.connect(self.history_export_requested.emit)
+        hhead.addWidget(self.history_export)
         hhead.addStretch(1)
         self.history_more = QPushButton("展开更多")
         self.history_more.setObjectName("ghost")

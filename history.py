@@ -128,3 +128,80 @@ def fmt_elapsed(sec) -> str:
     if s < 60:
         return "%d 秒" % s
     return "%d 分 %02d 秒" % (s // 60, s % 60)
+
+
+# ---- 导出检查记录（v1.10.44）：把最近 MAX_RUNS 次历史导出成 CSV / 文本 ----
+CSV_HEADER = ["时间", "状态", "耗时(秒)", "已完成", "未完成", "存疑", "异常"]
+
+
+def _row_of(r: dict) -> list:
+    errs = _names(r.get("folder_errors"))
+    failed = _names(r.get("failed"))
+    susp = _names(r.get("suspicious"))
+    ok = _names(r.get("success"))
+    if errs:
+        status = "异常"
+    elif failed:
+        status = "未完成"
+    elif susp:
+        status = "存疑"
+    else:
+        status = "全部完成"
+    try:
+        elapsed = max(0, int(r.get("elapsed") or 0))
+    except (TypeError, ValueError):
+        elapsed = 0
+    return [str(r.get("time") or ""), status, str(elapsed),
+            "、".join(ok), "、".join(failed), "、".join(susp), "、".join(errs)]
+
+
+def export_rows(data: dict | None = None) -> list:
+    """把全部历史整理成表格行（新的在前）：每行对应 CSV_HEADER 一列。"""
+    runs = (data if data is not None else load()).get("runs") or []
+    return [_row_of(r) for r in reversed(runs) if isinstance(r, dict)]
+
+
+def export_csv(path: str, data: dict | None = None) -> int:
+    """导出全部历史为 CSV（UTF-8 带 BOM，Excel / WPS 直接打开不乱码）；返回条数。"""
+    import csv
+    rows = export_rows(data)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        w.writerows(rows)
+    return len(rows)
+
+
+def export_text(path: str, data: dict | None = None) -> int:
+    """导出全部历史为可读文本；返回条数。"""
+    rows = export_rows(data)
+    lines = ["日常检查记录（共 %d 次，新的在前）" % len(rows), ""]
+    for row in rows:
+        t, status, elapsed, ok, failed, susp, errs = row
+        lines.append("%s  %s  用时 %s 秒" % (t, status, elapsed or "0"))
+        if ok:
+            lines.append("  已完成：%s" % ok)
+        if failed:
+            lines.append("  未完成：%s" % failed)
+        if susp:
+            lines.append("  存疑：%s" % susp)
+        if errs:
+            lines.append("  异常：%s" % errs)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines).rstrip("\n") + "\n")
+    return len(rows)
+
+
+def export_to(path: str, data: dict | None = None) -> tuple:
+    """按扩展名导出：.txt → 文本，其余（含无扩展名）→ CSV 并补 .csv。
+
+    返回 (实际写入路径, 条数)。
+    """
+    p = str(path or "").strip()
+    if not p:
+        raise ValueError("未指定导出路径")
+    if p.lower().endswith(".txt"):
+        return p, export_text(p, data)
+    if not p.lower().endswith(".csv"):
+        p += ".csv"
+    return p, export_csv(p, data)

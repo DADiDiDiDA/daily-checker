@@ -20,8 +20,8 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, 
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QPushButton,
-                               QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
+                               QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 import core
 import autostart
@@ -791,6 +791,7 @@ class MainWindow(QWidget):
         self.page_home.fixed_requested.connect(self.toggle_fixed)
         self.page_home.summary_sort_changed.connect(self.set_summary_sort)
         self.page_home.state_requested.connect(self.set_manual_state)
+        self.page_home.history_export_requested.connect(self.export_history)
 
         self.page_games = GamesPage()
         self.page_games.list.set_config(self.cfg)   # 与主窗口共用同一份配置对象
@@ -3652,6 +3653,25 @@ class MainWindow(QWidget):
         self.cfg.setdefault("check", {})["summary_sort"] = mode
         self._save_cfg()
         self.page_home.set_summary_sort(mode)
+
+    def export_history(self) -> None:
+        """把最近 MAX_RUNS 次检查历史导出为 CSV / 文本（v1.10.44）。"""
+        runs = history.load().get("runs") or []
+        if not runs:
+            self.toast.show_text("还没有检查记录可导出", ok=False)
+            return
+        default = "检查记录-%s.csv" % time.strftime("%Y%m%d")
+        path, _sel = QFileDialog.getSaveFileName(
+            self, "导出检查记录", default,
+            "CSV 表格 (*.csv);;文本文件 (*.txt)")
+        if not path:
+            return
+        try:
+            real, n = history.export_to(path)
+        except (OSError, ValueError) as e:
+            self.toast.show_text("导出失败：%s" % e, ok=False)
+            return
+        self.toast.show_text("已导出 %d 条检查记录 → %s" % (n, os.path.basename(real)))
 
     def set_manual_state(self, name: str, state: str) -> None:
         """总览右键手动设置状态：done / failed / forced=强制已完成 / 空=清除。

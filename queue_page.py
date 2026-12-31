@@ -1435,8 +1435,9 @@ class QueueItemCard(Card):
                    st.get("last_success") or "从未成功",
                    st.get("last_failure") or "—",
                    int(st.get("fail_count") or 0)))
+        tail = str(st.get("last_output_tail") or "")
         meta_lbl = _label(meta, 10, "text_muted")
-        meta_lbl.setToolTip(meta)
+        meta_lbl.setToolTip(meta + (("\n\n上次失败输出末尾：\n" + tail) if tail else ""))
         meta_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         mid.addWidget(meta_lbl)
         body.addLayout(mid)

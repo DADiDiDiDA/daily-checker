@@ -8,9 +8,11 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · PyInstaller（onedir 目录分发，免安装） |
-| 当前版本 | **v1.10.43** |
+| 当前版本 | **v1.10.44** |
 | 仓库 | [DADiDiDiDA/daily-checker](https://github.com/DADiDiDiDA/daily-checker) |
 
+> **v1.10.44 变更**：失败任务保留输出末尾 20 行（执行窗口 / 卡片 tooltip / 日志直接可见，临时文件即用即删）；检查历史页新增「导出记录」（.txt 文本 / UTF-8 带 BOM 的 CSV）。
+>
 > **v1.10.43 变更**：队列任务与程序库支持 `.lnk` 快捷方式（新增 `shortcut.py` 纯 ctypes 解析 `IShellLinkW`，启动前解析出真实目标，`build_program_cmd` / `launch_program` / 队列调度统一接入，坏快捷方式给出中文报错）。
 >
 > **v1.10.42 变更**：定时强制暂停跨天计算改用日历次日（夏令时安全）；清理 ruff B/F 静态告警（闭包绑定、`zip` 显式 `strict`、未用循环变量、无效 `noqa`），不改变既有功能。

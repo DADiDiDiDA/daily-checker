@@ -367,10 +367,11 @@ class QueueExecWindow(QWidget):
         tint(dot, THEME.p.accent)
         lh.addWidget(dot)
         self.log_caption = _label("调度日志", 10, "text_dim", bold=True)
-        self.log_caption.setToolTip("只记录调度与生命周期事件，不采集任务 stdout/stderr"
-                                    "（任务自身日志在自动化程序的 logs 目录）")
+        self.log_caption.setToolTip("记录调度与生命周期事件；失败 / 超时 / 被停止的任务"
+                                    "会保留最后 20 行输出（成功任务不采集）")
         lh.addWidget(self.log_caption)
-        lh.addWidget(_label("仅调度与生命周期，不采集 stdout/stderr", 10, "text_muted"), 1)
+        lh.addWidget(_label("仅调度与生命周期 · 失败任务保留输出末尾 20 行",
+                            10, "text_muted"), 1)
         lp_lay.addLayout(lh)
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
@@ -721,10 +722,14 @@ class QueueExecWindow(QWidget):
             detail = str(e.get("detail") or "")
             if att > 1:
                 detail = (("尝试 %d 次 · " % att) + detail) if detail else ("尝试 %d 次" % att)
-            self.done_lay.addWidget(_PlanRow(
+            row = _PlanRow(
                 i, e.get("kind") or qe.SCHED_FG, str(e.get("name") or "未命名任务"),
                 detail, STATUS_TEXT.get(st, st), _STATUS_KEY.get(st, "text_muted"),
-                time_txt="用时 %02d:%02d" % (el // 60, el % 60)))
+                time_txt="用时 %02d:%02d" % (el // 60, el % 60))
+            tail = str(e.get("output_tail") or "")
+            if tail:
+                row.detail_lbl.setToolTip(detail + "\n\n输出末尾：\n" + tail)
+            self.done_lay.addWidget(row)
         self.done_lay.addStretch(1)
 
     def _update_summary_status(self, done: bool = False) -> None:
