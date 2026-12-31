@@ -2837,7 +2837,7 @@ class SettingsPage(QWidget):
 
         mode = self._segmented([("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
                                THEME.mode, self._on_mode)
-        self._row(lay, "bright", "明暗模式", "默认跟随系统配色，也可以手动锁定", mode)
+        self._row(lay, "bright", "明暗模式", "默认跟随系统，也可手动切换", mode)
 
         self.blur_toggle = ToggleSwitch(bool(self.cfg.get("ui", {}).get("blur", True)))
         self.blur_toggle.toggled.connect(self._on_blur)
@@ -2870,12 +2870,12 @@ class SettingsPage(QWidget):
         self.tray_toggle = ToggleSwitch(bool(bg.get("close_to_tray", True)))
         self.tray_toggle.toggled.connect(self._save_background)
         self._row(lay, "apps", "关闭窗口时最小化到托盘",
-                  "程序继续在后台运行，托盘右键「退出」才真正结束", self.tray_toggle)
+                  "关闭后继续后台运行，托盘右键「退出」才结束", self.tray_toggle)
 
         self.startup_toggle = ToggleSwitch(autostart.is_enabled())
         self.startup_toggle.toggled.connect(lambda on: self.autostart_requested.emit(on))
         self._row(lay, "rocket", "开机自动启动",
-                  "开机后在后台静默运行，不弹出主界面；移动文件夹后重新打开本开关即可",
+                  "开机后台静默运行；移动文件夹后重新开启一次",
                   self.startup_toggle)
 
         mins_opts = [(15, "15 分钟"), (30, "30 分钟"), (60, "1 小时"), (180, "3 小时"),
@@ -2977,8 +2977,7 @@ class SettingsPage(QWidget):
             self._on_separate)
         self.sep_row = self._row(
             lay, "settings", "通知方式",
-            "分别设置后，自动化与日常检查可各用一套渠道与钉钉机器人（如两个不同的群机器人）；"
-            "自动化通知渠道与机器人直接在下方配置",
+            "统一共用一套渠道；分别设置可各配一套渠道与机器人",
             self.separate_seg)
 
         # 分别设置模式下，自动化（队列执行）的通知渠道也集中在本页修改
@@ -2987,7 +2986,7 @@ class SettingsPage(QWidget):
         self.combo_auto_channels.changed.connect(self._save_ding)
         self.auto_chan_row = self._row(
             lay, "rocket", "自动化通知渠道",
-            "分别设置时，队列执行与自动化任务推送到哪里；统一配置时沿用上方「通知渠道」",
+            "自动化任务专用渠道；统一配置时沿用上方",
             self.combo_auto_channels)
 
         self.btn_auto_creds = QPushButton("配置…")
@@ -2995,17 +2994,19 @@ class SettingsPage(QWidget):
         self.btn_auto_creds.setCursor(Qt.PointingHandCursor)
         self.btn_auto_creds.setFixedHeight(30)
         self.btn_auto_creds.clicked.connect(self._open_auto_creds)
-        self.lbl_auto_creds = _label("", 10, "text_muted", wrap=True)
+        # 状态只显示「已配置 / 加签」这种一眼能看懂的短句；完整 Webhook 放 tooltip，
+        # 不把整条 URL 塞在行尾（会被截断换行，很难看）
+        self.lbl_auto_creds = _label("", 11, "text_muted")
         acbox = QWidget()
         flat(acbox)
         acl = QHBoxLayout(acbox)
         acl.setContentsMargins(0, 0, 0, 0)
         acl.setSpacing(10)
-        acl.addWidget(self.btn_auto_creds)
-        acl.addWidget(self.lbl_auto_creds, 1)
+        acl.addWidget(self.lbl_auto_creds, 0, Qt.AlignVCenter)
+        acl.addWidget(self.btn_auto_creds, 0, Qt.AlignVCenter)
         self.auto_creds_row = self._row(
             lay, "link", "自动化钉钉机器人",
-            "队列执行与自动化任务的钉钉机器人凭据，支持发送测试", acbox)
+            "自动化任务推送使用的机器人，留空沿用日常", acbox)
 
         # 合并 Webhook / 加签密钥 / 连通性测试到一个「钉钉机器人」按钮
         self.btn_creds = QPushButton("配置…")
@@ -3013,25 +3014,24 @@ class SettingsPage(QWidget):
         self.btn_creds.setCursor(Qt.PointingHandCursor)
         self.btn_creds.setFixedHeight(30)
         self.btn_creds.clicked.connect(self._open_creds)
-        self.lbl_creds = _label("", 10, "text_muted", wrap=True)
+        self.lbl_creds = _label("", 11, "text_muted")
         cbox = QWidget()
         flat(cbox)
         cl = QHBoxLayout(cbox)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(10)
-        cl.addWidget(self.btn_creds)
-        cl.addWidget(self.lbl_creds, 1)
+        cl.addWidget(self.lbl_creds, 0, Qt.AlignVCenter)
+        cl.addWidget(self.btn_creds, 0, Qt.AlignVCenter)
         self.creds_row = self._row(lay, "link", "钉钉机器人",
-                                   "日常检查的 Webhook 与加签密钥，支持发送测试", cbox)
+                                   "日常检查推送使用的机器人（Webhook 与加签）", cbox)
 
-        self.test_lbl = _label("", 11, "text_muted", wrap=True)
         test_btn = QPushButton("发送测试")
         test_btn.setObjectName("soft")
         test_btn.setCursor(Qt.PointingHandCursor)
         test_btn.setFixedHeight(30)
         test_btn.clicked.connect(self.test_ding_requested.emit)
         self.test_row = self._row(lay, "rocket", "连通性测试",
-                                  "发一条测试消息验证配置", test_btn, self.test_lbl)
+                                  "发一条测试消息验证配置", test_btn)
 
         tpl_btn = QPushButton("编辑推送信息")
         tpl_btn.setObjectName("soft")
@@ -3040,7 +3040,7 @@ class SettingsPage(QWidget):
         tpl_btn.clicked.connect(self.templates_requested.emit)
         self.tpl_row = self._row(
             lay, "notify", "推送信息模板",
-            "自定义四条日常检查通知的正文，支持 {占位符} 插入动态清单", tpl_btn)
+            "自定义通知正文，支持 {占位符} 动态清单", tpl_btn)
 
         self._ding_rows = (self.creds_row, self.test_row)
         self._auto_ding_rows = (self.auto_creds_row,)
@@ -3093,17 +3093,33 @@ class SettingsPage(QWidget):
         self._auto_creds["webhook"], self._auto_creds["secret"] = dlg.values()
         self._refresh_auto_creds_label()
 
+    @staticmethod
+    def _mask_webhook(w: str) -> str:
+        """Webhook 只露头尾，避免长 token 撑破布局或一眼泄露。"""
+        w = (w or "").strip()
+        if len(w) <= 42:
+            return w
+        return w[:30] + "…" + w[-6:]
+
     def _refresh_creds_label(self) -> None:
-        w = self._creds.get("webhook") or ""
-        self.lbl_creds.setText(
-            ("已配置 · " + w[:38] + ("…" if len(w) > 38 else "")) if w
-            else "未配置 Webhook（仅系统通知时可不填）")
+        w = (self._creds.get("webhook") or "").strip()
+        s = (self._creds.get("secret") or "").strip()
+        if w:
+            self.lbl_creds.setText("已配置 · " + ("已加签" if s else "未加签"))
+            self.lbl_creds.setToolTip("Webhook：" + self._mask_webhook(w))
+        else:
+            self.lbl_creds.setText("未配置")
+            self.lbl_creds.setToolTip("仅系统通知时可不填")
 
     def _refresh_auto_creds_label(self) -> None:
-        w = self._auto_creds.get("webhook") or ""
-        self.lbl_auto_creds.setText(
-            ("已配置 · " + w[:38] + ("…" if len(w) > 38 else "")) if w
-            else "未配置 Webhook（留空时自动化钉钉通知将沿用日常机器人）")
+        w = (self._auto_creds.get("webhook") or "").strip()
+        s = (self._auto_creds.get("secret") or "").strip()
+        if w:
+            self.lbl_auto_creds.setText("已配置 · " + ("已加签" if s else "未加签"))
+            self.lbl_auto_creds.setToolTip("Webhook：" + self._mask_webhook(w))
+        else:
+            self.lbl_auto_creds.setText("未配置 · 沿用日常机器人")
+            self.lbl_auto_creds.setToolTip("留空时自动化钉钉通知沿用日常检查的机器人")
 
     def _update_ding_visible(self) -> None:
         chans = core.get_notify_channels(self.cfg)
@@ -3165,10 +3181,17 @@ class SettingsPage(QWidget):
         if self._auto_creds_dlg is not None and self._creds_dlg is None:
             return                           # 自动化测试不覆盖日常连通性测试标签
         if ok is None:                       # 发送中
-            self.test_lbl.setText(info)
+            self.test_row.set_desc(info or "正在发送测试消息…")
+            self.test_row.setToolTip("")
             return
-        self.test_lbl.setText(("✅ 测试消息已发送，去群里看看" if ok
-                               else f"❌ 发送失败：{info}") if info else "")
+        if ok:
+            self.test_row.set_desc("测试消息已发送，去群里看看")
+            self.test_row.setToolTip("")
+            return
+        msg = str(info or "").strip() or "未知错误"
+        short = msg if len(msg) <= 34 else msg[:34] + "…"
+        self.test_row.set_desc("发送失败：" + short)
+        self.test_row.setToolTip(msg)
 
     def _commit_ding(self) -> None:
         """把通知设置从控件写进 cfg（不发信号、不刷新界面）。"""
@@ -3203,14 +3226,13 @@ class SettingsPage(QWidget):
         self.cache_edit.editingFinished.connect(self._save_cache)
         self.cache_row = self._row(
             lay, "folder", "检测数据目录",
-            "无错天数状态与 DailyCheck.txt 报告存放处；默认在程序根目录",
+            "无错天数与检查报告存放位置，默认程序根目录",
             self.cache_edit)
 
         self.streak_toggle = ToggleSwitch(core.streak_check_enabled(self.cfg))
         self.streak_toggle.toggled.connect(self._save_check)
         self._row(lay, "check", "启用无错天数",
-                  "关闭后不再累加 / 清零连续无错天数，通知里也不再列出天数；"
-                  "状态文件保留，重新开启可接着算",
+                  "关闭后暂停统计与清零，通知不显示天数，状态保留",
                   self.streak_toggle)
 
         # v1.10.33：on_error / screencap 提示范围（全部提示 / 仅当天产生的）
@@ -3219,8 +3241,7 @@ class SettingsPage(QWidget):
             self._save_check)
         self.err_scope_row = self._row(
             lay, "warning", "异常提示范围",
-            "on_error / screencap 的提示口径：仅当天产生的 = 只提示创建时间在今天的异常"
-            "（历史遗留不提示、不挂徽章、不清零无错天数）；全部提示 = 扫描到的都提示",
+            "仅当天：只提示今天产生的异常；全部：旧异常也提示",
             self.err_scope_seg)
 
         # on_error 检查的总开关已搬到「游戏」列表页顶部，可按游戏单独再关：
@@ -3239,11 +3260,8 @@ class SettingsPage(QWidget):
         self.miss_toggle.toggled.connect(self._save_check)
         self.miss_row = self._row(
             lay, "delete", "程序不存在时自动移除",
-            "开启时，某款游戏的「自动化程序目录」找不到（程序被删 / 目录改名），"
-            "下一轮检查就自动把它从清单移除（不另行通知，可在「程序检查规则」页恢复）；"
-            "关闭时不移除，但会在检查通知里提醒哪些程序不存在。"
-            "盘符没挂上、扫描根目录打不开、或一次有大半程序同时找不到时也不会移除，"
-            "只在通知里提醒。",
+            "程序目录找不到时自动从清单移除（可在「程序检查规则」页恢复）；"
+            "盘符未挂载等异常情况只提醒、不移除",
             self.miss_toggle)
 
         excluded = core.get_excluded(self.cfg)

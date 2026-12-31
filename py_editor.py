@@ -14,10 +14,10 @@ import os
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QFontMetricsF, QPainter, QColor
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QPlainTextEdit,
                                QVBoxLayout, QWidget)
 
-from theme import GLYPH, THEME, scoped, tint
+from theme import THEME, scoped, tint
 from pages import retint_subtree
 from widgets import ElideLabel
 

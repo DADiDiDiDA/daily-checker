@@ -18,10 +18,9 @@ from widgets import ThemedCombo
 
 import automation
 import core
-import history
 import queue_engine as qe
 from automation_page import (
-    _Badge, _ConfirmDialog, _EmptyState, _IconBtn, _ProgramDialog,
+    _ConfirmDialog, _EmptyState, _ProgramDialog,
     _ProgImportDialog, _SectionCard, _btn, _label, _line_edit,
     _restyle_auto_ui, ProgramRow,
 )

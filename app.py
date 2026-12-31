@@ -9,7 +9,6 @@ import json
 import math
 import os
 import queue as queue_mod
-import re
 import subprocess
 import sys
 import threading
@@ -940,7 +939,6 @@ class MainWindow(QWidget):
 
 
     def _update_logo(self) -> None:
-        p = THEME.p
         pm = QPixmap(60, 60)
         pm.setDevicePixelRatio(2.0)
         pm.fill(Qt.transparent)
@@ -1534,7 +1532,6 @@ class MainWindow(QWidget):
         try:
             now = time.time()
             cycle_meta = self._refresh_queue_cycle_meta(now)
-            trig = getattr(self, "_queue_trigger", "manual") or "manual"
             entries, skipped = qe.build_execution_plan(
                 self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),
@@ -1605,7 +1602,6 @@ class MainWindow(QWidget):
         try:
             now = time.time()
             cycle_meta = self._queue_cycle_meta_cached(now)
-            trig = getattr(self, "_queue_trigger", "manual") or "manual"
             entries, skipped = qe.build_execution_plan(
                 self.cfg, now=now, tag_ids=tag_filter or None,
                 check_states=self._check_states(),

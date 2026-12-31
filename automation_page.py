@@ -3,25 +3,20 @@
 
 from __future__ import annotations
 
-import os
-import re
-
-from PySide6.QtCore import Qt, QThread, QMimeData, QRectF, Signal
-from PySide6.QtGui import (QDrag, QDragEnterEvent, QDragMoveEvent, QDropEvent,
-                           QFont, QMouseEvent, QPainter, QPainterPath, QPen)
+from PySide6.QtCore import Qt, QThread, QRectF, Signal
+from PySide6.QtGui import QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLayout, QLineEdit, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSizePolicy,
+                               QLabel, QLayout, QLineEdit,
+                               QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from theme import (GLYPH, THEME, card_color, glyph_font, icon_font_family,
-                   qc, rgba, scoped, tint)
-from widgets import (Card, ElideLabel, GameRow, NumberStepper, SegmentedControl,
-                     SettingGroup, ThemedCombo, ToggleSwitch, WrapLabel)
-from pages import DingtalkCredsDialog, ThemedDialog, retint_subtree
+                   qc, rgba, tint)
+from widgets import (Card, ElideLabel, GameRow,
+                     ThemedCombo, ToggleSwitch, WrapLabel)
+from pages import ThemedDialog, retint_subtree
 
 import automation
-import core
 
 
 def _is_minutes(raw: str) -> bool:

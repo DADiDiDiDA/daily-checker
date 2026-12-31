@@ -26,7 +26,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 APP_ID = "DailyChecker"
 APP_NAME = "日常检查器"
-APP_VERSION = "1.10.40"
+APP_VERSION = "1.10.41"
 
 # ==================== 监控配置 ====================
 
@@ -3339,7 +3339,6 @@ class Engine:
             self._mark_missing_program(it)
             return
         rule = rule_of(self.cfg, it.name)
-        folders = self._candidate_folders(it, rule)
         it.rule = rule_text(self.cfg, it, rule)
         base_time = self._check_date if self._check_date > 0 else time.time()
         ws = self.since_overrides.get(it.name)
@@ -3932,7 +3931,7 @@ class Engine:
                     with urllib.request.urlopen(req, timeout=10) as resp:
                         body = resp.read(64 * 1024).decode(
                             "utf-8", errors="replace")
-            except urllib.error.HTTPError as e:
+            except urllib.error.HTTPError:
                 raise
             try:
                 data = json.loads(body)

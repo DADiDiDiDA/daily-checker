@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QRectF, QTimer, Qt, Signal
-from PySide6.QtGui import QPen, QFont
+from PySide6.QtGui import QPainter, QPainterPath, QPen, QFont
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
@@ -1300,7 +1300,6 @@ class ManualRunDialog(ThemedDialog):
     def __init__(self, parent, settings: dict, n_executable: int = 0,
                  tag_label: str = ""):
         super().__init__(parent, "启动队列 · 本次执行选项", 470)
-        p = THEME.p
         s = settings or {}
         self.body.setSpacing(12)
         self.body.addWidget(_label(
@@ -1311,7 +1310,7 @@ class ManualRunDialog(ThemedDialog):
             "本轮预计参与：%d 项可执行任务%s" % (n_executable, scope),
             12, "text", bold=True))
 
-        retry = _row = QWidget()
+        retry = QWidget()
         rl = QHBoxLayout(retry)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(10)
@@ -1457,8 +1456,6 @@ class QueueItemCard(Card):
     def paintEvent(self, e) -> None:
         """左侧日常结果色条：已执行=绿 / 可执行=蓝 / 未完成=红。"""
         super().paintEvent(e)
-        from PySide6.QtCore import QRectF
-        from PySide6.QtGui import QPainter, QPainterPath
         col = self.bar_color()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -1910,6 +1907,38 @@ class QueuePage(QWidget):
         self.reload()
 
 # ============================================================ 定时强制暂停后的电源动作倒计时窗
+
+class _Progress(QWidget):
+    """倒计时进度条（0..1）：细圆角条，底色淡、进度用主题强调色。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._ratio = 0.0
+        self.setFixedHeight(6)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_ratio(self, r: float) -> None:
+        try:
+            r = float(r)
+        except (TypeError, ValueError):
+            r = 0.0
+        self._ratio = max(0.0, min(1.0, r))
+        self.update()
+
+    def paintEvent(self, e):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        rect = QRectF(self.rect())
+        painter.setBrush(qc(THEME.p.text, 0.10))
+        painter.drawRoundedRect(rect, 3, 3)
+        w = rect.width() * self._ratio
+        if w > 0.5:
+            painter.setBrush(qc(THEME.p.accent, 0.95))
+            painter.drawRoundedRect(
+                QRectF(rect.left(), rect.top(), max(2.0, w), rect.height()), 3, 3)
+        painter.end()
+
 
 class PowerActionDialog(ThemedDialog):
     """定时强制暂停后的动作倒计时窗：choice = "now" | "cancel" | "timeout"。"""
