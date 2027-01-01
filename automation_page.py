@@ -678,7 +678,7 @@ class _ProgramDialog(ThemedDialog):
         crow.addWidget(_label(
             "检查与队列执行前自动删除非当日日志：程序目录下 logs / log / debug "
             "文件夹顶层的 .log、onerror* / cap* 文件（不进子文件夹，今天的保留）。"
-            "需在 设置 → 检查设置 开启「旧日志清理」总开关。",
+            "需在「判定规则 → 文件夹关键词映射」页开启「旧日志清理」总开关。",
             10, "text_muted", wrap=True), 1)
         base_card.lay.addWidget(_field("旧日志清理", crow)[0])
         self.body.addWidget(base_card)

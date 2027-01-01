@@ -1462,6 +1462,11 @@ class DashboardView(QWidget):
         self.hero.lay.addLayout(h)
         lay.addWidget(self.hero)
 
+        # 通知发送失败提示（v1.10.51）：后台重试耗尽后出现，下次推送成功自动清除
+        self.notify_alert = _label("", 11, "danger", wrap=True)
+        self.notify_alert.setVisible(False)
+        lay.addWidget(self.notify_alert)
+
         # ---------- 最近检查历史（v1.10.5） ----------
         # 实时扫描结果仍按原逻辑刷新；这里另存一份可回看的历史摘要，
         # 让「刚打开 / 还没点开始检查」时也有上一轮结果可看。
@@ -1544,6 +1549,12 @@ class DashboardView(QWidget):
         self._history_expanded = False
         self._history_runs: list = []
         self.set_history()
+
+    def set_notify_alert(self, text: str) -> None:
+        """显示 / 清除「通知发送失败」提示（text 为空即隐藏）。v1.10.51"""
+        msg = str(text or "").strip()
+        self.notify_alert.setText(msg)
+        self.notify_alert.setVisible(bool(msg))
 
     # ---------- 最近检查历史 ----------
     def _toggle_history_more(self) -> None:
@@ -3669,7 +3680,7 @@ class SettingsPage(QWidget):
         self._row(lay, "check", "检查范围",
                   f"日常检测 {len(core.all_games(self.cfg))} 款游戏 · "
                   f"异常监控 {len(core.get_scan_dirs(self.cfg))} 个目录")
-        self._row(lay, "apps", "快捷键", "Ctrl+1/2/3/4 切换页面　F5 开始检查")
+        self._row(lay, "apps", "快捷键", "Ctrl+1/2/3/4/5/6/7 切换页面　F5 开始检查")
 
     def _small_btn(self, text: str, slot) -> QPushButton:
         b = QPushButton(text)

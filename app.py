@@ -215,13 +215,35 @@ class AutoNotifySender:
     v1.10.23：每步完成都会发通知，不能为每条消息都新建 QThread（旧实现局部变量
     没有持有引用，线程对象被 GC 会触发「QThread: Destroyed while thread is still
     running」）；这里由单个后台线程按入队顺序依次发送，失败写自动化日志。
+    v1.10.51：发送失败自动退避重试（默认 3 / 8 / 15 秒），结果通过回调上报，
+    首页据此显示/清除「通知发送失败」提示；全部重试仍失败才写 WARN 日志。
     """
 
-    def __init__(self, send_fn=None):
+    RETRY_DELAYS = (3.0, 8.0, 15.0)     # 失败后的重试等待（秒），共 1+3 次尝试
+
+    def __init__(self, send_fn=None, retry_delays=None):
         self._send = send_fn or core.Engine.send_dingtalk
         self._q: "queue_mod.Queue" = queue_mod.Queue()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._retry_delays = tuple(
+            self.RETRY_DELAYS if retry_delays is None else retry_delays)
+        self._state_cb = None
+        self.fail_count = 0
+        self.last_failure: dict | None = None
+
+    def set_state_callback(self, cb) -> None:
+        """注册投递结果回调：cb(ok, info, attempts)，在发送线程中调用。"""
+        self._state_cb = cb
+
+    def _emit_state(self, ok: bool, info: str, attempts: int) -> None:
+        cb = self._state_cb
+        if cb is None:
+            return
+        try:
+            cb(bool(ok), str(info or ""), int(attempts))
+        except Exception:
+            pass
 
     def submit(self, webhook: str, secret: str, text: str) -> None:
         webhook = str(webhook or "").strip()
@@ -234,6 +256,18 @@ class AutoNotifySender:
                     target=self._loop, name="dc-auto-notify", daemon=True)
                 self._thread.start()
 
+    def _send_once(self, webhook: str, secret: str, text: str):
+        """发一次，返回 (ok, info)。"""
+        cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": secret,
+                                "enabled": True}}
+        try:
+            r = self._send(cfg_tmp, text)
+            if isinstance(r, tuple) and len(r) >= 2:
+                return bool(r[0]), str(r[1])
+            return bool(r), ""
+        except Exception as e:
+            return False, str(e)
+
     def _loop(self) -> None:
         while True:
             item = self._q.get()
@@ -241,21 +275,36 @@ class AutoNotifySender:
                 if item is None:
                     return
                 webhook, secret, text = item
-                cfg_tmp = {"dingtalk": {"webhook": webhook, "secret": secret,
-                                        "enabled": True}}
-                try:
-                    r = self._send(cfg_tmp, text)
-                    if isinstance(r, tuple) and len(r) >= 2:
-                        ok, info = bool(r[0]), str(r[1])
-                    else:
-                        ok, info = bool(r), ""
-                except Exception as e:
-                    ok, info = False, str(e)
-                if not ok:
+                ok, info, attempts = False, "", 0
+                for i in range(len(self._retry_delays) + 1):
+                    attempts = i + 1
+                    ok, info = self._send_once(webhook, secret, text)
+                    if ok:
+                        break
+                    if i < len(self._retry_delays):
+                        delay = float(self._retry_delays[i] or 0)
+                        if delay > 0:
+                            time.sleep(delay)
+                if ok:
+                    if attempts > 1:
+                        try:
+                            automation.log.write(
+                                "自动化通知重试成功（第 %d 次尝试）" % attempts)
+                        except Exception:
+                            pass
+                    self.last_failure = None
+                else:
+                    self.fail_count += 1
+                    self.last_failure = {
+                        "at": time.time(), "info": info,
+                        "attempts": attempts, "text": text}
                     try:
-                        automation.log.write("自动化通知发送失败：%s" % info, "WARN")
+                        automation.log.write(
+                            "自动化通知发送失败（已重试 %d 次）：%s"
+                            % (max(0, attempts - 1), info), "WARN")
                     except Exception:
                         pass
+                self._emit_state(ok, info, attempts)
             finally:
                 self._q.task_done()
 
@@ -451,6 +500,8 @@ class WinBtn(QPushButton):
 # ---------------------------------------------------------------- 主窗口
 
 class MainWindow(QWidget):
+    notify_delivery = Signal(bool, str, int)   # 钉钉通知投递结果（成功/信息/尝试次数）
+
     def __init__(self, start_hidden: bool = False, cli: dict | None = None):
         super().__init__()
         self.cfg = core.load_config()
@@ -525,6 +576,10 @@ class MainWindow(QWidget):
         self.check_worker = None
         self.notify_worker = None
         self._auto_notify_sender = AutoNotifySender()
+        # v1.10.51：发送线程里的投递结果经 Qt 信号回到主线程，刷新首页提示
+        self._auto_notify_sender.set_state_callback(
+            lambda ok, info, n: self.notify_delivery.emit(ok, info, n))
+        self.notify_delivery.connect(self._on_notify_delivery)
         self._queue_notify_order: dict = {}
         self._queue_notify_total = 0
         self._queue_result_count = 0
@@ -1240,6 +1295,40 @@ class MainWindow(QWidget):
             self._auto_notify_sender = sender
         sender.submit(webhook, secret, text)
         return True
+
+    def _on_notify_delivery(self, ok: bool, info: str, attempts: int) -> None:
+        """通知最终投递结果（v1.10.51）：失败在首页提示，成功后自动清除。"""
+        try:
+            page = getattr(self, "page_home", None)
+            if page is None or not hasattr(page, "set_notify_alert"):
+                return
+            if ok:
+                page.set_notify_alert("")
+            else:
+                page.set_notify_alert(
+                    "通知发送失败（%s，已重试 %d 次）：%s · 下次推送成功后自动消失"
+                    % (time.strftime("%H:%M"), max(0, int(attempts) - 1), info))
+        except Exception:
+            pass
+
+    def _on_wegame_login(self, ev: dict) -> None:
+        """WeGame 需要重新登录（v1.10.51）：按队列设置推送提醒（托盘气泡 + 钉钉）。"""
+        try:
+            s = qe.queue_cfg(self.cfg).get("settings") or {}
+            if not bool(s.get("wegame_login_notify", True)):
+                return
+            name = str(ev.get("name") or "任务")
+            msg = "「%s」检测到 WeGame 重新登录窗口，任务已自动结束，需重新登录后再执行" % name
+            try:
+                if getattr(self, "tray", None) is not None:
+                    self.tray.notify("日常检查器 · 需要重新登录 WeGame", msg)
+            except Exception:
+                pass
+            nf = automation.notify_cfg(self.cfg)
+            if nf.get("enabled"):
+                self._auto_notify_ding("【%s】%s" % (core.APP_NAME, msg), nf)
+        except Exception:
+            pass
 
     def _auto_notify_step(self, source: str, name: str, step_label: str,
                           step_name: str, status: str, elapsed_sec=None,
@@ -2011,6 +2100,8 @@ class MainWindow(QWidget):
                     self.page_queue.set_status(
                         "运行中加入任务：%s（自动按调度规则排队）"
                         % "、".join(str(e.get("name") or "") for e in added))
+            elif kind == "wegame_login":
+                self._on_wegame_login(ev)
             elif kind == "entry":
                 if self.queue_win is not None:
                     self.queue_win.apply_event(ev)

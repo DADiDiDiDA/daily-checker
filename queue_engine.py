@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -90,6 +92,8 @@ DEFAULT_SETTINGS = {
     "final_check_notify": False,
     # v1.10.45 任务最终失败时 Windows 托盘弹窗提醒（远程推送不受影响）
     "win_notify_failed": True,
+    # v1.10.51 龙息神迹检测到 WeGame 需要重新登录时推送提醒（钉钉 + 托盘气泡）
+    "wegame_login_notify": True,
     # v1.10.46 每天固定时刻自动执行一轮队列（HH:MM，空 = 关闭）；last = 上次触发日期闸门
     "queue_auto_time": "",
     "queue_auto_last": "",
@@ -532,6 +536,10 @@ def sanitize_queue(q: dict) -> bool:
     s_out["auto_rerun"] = bool(raw_s.get("auto_rerun", True))
     s_out["final_check"] = bool(raw_s.get("final_check", True))
     s_out["final_check_notify"] = bool(raw_s.get("final_check_notify", False))
+    # v1.10.51：补回清洗时漏拷的两个开关（win_notify_failed 此前保存后会被
+    # 重置回默认 true；wegame_login_notify 为本次新增）
+    s_out["win_notify_failed"] = bool(raw_s.get("win_notify_failed", True))
+    s_out["wegame_login_notify"] = bool(raw_s.get("wegame_login_notify", True))
     # v1.10.46：队列每天自动执行时刻 + 当天闸门
     s_out["queue_auto_time"] = norm_hhmm(raw_s.get("queue_auto_time")) or ""
     s_out["queue_auto_last"] = str(raw_s.get("queue_auto_last") or "").strip()[:10]
@@ -2077,12 +2085,69 @@ def _running_process_names() -> set:
     return {_proc_norm(exe) for _pid, _ppid, exe in _process_snapshot() if exe}
 
 
-def _any_process_running(names) -> bool:
-    """给定进程名（可带/不带 .exe）是否有在运行（v1.10.17 后台就绪判定）。"""
-    want = {_proc_norm(n) for n in (names or []) if str(n or "").strip()}
-    if not want:
+def _is_proc_pattern(name: str) -> bool:
+    """进程名是否含通配符或 re: 前缀（v1.10.51）。"""
+    s = str(name or "").strip()
+    return s.lower().startswith("re:") or any(ch in s for ch in "*?[")
+
+
+def _proc_name_matches(pattern: str, exe: str) -> bool:
+    """进程名匹配（v1.10.51）：精确名（可带/不带 .exe）· 通配符（* ? []）· re: 正则。
+
+    匹配对象是归一化后的进程名（小写、去 .exe）：`re:` 后接正则用
+    `re.search(..., IGNORECASE)`；含 `* ? [` 用 fnmatch 通配；其余等价精确比较。
+    非法正则按不匹配处理（免得一个写错的模式让整条判定异常）。
+    """
+    pat = str(pattern or "").strip().strip('"').strip("'")
+    ex = _proc_norm(exe)
+    if not pat or not ex:
         return False
-    return bool(want & _running_process_names())
+    if pat.lower().startswith("re:"):
+        try:
+            return bool(re.search(pat[3:].strip(), ex, re.IGNORECASE))
+        except re.error:
+            return False
+    np = _proc_norm(pat)
+    if any(ch in np for ch in "*?["):
+        return fnmatch.fnmatchcase(ex, np)
+    return ex == np
+
+
+def _resolve_proc_targets(names) -> list:
+    """把进程名列表里的通配/正则解析成当前真实在运行的 exe 名；精确名原样保留。
+
+    结束进程（taskkill）与前台窗口匹配需要一个具体 exe 名，模式本身没法直接
+    交给 taskkill；解析结果为空（模式没命中任何进程）时该模式被丢弃。
+    """
+    out: list = []
+    cur = [exe for _pid, _ppid, exe in _process_snapshot() if exe]
+    for p in (names or []):
+        s = str(p or "").strip()
+        if not s:
+            continue
+        if _is_proc_pattern(s):
+            for exe in cur:
+                if _proc_name_matches(s, exe) and _proc_norm(exe) not in {
+                        _proc_norm(x) for x in out}:
+                    out.append(exe)
+        elif _proc_norm(s) not in {_proc_norm(x) for x in out}:
+            out.append(s)
+    return out
+
+
+def _any_process_running(names) -> bool:
+    """给定进程名（可带/不带 .exe、通配符或 re: 正则）是否有在运行（v1.10.17）。"""
+    pats = [n for n in (names or []) if str(n or "").strip()]
+    if not pats:
+        return False
+    cur = _running_process_names()
+    for p in pats:
+        if _is_proc_pattern(p):
+            if any(_proc_name_matches(p, exe) for exe in cur):
+                return True
+        elif _proc_norm(p) in cur:
+            return True
+    return False
 
 
 def _is_emulator_proc_name(name: str) -> bool:
@@ -2230,7 +2295,7 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
       SetForegroundWindow（必要时 AttachThreadInput 绕过前台锁）；
     返回本次被强制置前的窗口句柄列表。
     """
-    want = {_proc_norm(n) for n in (proc_names or []) if str(n or "").strip()}
+    want = [n for n in (proc_names or []) if str(n or "").strip()]
     if not want or os.name != "nt":
         return []
     try:
@@ -2253,7 +2318,10 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
         return []
     snap = _process_snapshot() if snapshot is None else snapshot
     exe_of = {pid: _proc_norm(exe) for pid, _ppid, exe in snap}
-    tgt = [(h, p) for h, p in _top_windows() if exe_of.get(p, "") in want]
+    # v1.10.51：支持通配符 / re: 正则（把模式解析成当前命中的真实 exe 名）
+    resolved = _resolve_proc_targets(want) if any(_is_proc_pattern(x) for x in want) else want
+    want_norm = {_proc_norm(n) for n in resolved}
+    tgt = [(h, p) for h, p in _top_windows() if exe_of.get(p, "") in want_norm]
     if not tgt:
         return []
     tgt_pids = {p for _h, p in tgt}
@@ -2892,6 +2960,12 @@ class QueueRunner:
         log.write("任务「%s」%s" % (entry.get("name") or "未命名任务", detail), "WARN")
         self._event(kind="log", line="任务「%s」%s" % (
             entry.get("name") or "未命名任务", detail))
+        # v1.10.51：额外发一条事件，供界面按设置决定是否推送「需要重新登录」提醒
+        try:
+            self._event(kind="wegame_login", name=str(entry.get("name") or "未命名任务"),
+                        detail=detail, item_id=str(entry.get("item_id") or ""))
+        except Exception:
+            pass
         self._complete(slot, now, rc=rc, ok=False, detail=detail)
 
     def _fill(self, now: float) -> None:
@@ -3265,7 +3339,11 @@ class QueueRunner:
         name = str(entry.get("name") or "")
         if pc:
             try:
-                killed = kill_game_names(pc)
+                # v1.10.51：pc 里可能有通配/正则（如 Game*.exe / re:^Game），
+                # 先解析成当前在跑的真实 exe 名再交给 taskkill
+                targets = _resolve_proc_targets(pc) if any(
+                    _is_proc_pattern(x) for x in pc) else pc
+                killed = kill_game_names(targets)
             except Exception:
                 killed = []
             if killed:
@@ -3294,12 +3372,16 @@ class QueueRunner:
         """按结束判定口径判断任务是否该结束（与队列执行判定一致）。
 
         返回 ("run"|"done"|"fail", 说明)。三种口径：
-          script_closed           脚本/任务进程退出即完成（秒退且返回码非 0 → 失败）；
+          script_closed           脚本/任务进程退出即完成（返回码非 0 → 失败）；
           game_closed             盯游戏进程：运行中→退出即完成（至少运行过 5 秒）；
-          game_or_script_closed   两者任一满足即完成（脚本虽秒退但游戏起来过也算完成）。
+          game_or_script_closed   两者任一满足即完成（游戏退出即完成；脚本退出时按
+                                  返回码判，非 0 → 失败，v1.10.51 起非零返回码不再
+                                  被「游戏出现过」掩盖成完成）。
         未填游戏进程名时 game_closed / game_or_script_closed 退化为 script_closed。
         v1.10.28：模拟器游戏若读得到目标 MuMu 多开设备，按该设备状态判在跑
         （不再被另一台多开共用的模拟器进程名误判）。
+        v1.10.51：非零返回码统一判失败（此前仅在存活不足 STARTUP_FAIL_SECONDS 时
+        判失败，MAA 这类启动几秒后才异常退出的会被记成「完成」导致假完成）。
         """
         now = time.time() if now is None else now
         entry = slot["entry"]
@@ -3324,10 +3406,12 @@ class QueueRunner:
         def _script_result() -> Tuple[str, str]:
             if script_alive or proc_rc is None:
                 return "run", ""
-            if proc_rc != 0 and elapsed < STARTUP_FAIL_SECONDS:
-                return "fail", "启动后立即退出（返回码 %s）" % proc_rc
             if proc_rc != 0:
-                return "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
+                # v1.10.51：非零返回码一律失败；秒退与运行一段时间后异常退出分开写清
+                if elapsed < STARTUP_FAIL_SECONDS:
+                    return "fail", "启动后立即退出（返回码 %s）" % proc_rc
+                return "fail", "脚本异常退出（返回码 %s，运行 %d 秒）" % (
+                    proc_rc, int(max(0, elapsed)))
             return "done", "脚本进程已退出，判定完成"
 
         if fm == "script_closed":
@@ -3337,8 +3421,10 @@ class QueueRunner:
             if seen_game and not game_running and elapsed >= GAME_DWELL_SECONDS:
                 return "done", "游戏进程已退出（%s），判定完成" % gp_txt
             if not game_running and not script_alive:
-                if proc_rc not in (None, 0) and elapsed < STARTUP_FAIL_SECONDS:
-                    return "fail", "启动后立即退出（返回码 %s）" % proc_rc
+                if proc_rc not in (None, 0):
+                    # v1.10.51：非零返回码统一失败（不再只在秒退窗口内判失败）
+                    act, txt = _script_result()
+                    return act, txt
                 if not seen_game and elapsed >= GAME_DWELL_SECONDS:
                     return "done", "未发现游戏进程 %s 且脚本已退出，判定完成" % gp_txt
             return "run", ""
@@ -3346,12 +3432,9 @@ class QueueRunner:
         if names and seen_game and not game_running and elapsed >= GAME_DWELL_SECONDS:
             return "done", "游戏进程已退出（%s），判定完成" % gp_txt
         if not script_alive:
-            act, txt = _script_result()
-            if act == "fail":
-                if game_running or seen_game:
-                    return "done", "脚本进程已退出（返回码 %s），判定完成" % proc_rc
-                return "fail", txt
-            return act, txt
+            # v1.10.51：脚本非零返回码不再被 game_seen 掩盖——只有返回码 0 才判完成；
+            # 游戏确实在跑 / 出现过只影响「是否判完成」的老说法取消，统一按返回码失败。
+            return _script_result()
         return "run", ""
 
     def _complete(self, slot: dict, now: float, rc=None, timeout: bool = False,

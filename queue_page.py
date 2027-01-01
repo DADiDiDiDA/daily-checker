@@ -1232,6 +1232,18 @@ class GlobalSettingsDialog(ThemedDialog):
         self.body.addWidget(_label(
             "任务最终失败（重跑耗尽）时在系统托盘弹窗提醒，不用一直盯着窗口；"
             "远程推送（如钉钉）不受影响，两者可同时开。", 10, "text_muted", wrap=True))
+
+        # WeGame 需要重新登录时推送提醒（v1.10.51）
+        self.sw_wegame_notify = ToggleSwitch(bool(s.get("wegame_login_notify", True)))
+        wgrow = QHBoxLayout()
+        wgrow.setSpacing(10)
+        wgrow.addWidget(self.sw_wegame_notify)
+        wgrow.addWidget(_label("WeGame 需要重新登录时推送提醒", 12))
+        wgrow.addStretch(1)
+        self.body.addLayout(wgrow)
+        self.body.addWidget(_label(
+            "龙息神迹任务检测到 WeGame 登录窗口并提前结束时，发托盘气泡与钉钉消息"
+            "提醒你重新登录；关闭后只在队列日志里记录。", 10, "text_muted", wrap=True))
         self.lbl_final_notify = _label(
             "开启后队列结束时的日常检查会按「设置 → 通知」里的渠道与"
             "「额外通知」档位发送一次最终结果汇总；即使当天此前已推送过，"
@@ -1374,6 +1386,7 @@ class GlobalSettingsDialog(ThemedDialog):
         s["final_check_notify"] = (end_check != "none"
                                    and bool(self.sw_final_notify.isChecked()))
         s["win_notify_failed"] = bool(self.sw_win_notify.isChecked())
+        s["wegame_login_notify"] = bool(self.sw_wegame_notify.isChecked())
         s["force_pause_rules"] = [dict(r) for r in self._pause_rules]
         s["force_pause_delay_sec"] = int(self._pause_delay)
         super().accept()
