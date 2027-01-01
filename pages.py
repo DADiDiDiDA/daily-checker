@@ -1140,8 +1140,16 @@ class FolderMapView(QWidget):
         self.lc_btn.setCursor(Qt.PointingHandCursor)
         self.lc_btn.setFixedHeight(30)
         self.lc_btn.clicked.connect(self._run_log_cleanup)
+        self.lc_scope_btn = QPushButton("选择范围")
+        self.lc_scope_btn.setObjectName("soft")
+        self.lc_scope_btn.setCursor(Qt.PointingHandCursor)
+        self.lc_scope_btn.setFixedHeight(30)
+        self.lc_scope_btn.setToolTip(
+            "勾选哪些程序参与清理（全选 / 全不选），保存后同样生效于自动清理")
+        self.lc_scope_btn.clicked.connect(self._pick_log_cleanup_scope)
         lc_line.addWidget(self.lc_toggle)
         lc_line.addWidget(self.lc_btn)
+        lc_line.addWidget(self.lc_scope_btn)
         lc_line.addStretch(1)
         lcl.addLayout(lc_line)
         self.lc_result = _label("", 11, "text_muted", wrap=True)
@@ -1149,7 +1157,8 @@ class FolderMapView(QWidget):
         lcl.addWidget(_label(
             "删除勾选程序目录下 logs / log / debug 文件夹顶层的非当日 "
             ".log、onerror* / cap* 文件（不进子文件夹，今天的日志保留）；"
-            "勾选哪些程序在「自动化 → 程序库」编辑对话框的「旧日志清理」开关。",
+            "点「选择范围」勾选参与清理的程序，也可在「自动化 → 程序库」"
+            "编辑对话框里逐个勾选。",
             11, "text_muted", wrap=True))
         self.lc_row = SettingRow(
             "delete", "旧日志清理",
@@ -1214,17 +1223,37 @@ class FolderMapView(QWidget):
         r = _auto.cleanup_old_logs(self.cfg)
         if r.get("skipped"):
             self.lc_result.setText(
-                "总开关未开启：请先打开上面的开关（清理只对程序库里勾选了"
-                "「旧日志清理」的程序生效）。")
+                "总开关未开启：请先打开上面的开关（清理只对勾选的程序生效）。")
             return
         if not r["dirs"]:
             self.lc_result.setText(
-                "没有勾选「旧日志清理」的程序：先在「自动化 → 程序库」编辑对话框里勾选。")
+                "没有勾选「旧日志清理」的程序：点「选择范围」勾选，或在"
+                "「自动化 → 程序库」编辑对话框里勾选。")
             return
         text = "已删除 %d 个旧日志文件（%d 个程序目录）" % (r["count"], len(r["dirs"]))
         if r["errors"]:
             text += "；%d 项失败（详见自动化日志）" % len(r["errors"])
         self.lc_result.setText(text)
+
+    def _pick_log_cleanup_scope(self) -> None:
+        """选择清除范围（v1.10.52）：写回每个程序的 log_cleanup 勾选。
+
+        get_programs() 返回的是归一化副本，直接改字段会丢——必须按
+        upsert_program 的整条语义写回（保留参数 / 解释器 / 游戏进程名）。
+        """
+        import automation as _auto
+        dlg = LogCleanupScopeDialog(self, self.cfg)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        sel = dlg.selected_names()
+        cur = {p["name"]: p for p in _auto.get_programs(self.cfg)}
+        for name, p in cur.items():
+            _auto.upsert_program(
+                self.cfg, name, p["path"], p["args"], p["type"],
+                p["interpreter"], p["game_process"], name in sel)
+        core.save_config(self.cfg)
+        self.lc_result.setText("清除范围已保存：勾选 %d / %d 个程序。"
+                               % (len(sel), len(dlg.chips)))
 
     def flush_edits(self) -> None:
         """退出前提交还没失焦的「日志文件夹」输入框（同 SettingsPage.flush_edits）。"""
@@ -2803,6 +2832,102 @@ class ExcludeDialog(ThemedDialog):
 
     def values(self) -> list:
         return [nm for nm, c in self.chips.items() if c.is_active()]
+
+
+class LogCleanupScopeDialog(ThemedDialog):
+    """选择「旧日志清理」的清除范围（v1.10.52）：勾选哪些程序参与清理。
+
+    与程序库编辑对话框里的「旧日志清理」开关同源：这里保存的勾选
+    会写回每个程序条目的 ``log_cleanup`` 字段，检查 / 队列执行前与
+    「立即清理」都按它生效。
+    """
+
+    COLS = 4
+
+    def __init__(self, parent, cfg: dict):
+        import automation as _auto
+        super().__init__(parent, "选择清除范围", 580)
+        self._progs = [p for p in _auto.get_programs(cfg)
+                       if str(p.get("name") or "").strip()]
+        self.body.addWidget(_label(
+            "勾选的程序参与旧日志清理：删除其目录下 logs / log / debug "
+            "文件夹顶层的非当日 .log、onerror* / cap* 文件（今天的保留）。",
+            11, "text_muted", wrap=True))
+        self.chips: dict[str, tuple[Chip, dict]] = {}
+        box = QWidget()
+        flat(box)
+        grid = QGridLayout(box)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(7)
+        grid.setVerticalSpacing(7)
+        for i, p in enumerate(self._progs):
+            name = str(p.get("name") or "").strip()
+            c = Chip(name)
+            c.set_active(bool(p.get("log_cleanup")))
+            c.clicked.connect(lambda _=False, cc=c: cc.set_active(not cc.is_active()))
+            d = _auto.cleanup_program_dirs(p)
+            c.setToolTip(d or "程序路径为空，清理时会跳过该程序")
+            self.chips[name] = (c, p)
+            grid.addWidget(c, i // self.COLS, i % self.COLS, Qt.AlignLeft)
+        grid.setColumnStretch(self.COLS, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        flat(scroll)
+        flat(scroll.viewport())
+        scroll.setWidget(box)
+        n_row = (len(self._progs) + self.COLS - 1) // self.COLS
+        scroll.setFixedHeight(min(260, max(48, 39 * n_row + 6)))
+        self.body.addWidget(scroll)
+        if not self._progs:
+            self.body.addWidget(_label(
+                "程序库为空：先在「自动化 → 程序库」添加程序。", 11, "text_muted"))
+        self.hint = _label("", 11, "text_muted", wrap=True)
+        self.body.addWidget(self.hint)
+        self._sync_hint()
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        b_all = QPushButton("全选")
+        b_all.setObjectName("soft")
+        b_all.setCursor(Qt.PointingHandCursor)
+        b_all.setFixedHeight(32)
+        b_all.clicked.connect(lambda: self._set_all(True))
+        b_none = QPushButton("全不选")
+        b_none.setObjectName("soft")
+        b_none.setCursor(Qt.PointingHandCursor)
+        b_none.setFixedHeight(32)
+        b_none.clicked.connect(lambda: self._set_all(False))
+        row.addWidget(b_all)
+        row.addWidget(b_none)
+        row.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ghost")
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.setFixedHeight(32)
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("保存")
+        ok.setObjectName("primary")
+        ok.setCursor(Qt.PointingHandCursor)
+        ok.setFixedHeight(32)
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        self.body.addLayout(row)
+
+    def _set_all(self, on: bool) -> None:
+        for c, _p in self.chips.values():
+            c.set_active(on)
+        self._sync_hint()
+
+    def _sync_hint(self) -> None:
+        n = sum(1 for c, _p in self.chips.values() if c.is_active())
+        self.hint.setText("当前勾选 %d / %d 个程序。" % (n, len(self.chips)))
+
+    def selected_names(self) -> set:
+        return {nm for nm, (c, _p) in self.chips.items() if c.is_active()}
 
 
 class NotifyPreviewDialog(ThemedDialog):

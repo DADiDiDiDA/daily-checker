@@ -1599,14 +1599,15 @@ class ThemedCombo(QPushButton):
 
     changed = Signal(str)
 
-    def __init__(self, items, current: str = "", width: int = 132, parent=None):
+    def __init__(self, items, current: str = "", width: int = 132, height: int = 32,
+                 parent=None):
         super().__init__(parent)
         self._items = list(items)
         self._map = dict(self._items)
         self._key = current if current in self._map else (self._items[0][0] if self._items else "")
         self._w = width
         self._popup = None
-        self.setFixedSize(width, 32)
+        self.setFixedSize(width, height)
         self.setCursor(Qt.PointingHandCursor)
         self.clicked.connect(self._open)
         self._restyle()

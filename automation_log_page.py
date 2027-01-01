@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""运行日志独立页（v1.10.7 从自动化页拆分）。
+"""运行日志独立页（v1.10.7 从自动化页拆分；v1.10.52 重做并联通队列日志）。
 
-左侧按日期列出 automation_logs/auto-YYYY-MM-DD.log 历史文件，
-右侧大日志区显示选中文件并实时追加当天运行日志，支持关键字过滤与仅看错误。
+左侧按来源（自动化日志 auto-*.log / 队列日志 queue-*.log）与日期列出历史文件，
+右侧大日志区显示选中文件；两个来源的当日日志都通过信号实时追加（写入方在
+工作线程，信号自动排队到 GUI 线程）。队列开跑时主窗口会切到「队列日志」
+跟随执行。支持关键字过滤与仅看错误。
 """
 
 from __future__ import annotations
@@ -18,39 +20,66 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget,
                                QWidget)
 
 from theme import GLYPH, THEME, glyph_font, rgba, tint
-from widgets import ToggleSwitch
+from widgets import SegmentedControl, ToggleSwitch
 
 import automation
+import queue_engine as qe
 import core
 from automation_page import (_Badge, _SectionCard, _btn, _label, _line_edit,
                              _restyle_auto_ui, _restyle_log_box)
 
-_LOG_NAME_RE = re.compile(r"^auto-\d{4}-\d{2}-\d{2}\.log$")
+_SOURCE_AUTO = "auto"
+_SOURCE_QUEUE = "queue"
+_LOG_RES = {
+    _SOURCE_AUTO: re.compile(r"^auto-\d{4}-\d{2}-\d{2}\.log$"),
+    _SOURCE_QUEUE: re.compile(r"^queue-\d{4}-\d{2}-\d{2}\.log$"),
+}
 _ERROR_WORDS = ("error", "warn", "失败", "错误", "超时", "异常", "中断",
                 "cancelled", "failed", "timeout", "停止")
 _MAX_LINES = 4000
 
 
 class AutomationLogPage(QWidget):
-    """自动化运行日志：历史文件列表 + 实时追加 + 搜索 / 仅看错误。"""
+    """运行日志：自动化 / 队列双来源，历史文件列表 + 实时追加 + 搜索 / 仅看错误。"""
 
     file_selected = Signal(str)
+    # 写入线程 emit、页面自动排队到 GUI 线程的实时行（按来源分路）
+    automation_line = Signal(str)
+    queue_line = Signal(str)
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self._current_file = ""
-        self._raw_lines: list[str] = []
-        self._today_lines: list[str] = []
+        self._source = _SOURCE_QUEUE      # v1.10.52：队列执行是主场景，默认看队列日志
+        # 每个来源各自一份状态：切换来源不丢实时行
+        self._state: dict[str, dict] = {
+            _SOURCE_AUTO: self._fresh_state(),
+            _SOURCE_QUEUE: self._fresh_state(),
+        }
         self._query = ""
         self._error_only = False
         self._empty_hint = False
-        # v1.10.50：「清空显示」只隐藏当前已显示内容（不删日志文件）；
-        # 后续新追加的日志仍会继续显示。
-        self._cleared_upto = 0
+        self.automation_line.connect(lambda ln: self._on_live_line(_SOURCE_AUTO, ln))
+        self.queue_line.connect(lambda ln: self._on_live_line(_SOURCE_QUEUE, ln))
         self._build_ui()
         self.reload_files()
 
+    # ---------- 状态辅助 ----------
+    @staticmethod
+    def _fresh_state() -> dict:
+        return {"current_file": "", "raw": [], "today": [], "cleared_upto": 0}
+
+    def _st(self) -> dict:
+        return self._state[self._source]
+
+    @staticmethod
+    def _log_obj(source: str):
+        return automation.log if source == _SOURCE_AUTO else qe.log
+
+    def _today_file(self, source: str | None = None) -> str:
+        return self._log_obj(source or self._source).today_file()
+
+    # ---------- UI ----------
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 12, 0, 0)
@@ -71,8 +100,9 @@ class AutomationLogPage(QWidget):
         title_col.setSpacing(2)
         self.title_lbl = _label("运行日志", 16, "text", bold=True)
         title_col.addWidget(self.title_lbl)
-        title_col.addWidget(_label("每次队列执行的运行、完成、失败与调度记录均实时写入日志。",
-                                   11, "text_muted", wrap=True))
+        title_col.addWidget(_label(
+            "队列执行与自动化检查的运行、完成、失败与调度记录实时写入日志；"
+            "队列开跑时自动切到「队列日志」跟随。", 11, "text_muted", wrap=True))
         head.addLayout(title_col, 1)
         self.btn_refresh = _btn("刷新", ghost=True)
         self.btn_refresh.clicked.connect(self.reload_files)
@@ -86,11 +116,16 @@ class AutomationLogPage(QWidget):
         body.setSpacing(12)
         body.setContentsMargins(0, 0, 0, 0)
 
-        # 左：历史文件列表
+        # 左：来源切换 + 历史文件列表
         left = _SectionCard("历史文件", "folder", pad=12)
         left.setFixedWidth(232)
         self.file_count = _Badge("0 个", "text_dim")
         left.head_row.addWidget(self.file_count)
+        self.seg_source = SegmentedControl(
+            [(_SOURCE_QUEUE, "队列日志"), (_SOURCE_AUTO, "自动化日志")],
+            self._source, left)
+        self.seg_source.changed.connect(self._on_source_changed)
+        left.lay.addWidget(self.seg_source)
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QListWidget.SingleSelection)
         self.file_list.setProperty("_auto_ui", "file_list")
@@ -144,13 +179,15 @@ class AutomationLogPage(QWidget):
             f"QListWidget::item:selected{{background:{rgba(p.accent, 0.14)};"
             f"color:{p.text};}}")
 
+    # ---------- 数据 / 刷新 ----------
     def reload_files(self) -> None:
-        """扫描日志目录，重建左侧日期列表；默认选中当天日志。"""
-        d = automation.log.log_dir()
+        """扫描当前来源的日志目录，重建左侧日期列表；默认选中当天日志。"""
+        d = self._log_obj(self._source).log_dir()
+        rx = _LOG_RES[self._source]
         files = []
         try:
             for n in os.listdir(d):
-                if _LOG_NAME_RE.match(n or ""):
+                if rx.match(n or ""):
                     full = os.path.join(d, n)
                     if os.path.isfile(full):
                         files.append(full)
@@ -158,12 +195,12 @@ class AutomationLogPage(QWidget):
             pass
         files.sort(reverse=True)
         self.file_count.setText("%d 个" % len(files))
-        prev = self._current_file
+        prev = self._st()["current_file"]
         self.file_list.blockSignals(True)
         self.file_list.clear()
         today = time.strftime("%Y-%m-%d")
         for full in files:
-            day = os.path.basename(full)[5:-4]
+            day = os.path.basename(full)[6:-4]
             try:
                 size = os.path.getsize(full)
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
@@ -177,8 +214,7 @@ class AutomationLogPage(QWidget):
             self.file_list.addItem(item)
         self.file_list.blockSignals(False)
         # 刷新默认聚焦当天日志；历史文件仍可随时点选查看（点选不触发 reload_files）
-        today = time.strftime("%Y-%m-%d")
-        today_file = os.path.join(d, "auto-%s.log" % today)
+        today_file = self._today_file()
         if today_file in files:
             target = today_file
         else:
@@ -189,12 +225,33 @@ class AutomationLogPage(QWidget):
                     self.file_list.setCurrentRow(i)
                     break
         else:
-            self._current_file = ""
-            self._raw_lines = []
+            self._st()["current_file"] = ""
             self._empty_hint = True
             self.file_badge.setText("")
             self.lines_badge.setText("0 行")
-            self.log_box.setPlainText("还没有运行日志。执行队列任务后，日志会自动写入此处。")
+            src_name = "队列" if self._source == _SOURCE_QUEUE else "自动化"
+            self.log_box.setPlainText(
+                "还没有%s日志。执行队列任务或日常检查后，日志会自动写入此处。" % src_name)
+
+    def _on_source_changed(self, key: str) -> None:
+        if key not in (_SOURCE_AUTO, _SOURCE_QUEUE) or key == self._source:
+            return
+        self._source = key
+        self._empty_hint = False
+        self.reload_files()
+
+    def follow_queue(self) -> None:
+        """队列开跑时主窗口调用：切到队列日志并聚焦当天文件（v1.10.52）。"""
+        if self._source != _SOURCE_QUEUE:
+            self._source = _SOURCE_QUEUE
+            for k, b in zip(self.seg_source.keys, self.seg_source.buttons, strict=True):
+                b.setChecked(k == _SOURCE_QUEUE)
+            self.seg_source.restyle()
+            self.reload_files()
+            return
+        # 已在队列来源：确保选中的是当天文件（用户翻历史时轻推回今天）
+        if self._st()["current_file"] != self._today_file():
+            self.reload_files()
 
     def _on_file_picked(self, item: QListWidgetItem | None, _prev=None) -> None:
         if item is None:
@@ -203,9 +260,10 @@ class AutomationLogPage(QWidget):
         self._load_file(path)
 
     def _load_file(self, path: str) -> None:
-        self._current_file = path
+        st = self._st()
+        st["current_file"] = path
         self._empty_hint = False
-        self._cleared_upto = 0
+        st["cleared_upto"] = 0
         self.file_badge.setText(os.path.basename(path) if path else "")
         lines: list[str] = []
         if path and os.path.isfile(path):
@@ -214,48 +272,70 @@ class AutomationLogPage(QWidget):
                     lines = f.readlines()[-_MAX_LINES:]
             except OSError:
                 lines = []
-        self._raw_lines = [ln.rstrip("\r\n") for ln in lines]
-        if path == automation.log.today_file():
-            self._today_lines = list(self._raw_lines)
+        raw = [ln.rstrip("\r\n") for ln in lines]
+        if path == self._today_file():
+            # v1.10.52：切换来源 / 刷新时，把实时缓冲里尚未落盘的行并回显示，
+            # 避免「切走再切回来，刚发生的实时行消失」。
+            have = set(raw)
+            merged = list(raw)
+            for ln in st["today"]:
+                if ln not in have:
+                    merged.append(ln)
+                    have.add(ln)
+            raw = merged[-_MAX_LINES:]
+            st["today"] = list(raw)
+        st["raw"] = raw
         self._redraw()
         self.file_selected.emit(path)
 
     def load_tail(self) -> None:
         """启动时把当天日志尾部载入（避免中断后看不到上次进度）。"""
-        path = automation.log.today_file()
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()[-500:]
-                self._today_lines = [ln.rstrip("\r\n") for ln in lines]
-            except OSError:
-                pass
-        if self._current_file == path or not self._current_file:
+        for src in (_SOURCE_QUEUE, _SOURCE_AUTO):
+            path = self._today_file(src)
+            st = self._state[src]
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        lines = f.readlines()[-500:]
+                    st["today"] = [ln.rstrip("\r\n") for ln in lines]
+                except OSError:
+                    pass
+        if not self._st()["current_file"]:
             self.reload_files()
 
-    def append_log(self, line: str) -> None:
-        """实时追加一行当天日志；当前正查看当天文件时同步显示。"""
+    # ---------- 实时追加 ----------
+    def _on_live_line(self, source: str, line: str) -> None:
         text = str(line or "").rstrip("\r\n")
-        self._today_lines.append(text)
-        if len(self._today_lines) > _MAX_LINES:
-            self._today_lines = self._today_lines[-_MAX_LINES:]
-        if self._current_file and self._current_file != automation.log.today_file():
+        if not text:
             return
+        st = self._state[source]
+        st["today"].append(text)
+        if len(st["today"]) > _MAX_LINES:
+            st["today"] = st["today"][-_MAX_LINES:]
+        if source != self._source:
+            return                      # 另一来源的行进缓存，切过去时随文件一起刷新
         if self._empty_hint:
             self._empty_hint = False
             self.log_box.clear()
-        self._raw_lines.append(text)
-        if len(self._raw_lines) > _MAX_LINES:
-            trimmed = len(self._raw_lines) - _MAX_LINES
-            self._raw_lines = self._raw_lines[-_MAX_LINES:]
-            self._cleared_upto = max(0, int(self._cleared_upto) - trimmed)
+        # 只在查看当天文件时实时追加（看历史文件不打扰）
+        if st["current_file"] and st["current_file"] != self._today_file(source):
+            return
+        st["raw"].append(text)
+        if len(st["raw"]) > _MAX_LINES:
+            trimmed = len(st["raw"]) - _MAX_LINES
+            st["raw"] = st["raw"][-_MAX_LINES:]
+            st["cleared_upto"] = max(0, int(st["cleared_upto"]) - trimmed)
         if self._passes(text):
             sb = self.log_box.verticalScrollBar()
             at_bottom = sb.value() >= sb.maximum() - 24
             self.log_box.appendPlainText(text)
-            self.lines_badge.setText("%d 行" % self._visible_count())
+            self.lines_badge.setText("%d / %d 行" % (self._visible_count(), len(st["raw"])))
             if at_bottom:
                 sb.setValue(sb.maximum())
+
+    def append_log(self, line: str) -> None:
+        """兼容旧调用：自动化日志实时行。"""
+        self.automation_line.emit(str(line or ""))
 
     def _passes(self, line: str) -> bool:
         low = line.lower()
@@ -266,14 +346,16 @@ class AutomationLogPage(QWidget):
         return True
 
     def _visible_count(self) -> int:
-        start = min(int(self._cleared_upto), len(self._raw_lines))
-        return sum(1 for ln in self._raw_lines[start:] if self._passes(ln))
+        st = self._st()
+        start = min(int(st["cleared_upto"]), len(st["raw"]))
+        return sum(1 for ln in st["raw"][start:] if self._passes(ln))
 
     def _redraw(self) -> None:
-        start = min(int(self._cleared_upto), len(self._raw_lines))
-        visible = [ln for ln in self._raw_lines[start:] if self._passes(ln)]
+        st = self._st()
+        start = min(int(st["cleared_upto"]), len(st["raw"]))
+        visible = [ln for ln in st["raw"][start:] if self._passes(ln)]
         self.log_box.setPlainText("\n".join(visible))
-        self.lines_badge.setText("%d / %d 行" % (len(visible), len(self._raw_lines)))
+        self.lines_badge.setText("%d / %d 行" % (len(visible), len(st["raw"])))
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -283,7 +365,8 @@ class AutomationLogPage(QWidget):
 
     def _clear_display(self) -> None:
         """只清空当前显示（不删日志文件、不改筛选条件）；新日志仍继续追加。"""
-        self._cleared_upto = len(self._raw_lines)
+        st = self._st()
+        st["cleared_upto"] = len(st["raw"])
         self._redraw()
 
     def _on_error_toggle(self, on: bool) -> None:
@@ -291,7 +374,7 @@ class AutomationLogPage(QWidget):
         self._redraw()
 
     def _open_log_dir(self) -> None:
-        core.open_in_explorer(automation.log.log_dir())
+        core.open_in_explorer(self._log_obj(self._source).log_dir())
 
     def refresh_theme(self) -> None:
         _restyle_auto_ui(self)

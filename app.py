@@ -934,6 +934,11 @@ class MainWindow(QWidget):
 
         self.page_logs = AutomationLogPage(self.cfg)
         self.page_logs.load_tail()
+        # v1.10.52：两个日志源的实时行接进运行日志页（写入线程 emit，
+        # 信号自动排队到 GUI 线程；队列运行期 sink 被运行线程临时替换，
+        # 其行走 run 线程事件再转发进来，不会重复）。
+        automation.log.set_sink(self.page_logs.automation_line.emit)
+        qe.log.set_sink(self.page_logs.queue_line.emit)
 
         self.page_queue = QueuePage(self.cfg)
         self.page_queue.check_states_provider = self._check_states
@@ -2077,6 +2082,8 @@ class MainWindow(QWidget):
             if kind == "run_start":
                 # v1.10.50：每个任务结果出来后「已执行/所有程序」进度从 0 重新计
                 self._queue_result_count = 0
+                # v1.10.52：队列开跑时运行日志页自动切到「队列日志」跟随
+                self.page_logs.follow_queue()
                 if self.queue_win is not None:
                     self.queue_win.begin_run(ev.get("entries") or [],
                                              ev.get("run_id") or "",
@@ -2084,6 +2091,7 @@ class MainWindow(QWidget):
             elif kind == "log":
                 if self.queue_win is not None:
                     self.queue_win.append_log(ev.get("line") or "")
+                self.page_logs.queue_line.emit(ev.get("line") or "")
             elif kind == "plan":
                 # 运行中加入任务：整份执行列表更新（执行窗口/通知序号同步刷新）
                 if self.queue_win is not None:

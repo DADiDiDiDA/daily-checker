@@ -68,12 +68,12 @@ def _btn(text: str, primary: bool = False, ghost: bool = False,
 
 def _compact_btn(text: str, primary: bool = False, ghost: bool = False,
                  danger: bool = False) -> QPushButton:
-    """队列页工具栏紧凑按钮：28px 高、短文案，降低顶部拥挤与空白。
+    """队列页工具栏紧凑按钮：与顶部下拉同为 30px 高，整行对齐不再参差。
 
     用 objectName 走全局主题 QSS，不再写死内联颜色，切换明暗时文字与底色同步刷新。"""
     b = QPushButton(text)
     b.setCursor(Qt.PointingHandCursor)
-    b.setFixedHeight(28)
+    b.setFixedHeight(30)
     if primary:
         b.setObjectName("primary")
     elif danger:
@@ -1311,7 +1311,7 @@ class GlobalSettingsDialog(ThemedDialog):
         _row(self.body, "并发上限", self.spin_conc, "默认 2（预留可配）")
         self.combo_finish_mode = ThemedCombo(
             [(k, qe.FINISH_MODE_TEXT[k]) for k in qe.FINISH_MODES],
-            s.get("finish_mode", "script_closed"), 176)
+            s.get("finish_mode", "script_closed"), 210)
         _row(self.body, "结束判定", self.combo_finish_mode, "任务何时算结束")
         self.body.addWidget(_label(
             "结束判定：脚本进程退出 = 任务程序退出即算结束（不看返回码，"
@@ -1621,10 +1621,10 @@ class QueuePage(QWidget):
         self._bar.addWidget(self.summary_lbl)
         self._bar.addStretch(1)
         self.combo_sort = ThemedCombo([("exec_first", "可执行优先"), ("custom", "自定义顺序")],
-                                      "exec_first", 96)
+                                      "exec_first", 96, height=30)
         self.combo_sort.changed.connect(self._on_sort_changed)
         self._bar.addWidget(self.combo_sort)
-        self.combo_filter = ThemedCombo([("", "全部标签")], "", 106)
+        self.combo_filter = ThemedCombo([("", "全部标签")], "", 106, height=30)
         self.combo_filter.changed.connect(self._on_filter_changed)
         self._bar.addWidget(self.combo_filter)
         self.btn_add = _compact_btn("＋ 添加", ghost=True)
@@ -1713,7 +1713,7 @@ class QueuePage(QWidget):
             self._filter_tag_id = ""
         old = self.combo_filter
         idx = self._bar.indexOf(old)
-        new = ThemedCombo(items, self._filter_tag_id, 106)
+        new = ThemedCombo(items, self._filter_tag_id, 106, height=30)
         new.changed.connect(self._on_filter_changed)
         self._bar.removeWidget(old)
         old.deleteLater()
