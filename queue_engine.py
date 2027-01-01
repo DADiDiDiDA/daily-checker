@@ -44,6 +44,18 @@ SCHED_BG = "bg"
 SCHED_FG = "fg"
 SCHED_SOLO = "solo"
 
+# v1.10.50：龙息神迹任务检测到 WeGame 登录窗口持续出现的时间阈值；
+# 持续超过该秒数判定需要重新登录，直接结束任务并标记失败、不自动重跑。
+WEGAME_LOGIN_CONFIRM_SEC = 20.0
+
+
+def _is_dragonheir_entry(entry: dict) -> bool:
+    """任务是否对应龙息神迹（名称/程序/路径/游戏进程任一命中）。"""
+    e = entry or {}
+    txt = " ".join(str(e.get(k) or "") for k in
+                   ("name", "program", "path", "game_process")).lower()
+    return ("龙息" in txt) or ("dragonheir" in txt)
+
 ITEM_TYPES = ("exe", "bat", "py")
 
 BUILTIN_TAG_IDS = ("tag_foreground", "tag_background", "tag_solo")
@@ -1232,6 +1244,41 @@ def check_queue_cycles(cfg: dict, now: Optional[float] = None,
     return out
 
 
+def check_item_cycle(cfg: dict, entry: dict, now: Optional[float] = None,
+                     engine=None) -> dict:
+    """按单个队列任务的刷新时间核对当周期日志是否已完成（v1.10.50）。
+
+    任务结束后单独检查对应程序的日常日志用；只读，不改页面/历史/无错天数。
+    返回 {"source": "log"|"state", "match_ts": float, "rp": float,
+          "game": str, "detail": str, "item_id": str}。
+    """
+    q = queue_cfg(cfg)
+    settings = q["settings"]
+    now = time.time() if now is None else now
+    items = {str(it.get("id") or ""): it for it in q["items"]}
+    iid = str((entry or {}).get("item_id") or "")
+    it = items.get(iid) or (entry or {})
+    rp = latest_refresh_point(now, item_refresh_time(it, settings))
+    prog_name = str(it.get("program") or "").strip()
+    prog = resolve_program_ref(cfg, prog_name) if prog_name else None
+    cands = [it.get("name"), prog_name,
+             (prog or {}).get("name") if isinstance(prog, dict) else ""]
+    paths = [it.get("path"),
+             (prog or {}).get("path") if isinstance(prog, dict) else ""]
+    gname = core.match_game_name(cfg, cands, paths=paths)
+    if not gname:
+        return {"source": "state", "match_ts": 0.0, "rp": float(rp),
+                "game": "", "detail": "未找到对应日常检查项目", "item_id": iid}
+    eng = engine if engine is not None else core.Engine(cfg)
+    try:
+        done, ts, detail = eng.scan_cycle(gname, float(rp), now)
+    except Exception as e:
+        done, ts, detail = False, 0.0, str(e)
+    return {"source": "log", "match_ts": float(ts or 0.0), "rp": float(rp),
+            "game": gname, "detail": str(detail or ""), "item_id": iid,
+            "done": bool(done)}
+
+
 def describe_item_status(cfg: dict, item: dict, st: dict, settings: dict,
                          now: Optional[float] = None,
                          meta: Optional[dict] = None) -> Tuple[bool, str]:
@@ -1622,6 +1669,8 @@ def auto_rerun_item_ids(cfg: dict, entries: list,
         if not (str(e.get("started_at") or "").strip()
                 or e.get("attempt") or e.get("elapsed_sec")):
             continue
+        if e.get("no_retry"):
+            continue
         iid = str(e.get("item_id") or "")
         if not iid or iid in out:
             continue
@@ -1656,6 +1705,8 @@ def auto_rerun_item_ids_cycle(cfg: dict, entries: list,
             continue
         if not (str(e.get("started_at") or "").strip()
                 or e.get("attempt") or e.get("elapsed_sec")):
+            continue
+        if e.get("no_retry"):
             continue
         iid = str(e.get("item_id") or "")
         if not iid or iid in out or iid not in items:
@@ -2764,6 +2815,9 @@ class QueueRunner:
 
     def _reap(self, now: float) -> None:
         for _iid, slot in list(self.running.items()):
+            # v1.10.50：龙息神迹任务先看 WeGame 登录窗口（持续 20 秒才结束任务）
+            if _is_dragonheir_entry(slot["entry"]) and self._wegame_login_check(slot, now):
+                continue
             proc = slot["proc"]
             try:
                 rc = proc.poll()
@@ -2791,6 +2845,54 @@ class QueueRunner:
             act, detail = self._judge_finish(slot, rc, elapsed, now)
             if act in ("done", "fail"):
                 self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
+
+    def _wegame_login_check(self, slot: dict, now: float) -> bool:
+        """运行中的龙息神迹任务是否触发 WeGame 重新登录终止。
+
+        返回 True 表示本轮已把任务提前结束；False 表示继续走正常结束判定。
+        """
+        try:
+            import automation as _auto
+            visible = bool(_auto.wegame_login_window_visible())
+        except Exception:
+            visible = False
+        if not visible:
+            slot["wg_since"] = None
+            return False
+        since = slot.get("wg_since")
+        if since is None:
+            slot["wg_since"] = float(now)
+            log.write("任务「%s」检测到 WeGame 登录窗口，持续 %g 秒后结束任务"
+                      % (str(slot["entry"].get("name") or "未命名任务"),
+                         WEGAME_LOGIN_CONFIRM_SEC), "WARN")
+            return False
+        if float(now) - float(since) < WEGAME_LOGIN_CONFIRM_SEC:
+            return False
+        self._abort_wegame(slot, float(now))
+        return True
+
+    def _abort_wegame(self, slot: dict, now: float) -> None:
+        """WeGame 需要重新登录：强杀脚本/游戏并把任务记失败、不自动重跑。"""
+        entry = slot["entry"]
+        proc = slot.get("proc")
+        try:
+            self._kill(getattr(proc, "pid", 0))
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+        entry["no_retry"] = True
+        detail = "WeGame 需要重新登录，已结束任务（不自动重跑）"
+        log.write("任务「%s」%s" % (entry.get("name") or "未命名任务", detail), "WARN")
+        self._event(kind="log", line="任务「%s」%s" % (
+            entry.get("name") or "未命名任务", detail))
+        self._complete(slot, now, rc=rc, ok=False, detail=detail)
 
     def _fill(self, now: float) -> None:
         """调度决策（v1.10.15 规则）。
@@ -3300,7 +3402,9 @@ class QueueRunner:
             log.write("任务「%s」输出末尾（最后 %d 行）：\n%s"
                       % (entry["name"], TAIL_LINES, tail), "ERROR")
         retries_used = max(0, int(entry.get("attempt", 0)) - 1)
-        if retries_used < self.max_retries and not entry.get("extra_retry"):
+        if (retries_used < self.max_retries
+                and not entry.get("extra_retry")
+                and not entry.get("no_retry")):
             entry["status"] = "pending"
             wait = int(round(self.retry_delay))
             entry["retry_after"] = time.time() + self.retry_delay
@@ -3318,7 +3422,10 @@ class QueueRunner:
             self._entry_ev(entry)
         else:
             entry["status"] = status
-            if entry.get("extra_retry"):
+            if entry.get("no_retry"):
+                extra = "（WeGame 需要重新登录，不自动重跑）" if "WeGame" in detail \
+                    else "（不自动重跑）"
+            elif entry.get("extra_retry"):
                 extra = "（日志检查未完成的补跑仍失败，不再重试）"
             elif self.max_retries:
                 extra = "（已达重跑上限 %d 次，失败待处理）" % self.max_retries

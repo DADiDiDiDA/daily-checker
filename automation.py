@@ -649,6 +649,17 @@ DEFAULT_STEP_NOTIFY_TEMPLATE = (
     "{步骤}：{状态} · {日期} {时间}（用时 {用时}）\n"
     "{说明}")
 
+# v1.10.50：队列每个任务最终结果改用「队列执行已完成」模板，带已执行/所有程序进度；
+# 程序日常检查命中完成时用「程序日常已完成」模板。
+DEFAULT_DONE_NOTIFY_TEMPLATE = (
+    "【队列执行已完成】{名称} · {状态}\n"
+    "进度 {已执行}/{总数} · {日期} {时间}（用时 {用时}）\n"
+    "{说明}")
+
+DEFAULT_DAILY_DONE_NOTIFY_TEMPLATE = (
+    "【程序日常已完成】{游戏}\n"
+    "命中 {命中时间} · 检查 {检查时间}")
+
 # 模板变量占位符说明（自动化设置对话框里展示）
 NOTIFY_VARS = ("{来源}", "{名称}", "{链名}", "{状态}", "{开始时间}", "{结束时间}",
                "{总用时}", "{结果详情}", "{日期}", "{时间}")
@@ -676,6 +687,15 @@ def _notify_elapsed_text(sec) -> str:
     except (TypeError, ValueError):
         return "—"
     return "%02d:%02d" % (total // 60, total % 60)
+
+
+def _notify_parse_ts(text) -> Optional[float]:
+    """解析 "YYYY-MM-DD HH:MM:SS" 时间串；解析失败返回 None。"""
+    try:
+        return time.mktime(time.strptime(str(text or "")[:19],
+                                         "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return None
 
 
 def notify_cfg(cfg: dict) -> dict:
@@ -721,6 +741,16 @@ def notify_cfg(cfg: dict) -> dict:
     stpl = n.get("step_template")
     if not isinstance(stpl, str) or not stpl.strip():
         n["step_template"] = DEFAULT_STEP_NOTIFY_TEMPLATE
+    # v1.10.50：旧配置里若已自定义「单任务结果」模板，把它迁到新的
+    # 「队列执行已完成」模板（队列每个任务最终结果现在走 done_template）。
+    done = n.get("done_template")
+    if not isinstance(done, str) or not done.strip():
+        if stpl and stpl != DEFAULT_STEP_NOTIFY_TEMPLATE:
+            n["done_template"] = stpl
+        else:
+            n["done_template"] = DEFAULT_DONE_NOTIFY_TEMPLATE
+    if not isinstance(n.get("daily_done_template"), str) or not n["daily_done_template"].strip():
+        n["daily_done_template"] = DEFAULT_DAILY_DONE_NOTIFY_TEMPLATE
     return n
 
 
@@ -823,10 +853,35 @@ def _queue_result_lines(entries: list) -> List[str]:
     return lines
 
 
+def set_notify_template_value(cfg: dict, field: str, text: str, default: str) -> None:
+    """写入 automation.notify 下的单条模板；空串或与默认相同时回退默认。"""
+    n = notify_cfg(cfg)
+    text = (text or "").strip()
+    if text and text != default:
+        n[field] = text
+    else:
+        n.pop(field, None)
+
+
+def _notify_clean_detail(detail) -> str:
+    """去掉通知说明里的冗余「用时 X:Y」，只保留业务描述。"""
+    return re.sub(r"用时\s*\d+:\d+", "", str(detail or "")).strip(" ：;，")
+
+
+def _queue_progress(entries: list) -> tuple[int, int, int, int]:
+    """返回 (已执行, 总数, 成功, 失败/超时)。未执行与跳过不算已执行。"""
+    entries = entries or []
+    total = len(entries)
+    done = sum(1 for e in entries if str(e.get("status") or "") == "done")
+    bad = sum(1 for e in entries if str(e.get("status") or "") in ("failed", "timeout"))
+    return done + bad, total, done, bad
+
+
 def render_summary_notify_text(cfg: dict, source: str, name: str, status: str,
                                started_ts: float, ended_ts: float,
-                               result_lines: list, empty_text: str = "无步骤记录") -> str:
-    """渲染整轮汇总通知。"""
+                               result_lines: list, empty_text: str = "无步骤记录",
+                               progress: Optional[tuple] = None) -> str:
+    """渲染整轮汇总通知。progress=(已执行, 总数, 成功, 失败/超时)。"""
     n = notify_cfg(cfg)
     try:
         ended = float(ended_ts)
@@ -838,6 +893,11 @@ def render_summary_notify_text(cfg: dict, source: str, name: str, status: str,
         started = ended
     elapsed = max(0, int(round(ended - started)))
     detail = "\n".join(str(x) for x in (result_lines or []) if str(x).strip()) or empty_text
+    prog = tuple(progress or ())
+    executed = int(prog[0]) if len(prog) > 0 else 0
+    total = int(prog[1]) if len(prog) > 1 else 0
+    ok_n = int(prog[2]) if len(prog) > 2 else 0
+    bad_n = int(prog[3]) if len(prog) > 3 else 0
     vals = {
         "来源": source or "自动化",
         "名称": name or "未命名",
@@ -850,6 +910,11 @@ def render_summary_notify_text(cfg: dict, source: str, name: str, status: str,
         "结果详情": detail,
         "日期": time.strftime("%Y-%m-%d", time.localtime(ended)),
         "时间": time.strftime("%H:%M:%S", time.localtime(ended)),
+        "已执行": executed,
+        "总数": total,
+        "进度": "%d/%d" % (executed, total),
+        "成功": ok_n,
+        "失败": bad_n,
     }
     text = n.get("template") or DEFAULT_NOTIFY_TEMPLATE
     for k, v in vals.items():
@@ -893,10 +958,60 @@ def render_step_notify_text(cfg: dict, source: str, name: str, step_label: str,
 def render_queue_notify_text(cfg: dict, name: str, status: str,
                              started_ts: float, ended_ts: float,
                              entries: list) -> str:
-    """渲染队列执行汇总通知。"""
+    """渲染队列执行汇总通知（自动带已执行/所有程序进度）。"""
     return render_summary_notify_text(cfg, "队列执行", name or "队列执行",
                                       status, started_ts, ended_ts,
-                                      _queue_result_lines(entries), "无任务记录")
+                                      _queue_result_lines(entries), "无任务记录",
+                                      progress=_queue_progress(entries))
+
+
+def render_queue_done_notify_text(cfg: dict, entry: dict, executed: int,
+                                  total: int, index: int = 0) -> str:
+    """渲染队列单个任务最终结果通知（「队列执行已完成」模板，v1.10.50）。"""
+    n = notify_cfg(cfg)
+    status = str((entry or {}).get("status") or "")
+    try:
+        ts = _notify_parse_ts((entry or {}).get("ended_at")) or time.time()
+    except Exception:
+        ts = time.time()
+    vals = {
+        "来源": "队列执行",
+        "名称": str((entry or {}).get("name") or "未命名任务"),
+        "状态": _STATUS_TEXT.get(status, "失败"),
+        "已执行": max(0, int(executed or 0)),
+        "总数": max(0, int(total or 0)),
+        "进度": "%d/%d" % (max(0, int(executed or 0)), max(0, int(total or 0))),
+        "序号": max(0, int(index or 0)),
+        "用时": _notify_elapsed_text((entry or {}).get("elapsed_sec")),
+        "尝试次数": ("第 %d 次" % int((entry or {}).get("attempt") or 0))
+        if (entry or {}).get("attempt") else "—",
+        "说明": _notify_clean_detail((entry or {}).get("detail")),
+        "日期": time.strftime("%Y-%m-%d", time.localtime(ts)),
+        "时间": time.strftime("%H:%M:%S", time.localtime(ts)),
+    }
+    text = n.get("done_template") or DEFAULT_DONE_NOTIFY_TEMPLATE
+    for k, v in vals.items():
+        text = text.replace("{" + k + "}", str(v))
+    return text.rstrip()
+
+
+def render_program_daily_notify_text(cfg: dict, info: dict) -> str:
+    """渲染「程序日常已完成」通知（v1.10.50，仅日志检查命中完成时发送）。"""
+    n = notify_cfg(cfg)
+    info = info or {}
+    hit_ts = float(info.get("match_ts") or 0) or time.time()
+    checked_ts = float(info.get("checked_ts") or time.time()) or time.time()
+    vals = {
+        "游戏": str(info.get("game") or "未知游戏"),
+        "任务": str(info.get("task") or ""),
+        "命中时间": _notify_ts_text(hit_ts),
+        "检查时间": _notify_ts_text(checked_ts),
+        "详情": str(info.get("detail") or ""),
+    }
+    text = n.get("daily_done_template") or DEFAULT_DAILY_DONE_NOTIFY_TEMPLATE
+    for k, v in vals.items():
+        text = text.replace("{" + k + "}", str(v))
+    return text.rstrip()
 
 
 def migrate_notify_v11031(cfg: dict) -> bool:
@@ -1126,6 +1241,29 @@ def last_run_by_program() -> dict:
 
 
 # ---------------------------------------------------------------- 进程 / 窗口
+
+
+def wegame_login_window_visible() -> bool:
+    """WeGame 登录窗口是否可见（v1.10.50）。
+
+    判定口径：存在可见顶层窗口且标题包含 wegame，并且窗口所属进程是
+    wegame.exe。登录成功后该窗口会隐藏；持续 20 秒未消失视为需要重新登录。
+    """
+    if os.name != "nt":
+        return False
+    cands = windows_by_title("wegame")
+    if not cands:
+        return False
+    pids = {int(pid) for _hwnd, pid, _title in cands if pid}
+    if not pids:
+        return False
+    try:
+        for pid, _ppid, exe in process_table():
+            if int(pid) in pids and str(exe or "").lower() == "wegame.exe":
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def windows_by_title(keyword: str) -> list[tuple[int, int, str]]:

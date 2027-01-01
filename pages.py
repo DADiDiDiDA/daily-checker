@@ -9,9 +9,9 @@ from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame,
                                QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSizePolicy, QSpacerItem, QStackedWidget,
-                               QVBoxLayout, QWidget)
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSpacerItem, QStackedWidget, QVBoxLayout, QWidget)
 
 from backdrop import BACKDROP, paint_glass
 from theme import (GLYPH, PRESET_HINTS, PRESET_LABELS, PRESET_ORDER, THEME, flat, glyph_font,
@@ -26,6 +26,7 @@ import automation
 import core
 import diag
 import history
+import notify_templates
 
 
 def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = False,
@@ -1307,6 +1308,21 @@ class HistorySpark(QWidget):
             return "存疑 %d" % len(susps), THEME.p.warning
         return "全部完成", THEME.p.success
 
+    def _bar_segments(self, r: dict) -> list:
+        """返回每根柱的自上而下分段 (color_key, fraction)（v1.10.50）。
+
+        正常已完成段用绿色；异常 / 未完成 / 存疑段按占比叠加在柱脚。
+        """
+        ok = len(r.get("success") or [])
+        fails = len(r.get("failed") or [])
+        susps = len(r.get("suspicious") or [])
+        errs = len(r.get("folder_errors") or [])
+        total = max(1, ok + fails + susps + errs)
+        danger = min(1.0, (errs + fails) / total)
+        warning = min(max(0.0, 1.0 - danger), susps / total)
+        success = max(0.0, 1.0 - danger - warning)
+        return [("success", success), ("warning", warning), ("danger", danger)]
+
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -1336,16 +1352,20 @@ class HistorySpark(QWidget):
             st, col = self._run_state(r)
             h = max(4.0, hmax * (elts[i] / emax))
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(col))
+            # v1.10.50：正常已完成段用绿色，异常/未完成/存疑按占比叠加在柱脚
+            p.setBrush(QColor(THEME.p.success))
             x = x0 + i * (bw + gap)
             p.drawRoundedRect(QRectF(x, base - h, bw, h), 2.0, 2.0)
-            # v1.10.46 失败分布：柱脚叠加红色段（高 ∝ 未完成占比）
-            nf = len(r.get("failed") or [])
-            if nf:
-                ns = len(r.get("success") or [])
-                seg = min(h, max(2.0, h * nf / max(1, nf + ns)))
-                p.setBrush(QColor(THEME.p.danger))
-                p.drawRoundedRect(QRectF(x, base - seg, bw, seg), 2.0, 2.0)
+            segs = self._bar_segments(r)
+            bottom_h = 0.0
+            for key, frac in (("danger", segs[2][1]), ("warning", segs[1][1])):
+                if frac <= 0:
+                    continue
+                seg_h = max(2.0, h * frac)
+                y = base - bottom_h - seg_h
+                p.setBrush(QColor(getattr(THEME.p, key)))
+                p.drawRoundedRect(QRectF(x, y, bw, seg_h), 2.0, 2.0)
+                bottom_h += seg_h
             infos.append("%s · %s · 用时 %s" % (
                 str(r.get("time") or "")[5:16], st,
                 history.fmt_elapsed(r.get("elapsed"))))
@@ -2794,33 +2814,70 @@ class NotifyPreviewDialog(ThemedDialog):
 
 
 class NotifyTemplateDialog(ThemedDialog):
-    """编辑四条钉钉通知的正文模板（二级窗口，由设置页打开）。"""
+    """编辑推送通知模板（v1.10.50：8 条模板 + 右侧实时预览）。"""
 
     def __init__(self, parent, cfg: dict):
-        super().__init__(parent, "编辑推送信息", 640)
+        super().__init__(parent, "编辑推送信息", 780)
+        self.cfg = cfg
+        self._values = notify_templates.all_templates(cfg)
+        self._specs = notify_templates.SPECS
+        self._current = self._specs[0]["key"]
+        self._loading = False
         tp = THEME.p
-        self.body.addWidget(_label(
-            "用 {占位符} 插入动态清单；留空即恢复内置文案。改完点保存，下次推送生效。",
-            11, "text_muted", wrap=True))
 
-        self._edits: dict[str, QPlainTextEdit] = {}
-        tpls = core.get_notify_templates(cfg)
-        for key in core.NOTIFY_TEMPLATE_KEYS:
-            info = core.NOTIFY_TEMPLATE_INFO[key]
-            holders = "、".join("{" + name + "}" for name, _ in info["placeholders"])
-            self.body.addWidget(_label(f"{info['label']}　·　可用：{holders}",
-                                       12, "text", bold=True))
-            hint = "；".join(f"{name}：{desc}" for name, desc in info["placeholders"])
-            self.body.addWidget(_label(hint, 10, "text_muted", wrap=True))
-            edit = QPlainTextEdit()
-            edit.setFixedHeight(76)
-            edit.setStyleSheet(
-                f"QPlainTextEdit{{background:{rgba(tp.text, 0.05 if tp.dark else 0.04)};"
-                f"border:1px solid {rgba(tp.border, 0.14)};border-radius:10px;color:{tp.text};"
-                f"font-family:'Microsoft YaHei UI';font-size:12px;padding:6px 10px;}}")
-            edit.setPlainText(tpls.get(key, ""))
-            self.body.addWidget(edit)
-            self._edits[key] = edit
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.list = QListWidget()
+        self.list.setFixedWidth(210)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setProperty("_auto_ui", "file_list")
+        self.list.setStyleSheet(
+            f"QListWidget{{background:{rgba(tp.text, 0.04)};"
+            f"border:1px solid {rgba(tp.border, 0.12)};border-radius:10px;padding:4px;}}"
+            f"QListWidget::item{{color:{tp.text_dim};border-radius:7px;padding:8px 10px;}}"
+            f"QListWidget::item:hover{{background:{rgba(tp.text, 0.06)};}}"
+            f"QListWidget::item:selected{{background:{rgba(tp.accent, 0.14)};"
+            f"color:{tp.text};}}")
+        for spec in self._specs:
+            item = QListWidgetItem(f"{spec['group']} · {spec['label']}")
+            item.setData(Qt.UserRole, spec["key"])
+            self.list.addItem(item)
+        self.list.currentRowChanged.connect(self._on_pick)
+        row.addWidget(self.list)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        self.title_lbl = _label("", 14, "text", bold=True)
+        self.desc_lbl = _label("", 11, "text_muted", wrap=True)
+        self.holder_lbl = _label("", 11, "text_muted", wrap=True)
+        self.edit = QPlainTextEdit()
+        self.edit.setFixedHeight(110)
+        self.edit.setStyleSheet(
+            f"QPlainTextEdit{{background:{rgba(tp.text, 0.05 if tp.dark else 0.04)};"
+            f"border:1px solid {rgba(tp.border, 0.14)};border-radius:10px;color:{tp.text};"
+            f"font-family:'Microsoft YaHei UI';font-size:12px;padding:6px 10px;}}")
+        self.edit.textChanged.connect(self._on_text_changed)
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFixedHeight(220)
+        self.preview.setStyleSheet(
+            f"QPlainTextEdit{{background:{rgba(tp.text, 0.05 if tp.dark else 0.04)};"
+            f"border:1px solid {rgba(tp.border, 0.14)};border-radius:10px;color:{tp.text};"
+            f"font-family:'Consolas','Microsoft YaHei UI';font-size:12px;padding:8px 10px;}}")
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_reset = QPushButton("恢复此条默认")
+        self.btn_reset.setObjectName("soft")
+        self.btn_reset.setCursor(Qt.PointingHandCursor)
+        self.btn_reset.setFixedHeight(28)
+        self.btn_reset.clicked.connect(self._reset_one)
+        btn_row.addWidget(self.btn_reset)
+        for w in (self.title_lbl, self.desc_lbl, self.holder_lbl, self.edit,
+                  _label("预览", 11, "text_muted"), self.preview):
+            right.addWidget(w)
+        right.addLayout(btn_row)
+        row.addLayout(right, 1)
+        self.body.addLayout(row)
 
         reset = QPushButton("全部恢复默认")
         reset.setObjectName("ghost")
@@ -2828,13 +2885,52 @@ class NotifyTemplateDialog(ThemedDialog):
         reset.setFixedHeight(32)
         reset.clicked.connect(self._reset_defaults)
         self.add_footer(extra=reset)
+        self.list.setCurrentRow(0)
+
+    def _spec(self, key: str | None = None) -> dict:
+        return next(s for s in self._specs
+                    if s["key"] == (key or self._current))
+
+    def _on_pick(self, row: int) -> None:
+        if row < 0:
+            return
+        key = str(self.list.item(row).data(Qt.UserRole) or "")
+        if key and key != self._current:
+            self._values[self._current] = self.edit.toPlainText().strip()
+            self._current = key
+        self._load_current()
+
+    def _load_current(self) -> None:
+        spec = self._spec()
+        self._loading = True
+        self.title_lbl.setText(spec["label"])
+        self.desc_lbl.setText(spec["desc"])
+        self.holder_lbl.setText("可用占位符：" + "、".join(spec["placeholders"]))
+        self.edit.setPlainText(str(self._values.get(self._current, "")))
+        self._loading = False
+        self._refresh_preview()
+
+    def _on_text_changed(self) -> None:
+        if self._loading:
+            return
+        self._values[self._current] = self.edit.toPlainText().strip()
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        self.preview.setPlainText(notify_templates.preview(
+            self.cfg, self._current, self._values.get(self._current, "")))
+
+    def _reset_one(self) -> None:
+        self.edit.setPlainText(self._spec()["default"])
 
     def _reset_defaults(self) -> None:
-        for key, edit in self._edits.items():
-            edit.setPlainText(core.DEFAULT_NOTIFY_TEMPLATES[key])
+        for spec in self._specs:
+            self._values[spec["key"]] = spec["default"]
+        self._load_current()
 
     def values(self) -> dict:
-        return {k: e.toPlainText().strip() for k, e in self._edits.items()}
+        self._values[self._current] = self.edit.toPlainText().strip()
+        return dict(self._values)
 
 
 class DingtalkCredsDialog(ThemedDialog):
@@ -2886,6 +2982,41 @@ class DingtalkCredsDialog(ThemedDialog):
     def _test(self) -> None:
         if callable(self._on_test):
             self._on_test(self)
+
+
+class _NotifyCard(Card):
+    """设置页「通知」折叠卡片（v1.10.50）：点卡片标题展开/收起具体设置。"""
+
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, icon: str, summary: str = "",
+                 open: bool = False, parent=None):
+        super().__init__(parent, padding=0)
+        self._open = bool(open)
+        self.chev = Glyph("chevron_down", 12, THEME.p.text_dim)
+        self.header = SettingRow(icon, title, summary, control=self.chev)
+        self.header._hoverable = True
+        self.header.setCursor(Qt.PointingHandCursor)
+        self.header.clicked.connect(self.toggle)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(0, 0, 0, 0)
+        self.body_lay.setSpacing(7)
+        self.lay.addWidget(self.header)
+        self.lay.addWidget(self.body)
+        self.set_open(self._open)
+
+    def set_summary(self, text: str) -> None:
+        self.header.set_desc(text)
+
+    def set_open(self, on: bool) -> None:
+        self._open = bool(on)
+        self.body.setVisible(self._open)
+        self.chev.setText(GLYPH["chevron_up" if self._open else "chevron_down"])
+
+    def toggle(self) -> None:
+        self.set_open(not self._open)
+        self.toggled.emit(self._open)
 
 
 # ---------------------------------------------------------------- 设置页
@@ -3095,7 +3226,6 @@ class SettingsPage(QWidget):
     # ---------- 通知 ----------
     def _build_dingtalk(self, lay: QVBoxLayout) -> None:
         ding = self.cfg.setdefault("dingtalk", {})
-        self._group(lay, "通知")
         self._creds = {"webhook": str(ding.get("webhook") or ""),
                        "secret": str(ding.get("secret") or "")}
         self._creds_dlg = None
@@ -3111,12 +3241,19 @@ class SettingsPage(QWidget):
             (automation.notify_channels(self.cfg) if core.notify_separate(self.cfg) else []))
         ch = core.notify_channel_choice(core.get_notify_channels(self.cfg))
 
+        # v1.10.50：通知设置折叠成一张卡片；点「通知」才展开下面的具体设置
+        open_now = bool((self.cfg.get("ui") or {}).get("notify_open", False))
+        self.notify_card = _NotifyCard("通知", "notify", "", open_now)
+        self.notify_card.toggled.connect(self._on_notify_toggle)
+        lay.addWidget(self.notify_card)
+        body = self.notify_card.body_lay
+
         # 合并原来的钉钉/Windows 两个开关为一个下拉（支持多选组合）
         self.combo_channels = ThemedCombo(
             list(core.NOTIFY_CHANNEL_CHOICES), ch, 178)
         self.combo_channels.changed.connect(self._save_ding)
         self.chan_row = self._row(
-            lay, "notify", "通知渠道",
+            body, "notify", "通知渠道",
             "日常检查推送到哪里；未开启「分别设置」时自动化也沿用这套渠道",
             self.combo_channels)
 
@@ -3125,7 +3262,7 @@ class SettingsPage(QWidget):
             list(core.AUTO_NOTIFY_MODES), core.auto_notify_mode(self.cfg),
             self._on_auto_mode)
         self.auto_row = self._row(
-            lay, "clock", "额外通知",
+            body, "clock", "额外通知",
             "日常检查结束后自动推送的频率；总览页「发送通知」始终可手动发送",
             self.auto_seg)
         self.auto_row.setToolTip("自动、手动、命令行 --notify 任何一次成功推送都算作「当天已推送」")
@@ -3136,7 +3273,7 @@ class SettingsPage(QWidget):
             "separate" if core.notify_separate(self.cfg) else "unified",
             self._on_separate)
         self.sep_row = self._row(
-            lay, "settings", "通知方式",
+            body, "settings", "通知方式",
             "统一共用一套渠道；分别设置可各配一套渠道与机器人",
             self.separate_seg)
 
@@ -3145,7 +3282,7 @@ class SettingsPage(QWidget):
             list(core.NOTIFY_CHANNEL_CHOICES), auto_ch, 178)
         self.combo_auto_channels.changed.connect(self._save_ding)
         self.auto_chan_row = self._row(
-            lay, "rocket", "自动化通知渠道",
+            body, "rocket", "自动化通知渠道",
             "自动化任务专用渠道；统一配置时沿用上方",
             self.combo_auto_channels)
 
@@ -3165,7 +3302,7 @@ class SettingsPage(QWidget):
         acl.addWidget(self.lbl_auto_creds, 0, Qt.AlignVCenter)
         acl.addWidget(self.btn_auto_creds, 0, Qt.AlignVCenter)
         self.auto_creds_row = self._row(
-            lay, "link", "自动化钉钉机器人",
+            body, "link", "自动化钉钉机器人",
             "自动化任务推送使用的机器人，留空沿用日常", acbox)
 
         # 合并 Webhook / 加签密钥 / 连通性测试到一个「钉钉机器人」按钮
@@ -3182,7 +3319,7 @@ class SettingsPage(QWidget):
         cl.setSpacing(10)
         cl.addWidget(self.lbl_creds, 0, Qt.AlignVCenter)
         cl.addWidget(self.btn_creds, 0, Qt.AlignVCenter)
-        self.creds_row = self._row(lay, "link", "钉钉机器人",
+        self.creds_row = self._row(body, "link", "钉钉机器人",
                                    "日常检查推送使用的机器人（Webhook 与加签）", cbox)
 
         test_btn = QPushButton("发送测试")
@@ -3190,7 +3327,7 @@ class SettingsPage(QWidget):
         test_btn.setCursor(Qt.PointingHandCursor)
         test_btn.setFixedHeight(30)
         test_btn.clicked.connect(self.test_ding_requested.emit)
-        self.test_row = self._row(lay, "rocket", "连通性测试",
+        self.test_row = self._row(body, "rocket", "连通性测试",
                                   "发一条测试消息验证配置", test_btn)
 
         tpl_btn = QPushButton("编辑推送信息")
@@ -3199,7 +3336,7 @@ class SettingsPage(QWidget):
         tpl_btn.setFixedHeight(30)
         tpl_btn.clicked.connect(self.templates_requested.emit)
         self.tpl_row = self._row(
-            lay, "notify", "推送信息模板",
+            body, "notify", "推送信息模板",
             "自定义通知正文，支持 {占位符} 动态清单", tpl_btn)
 
         self._ding_rows = (self.creds_row, self.test_row)
@@ -3281,6 +3418,28 @@ class SettingsPage(QWidget):
             self.lbl_auto_creds.setText("未配置 · 沿用日常机器人")
             self.lbl_auto_creds.setToolTip("留空时自动化钉钉通知沿用日常检查的机器人")
 
+    def _notify_summary_text(self) -> str:
+        """折叠卡片标题下的摘要：渠道 / 是否分别设置 / 机器人是否已配。"""
+        chans = core.get_notify_channels(self.cfg)
+        parts = []
+        if "dingtalk" in chans:
+            parts.append("钉钉")
+        if "windows" in chans:
+            parts.append("系统通知")
+        if not parts:
+            parts.append("未启用")
+        if core.notify_separate(self.cfg):
+            parts.append("分别设置")
+        if self._creds.get("webhook"):
+            parts.append("机器人已配置")
+        elif "dingtalk" in chans:
+            parts.append("机器人未配置")
+        return " · ".join(parts)
+
+    def _on_notify_toggle(self, on: bool) -> None:
+        self.cfg.setdefault("ui", {})["notify_open"] = bool(on)
+        self.config_changed.emit()
+
     def _update_ding_visible(self) -> None:
         chans = core.get_notify_channels(self.cfg)
         ding = "dingtalk" in chans
@@ -3301,6 +3460,8 @@ class SettingsPage(QWidget):
         self.tpl_row.setVisible(bool(chans))
         self._refresh_creds_label()
         self._refresh_auto_creds_label()
+        if hasattr(self, "notify_card"):
+            self.notify_card.set_summary(self._notify_summary_text())
         self.refresh_notify_state()
 
     def _on_auto_mode(self, _key: str) -> None:

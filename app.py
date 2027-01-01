@@ -27,6 +27,7 @@ import core
 import autostart
 import automation
 import history
+import notify_templates
 import queue_engine as qe
 from queue_window import QueueExecWindow
 from queue_page import QueuePage, PowerActionDialog
@@ -353,6 +354,35 @@ class QueueWorker(QThread):
         self.done.emit(summary)
 
 
+class SingleCheckWorker(QThread):
+    """队列任务结束后的单程序日志检查（v1.10.50）。
+
+    只读扫描对应游戏的当天日志，不跑全量检查、不写历史/无错天数；
+    结果经信号回主线程后决定是否发送「程序日常已完成」。
+    """
+
+    checked = Signal(object)
+
+    def __init__(self, cfg: dict, entry: dict, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.entry = dict(entry or {})
+
+    def run(self):
+        info = None
+        try:
+            info = qe.check_item_cycle(self.cfg, self.entry, now=time.time())
+        except Exception as e:
+            info = {"source": "error", "match_ts": 0.0, "rp": 0.0,
+                    "game": "", "detail": str(e),
+                    "item_id": str(self.entry.get("item_id") or "")}
+        info = dict(info or {})
+        info.setdefault("task", str(self.entry.get("name") or ""))
+        info.setdefault("item_id", str(self.entry.get("item_id") or ""))
+        info["checked_ts"] = time.time()
+        self.checked.emit(info)
+
+
 # ---------------------------------------------------------------- 窗口按钮
 
 class WinBtn(QPushButton):
@@ -497,6 +527,7 @@ class MainWindow(QWidget):
         self._auto_notify_sender = AutoNotifySender()
         self._queue_notify_order: dict = {}
         self._queue_notify_total = 0
+        self._queue_result_count = 0
         self._queue_trigger = "manual"
         # v1.10.24 运行中热加入：本轮标签筛选、已在执行列表里的任务 id、定时重估
         self._queue_tag_filter: list = []
@@ -699,7 +730,7 @@ class MainWindow(QWidget):
         self.nav_programs = NavButton("programs", "", "程序库", sub=True)
         self.nav_logs = NavButton("logs", "", "运行日志", sub=True)
         self.nav_queue = NavButton("queue", "clock", "队列执行", sub=True)
-        self.auto_sub_navs = [self.nav_programs, self.nav_logs, self.nav_queue]
+        self.auto_sub_navs = [self.nav_programs, self.nav_queue, self.nav_logs]
         self.auto_sub_holder = QWidget()
         flat(self.auto_sub_holder)
         auto_sub_lay = QVBoxLayout(self.auto_sub_holder)
@@ -1061,7 +1092,7 @@ class MainWindow(QWidget):
             self._bg_timer.start(120)
 
     # ---------- 导航 ----------
-    AUTO_SUB_KEYS = ("programs", "logs", "queue")
+    AUTO_SUB_KEYS = ("programs", "queue", "logs")
     SUB_KEYS = ("fm", "rules", "game_rules") + AUTO_SUB_KEYS
     TITLES = {"home": "总览", "games": "游戏列表", "fm": "文件夹关键词映射",
               "rules": "规则库", "game_rules": "程序检查规则",
@@ -1258,26 +1289,11 @@ class MainWindow(QWidget):
             iid = str(entry.get("item_id") or "")
             idx = int(getattr(self, "_queue_notify_order", {}).get(iid, 0) or 0)
             total = int(getattr(self, "_queue_notify_total", 0) or 0)
-            name = str(entry.get("name") or "未命名任务")
-            if idx and total:
-                step_label = "第 %d/%d 项「%s」" % (idx, total, name)
-            elif idx:
-                step_label = "第 %d 项「%s」" % (idx, name)
-            else:
-                step_label = "「%s」" % name
-            trigger = str(getattr(self, "_queue_trigger", "") or
-                          getattr(self.queue_worker, "trigger", "manual"))
-            detail_txt = detail
-            try:
-                if int(entry.get("attempt") or 0) > 1:
-                    detail_txt = (detail_txt + "；共尝试 %d 次"
-                                  % int(entry.get("attempt") or 0)).strip("；")
-            except (TypeError, ValueError):
-                pass
-            text = automation.render_step_notify_text(
-                self.cfg, "队列执行", _queue_trigger_label(trigger),
-                step_label, name, status, entry.get("elapsed_sec"), detail_txt,
-                index=idx, attempt=entry.get("attempt"))
+            # v1.10.50：已执行计数（当前最终出结果的任务序数，含本条）
+            self._queue_result_count = int(getattr(self, "_queue_result_count", 0) or 0) + 1
+            executed = self._queue_result_count
+            text = automation.render_queue_done_notify_text(
+                self.cfg, entry, executed, total, idx)
             self._auto_notify_ding(text, nf)
         except Exception:
             pass
@@ -1310,6 +1326,66 @@ class MainWindow(QWidget):
             if "windows" in automation.notify_channels(self.cfg, nf):
                 self._notify("队列执行「%s」%s" % (label, _auto_status_label(status)),
                              text)
+        except Exception:
+            pass
+
+    # ---------- 任务结果后的单程序日常检查（v1.10.50） ----------
+    def _queue_task_daily_check(self, entry: dict) -> None:
+        """每个队列任务结果出来后，单独检查对应程序的日常日志（不跑全量检查）。
+
+        只读扫描，不写历史 / 无错天数；命中「程序日常已完成」才发送通知。
+        """
+        try:
+            entry = dict(entry or {})
+            if str(entry.get("detail") or "").startswith("未执行"):
+                return
+            key = (str(entry.get("item_id") or ""), str(entry.get("ended_at") or ""),
+                   str(entry.get("status") or ""))
+            seen = getattr(self, "_queue_daily_check_seen", None)
+            if seen is None:
+                seen = set()
+                self._queue_daily_check_seen = seen
+            if key in seen:
+                return
+            seen.add(key)
+            worker = SingleCheckWorker(self.cfg, entry, parent=self)
+            if not hasattr(self, "_queue_daily_check_workers"):
+                self._queue_daily_check_workers = []
+            self._queue_daily_check_workers.append(worker)
+            worker.checked.connect(self._on_queue_task_daily_checked)
+            worker.finished.connect(
+                lambda w=worker: self._queue_daily_check_workers.remove(w)
+                if w in self._queue_daily_check_workers else None)
+            worker.start()
+        except Exception:
+            pass
+
+    def _on_queue_task_daily_checked(self, info: dict) -> None:
+        """单程序日常检查结果回来：命中完成才发送「程序日常已完成」。"""
+        try:
+            info = info if isinstance(info, dict) else {}
+            task = str(info.get("task") or "")
+            if str(info.get("source") or "") != "log":
+                qe.log.write("任务「%s」日常检查：未找到对应日志检查项目"
+                             % (task or "未命名任务"), "WARN")
+                return
+            done = bool(info.get("done"))
+            if not done:
+                qe.log.write("任务「%s」日常检查：未完成（%s）"
+                             % (task or "未命名任务", str(info.get("detail") or "")),
+                             "WARN")
+                return
+            qe.log.write("任务「%s」日常检查：已完成（命中 %s）"
+                         % (task or "未命名任务",
+                            time.strftime("%H:%M:%S", time.localtime(
+                                float(info.get("match_ts") or time.time())))))
+            nf = automation.notify_cfg(self.cfg)
+            if not nf.get("enabled") or not nf.get("step_enabled", True):
+                return
+            if not automation.notify_timing_allows(nf, "done"):
+                return
+            text = automation.render_program_daily_notify_text(self.cfg, info)
+            self._auto_notify_ding(text, nf)
         except Exception:
             pass
 
@@ -1602,6 +1678,7 @@ class MainWindow(QWidget):
                                     for i, e in enumerate(entries) if e.get("item_id")}
         self._queue_notify_total = len(entries)
         self._queue_trigger = trigger
+        self._queue_result_count = 0
         self.queue_worker = QueueWorker(entries, self._queue_settings(), trigger=trigger)
         self.queue_worker.event.connect(self._on_queue_event)
         self.queue_worker.done.connect(self._on_queue_done)
@@ -1909,6 +1986,8 @@ class MainWindow(QWidget):
         try:
             kind = ev.get("kind")
             if kind == "run_start":
+                # v1.10.50：每个任务结果出来后「已执行/所有程序」进度从 0 重新计
+                self._queue_result_count = 0
                 if self.queue_win is not None:
                     self.queue_win.begin_run(ev.get("entries") or [],
                                              ev.get("run_id") or "",
@@ -1944,6 +2023,8 @@ class MainWindow(QWidget):
                            {"done": "已完成", "failed": "失败", "timeout": "超时"}.get(st, st),
                            e.get("detail") or ""))
                     self._auto_notify_queue_step(e)
+                    # v1.10.50：每个任务结果出来后单独检查对应程序的日常日志
+                    self._queue_task_daily_check(e)
         except Exception:
             pass
 
@@ -3261,12 +3342,11 @@ class MainWindow(QWidget):
         self.toast.show_text("测试消息已发送" if ok else f"发送失败：{info}", ok=ok)
 
     def edit_templates(self) -> None:
-        """设置页「编辑推送信息」：二级窗口改四条通知正文模板。"""
+        """设置页「编辑推送信息」：二级窗口改 8 条通知正文模板（含预览）。"""
         dlg = NotifyTemplateDialog(self, self.cfg)
         if not dlg.exec():
             return
-        for key, text in dlg.values().items():
-            core.set_notify_template(self.cfg, key, text)
+        notify_templates.save_all(self.cfg, dlg.values())
         self._save_cfg()
         self.toast.show_text("推送信息模板已保存")
 

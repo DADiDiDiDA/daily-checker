@@ -535,6 +535,7 @@ GLYPH = {
     "bright": "\uE706",
     "moon": "\uE708",
     "history": "\uE81C",
+    "log": "\uE8A5",
     "palette": "\uE790",
     "funnel": "\uE71C",
     "clock": "\uE823",

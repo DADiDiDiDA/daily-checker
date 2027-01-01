@@ -45,6 +45,9 @@ class AutomationLogPage(QWidget):
         self._query = ""
         self._error_only = False
         self._empty_hint = False
+        # v1.10.50：「清空显示」只隐藏当前已显示内容（不删日志文件）；
+        # 后续新追加的日志仍会继续显示。
+        self._cleared_upto = 0
         self._build_ui()
         self.reload_files()
 
@@ -55,7 +58,7 @@ class AutomationLogPage(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(10)
-        ico = QLabel(GLYPH["history"])
+        ico = QLabel(GLYPH["log"])
         ico.setFont(glyph_font(13))
         ico.setFixedSize(34, 34)
         ico.setAlignment(Qt.AlignCenter)
@@ -97,7 +100,7 @@ class AutomationLogPage(QWidget):
         body.addWidget(left)
 
         # 右：日志内容与过滤
-        right = _SectionCard("日志内容", "history", pad=12)
+        right = _SectionCard("日志内容", "log", pad=12)
         self.file_badge = _Badge("", "accent")
         right.head_row.addWidget(self.file_badge)
         self.lines_badge = _Badge("0 行", "text_dim")
@@ -108,8 +111,9 @@ class AutomationLogPage(QWidget):
         self.ed_search = _line_edit("搜索日志内容（不区分大小写）…")
         self.ed_search.textChanged.connect(self._on_filter)
         filter_row.addWidget(self.ed_search, 1)
-        self.btn_clear = _btn("清除", ghost=True, height=32)
-        self.btn_clear.clicked.connect(self._clear_filter)
+        self.btn_clear = _btn("清空显示", ghost=True, height=32)
+        self.btn_clear.clicked.connect(self._clear_display)
+        self.btn_clear.setToolTip("只清空当前显示，不删除日志文件")
         filter_row.addWidget(self.btn_clear)
         self.sw_error = ToggleSwitch(False)
         self.sw_error.setToolTip("只看包含错误 / 失败 / 超时 / 警告的行")
@@ -201,6 +205,7 @@ class AutomationLogPage(QWidget):
     def _load_file(self, path: str) -> None:
         self._current_file = path
         self._empty_hint = False
+        self._cleared_upto = 0
         self.file_badge.setText(os.path.basename(path) if path else "")
         lines: list[str] = []
         if path and os.path.isfile(path):
@@ -241,7 +246,9 @@ class AutomationLogPage(QWidget):
             self.log_box.clear()
         self._raw_lines.append(text)
         if len(self._raw_lines) > _MAX_LINES:
+            trimmed = len(self._raw_lines) - _MAX_LINES
             self._raw_lines = self._raw_lines[-_MAX_LINES:]
+            self._cleared_upto = max(0, int(self._cleared_upto) - trimmed)
         if self._passes(text):
             sb = self.log_box.verticalScrollBar()
             at_bottom = sb.value() >= sb.maximum() - 24
@@ -259,10 +266,12 @@ class AutomationLogPage(QWidget):
         return True
 
     def _visible_count(self) -> int:
-        return sum(1 for ln in self._raw_lines if self._passes(ln))
+        start = min(int(self._cleared_upto), len(self._raw_lines))
+        return sum(1 for ln in self._raw_lines[start:] if self._passes(ln))
 
     def _redraw(self) -> None:
-        visible = [ln for ln in self._raw_lines if self._passes(ln)]
+        start = min(int(self._cleared_upto), len(self._raw_lines))
+        visible = [ln for ln in self._raw_lines[start:] if self._passes(ln)]
         self.log_box.setPlainText("\n".join(visible))
         self.lines_badge.setText("%d / %d 行" % (len(visible), len(self._raw_lines)))
         sb = self.log_box.verticalScrollBar()
@@ -272,13 +281,9 @@ class AutomationLogPage(QWidget):
         self._query = self.ed_search.text().strip().lower()
         self._redraw()
 
-    def _clear_filter(self) -> None:
-        self.ed_search.blockSignals(True)
-        self.ed_search.setText("")
-        self.ed_search.blockSignals(False)
-        self.sw_error.setChecked(False)
-        self._query = ""
-        self._error_only = False
+    def _clear_display(self) -> None:
+        """只清空当前显示（不删日志文件、不改筛选条件）；新日志仍继续追加。"""
+        self._cleared_upto = len(self._raw_lines)
         self._redraw()
 
     def _on_error_toggle(self, on: bool) -> None:
