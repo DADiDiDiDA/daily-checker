@@ -750,6 +750,11 @@ class MainWindow(QWidget):
         self._build_ui()
         self._apply_theme()
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_system_scheme)
+        # 启动防闪烁（v1.10.58）：在窗口可见之前就预建原生窗口（winId）、
+        # 应用圆角 / DWM 亚克力属性并渲染背景快照——show() 的第一帧直接是
+        # 终态，不再出现「纯色底 → 切属性 → 再画背景」的多重闪变
+        self._update_background()
+        self._bg_ready = True
 
         self.toast = Toast(self)
         self._init_tray()
@@ -1125,7 +1130,11 @@ class MainWindow(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        QTimer.singleShot(30, self._update_background)
+        # 启动防闪烁：__init__ 里已经预建 winId、DWM 亚克力属性与背景快照
+        # （_bg_ready=True），首帧就是终态，不再推迟 30ms 二次修改窗口属性
+        # —— 旧序列（纯色首帧 → 切亚克力 → 再画背景）肉眼可见地闪两三下。
+        if not getattr(self, "_bg_ready", False):
+            QTimer.singleShot(30, self._update_background)
 
     def paintEvent(self, e):
         p = THEME.p
@@ -3452,6 +3461,35 @@ class MainWindow(QWidget):
             if fn is not None:
                 try:
                     fn()
+                except Exception:
+                    pass
+        self._daily_log_cleanup_tick()
+
+    def _daily_log_cleanup_tick(self) -> None:
+        """每日自动清理（v1.10.58）：总开关开启时每天 0 点后第一次心跳执行一次。
+
+        挂在每分钟心跳上（与跨天刷新同一触发源）；结果落盘 config，
+        删除了文件才写自动化日志并刷新运行日志页。异常全部吞掉。
+        """
+        try:
+            r = automation.maybe_daily_log_cleanup(self.cfg)
+        except Exception:
+            return
+        if not r:
+            return
+        try:
+            core.save_config(self.cfg)
+        except Exception:
+            pass
+        if r.get("count"):
+            names = "、".join(os.path.basename(d.rstrip("\\/")) for d in r["dirs"]) or "-"
+            automation.log.write("每日自动清理：删除 %d 个旧文件（%s）"
+                                 % (r["count"], names))
+            for err in r["errors"][:3]:
+                automation.log.write("每日自动清理失败：%s" % err, "WARN")
+            if hasattr(self, "page_logs"):
+                try:
+                    self.page_logs.reload_files()
                 except Exception:
                     pass
 

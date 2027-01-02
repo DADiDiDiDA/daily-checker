@@ -168,13 +168,16 @@ class GameListView(QWidget):
         self.sort_combo = ThemedCombo([(k, t) for k, t in core.SORT_MODES_BASIC],
                                       core.get_sort_mode(self.cfg), 116)
         self.sort_combo.changed.connect(self._on_sort_changed)
-        self.sort_combo.setToolTip("常规排序：默认顺序 / 按名称 / 无错天数 / 日志大小")
+        self.sort_combo.setToolTip("常规排序（主）：默认顺序 / 按名称 / 无错天数 / 日志大小")
+        tools.addWidget(_label("排序", 11, "text_muted"))
         tools.addWidget(self.sort_combo)
         self.special_combo = ThemedCombo([(k, t) for k, t in core.SORT_MODES_SPECIAL],
                                          core.get_sort_special(self.cfg), 108)
         self.special_combo.changed.connect(self._on_sort_changed)
         self.special_combo.setToolTip(
-            "特殊排序：启用时覆盖常规排序；「手动拖拽」下可按住行拖动调整顺序")
+            "特殊排序（优先于常规排序，选「不启用」时按常规排序）："
+            "「手动拖拽」下可按住行拖动调整顺序")
+        tools.addWidget(_label("覆盖", 11, "text_muted"))
         tools.addWidget(self.special_combo)
         self.search = SearchBox("搜索游戏…")
         self.search.setMinimumWidth(140)
@@ -376,6 +379,11 @@ class GameListView(QWidget):
         }
         for k, chip in self.chips.items():
             chip.set_count(counts.get(k, 0))
+        # 筛选胶囊去重：全部与正常数量一致时（整页无异常）两个「21」并列没有
+        # 信息量，收起「正常」，由「全部」承担同一集合
+        self.chips["ok"].setVisible(counts["ok"] != counts["all"])
+        if not self.chips["ok"].isVisible() and self.filter == "ok":
+            self.set_filter("all")
 
     def _on_search(self, text: str) -> None:
         self.keyword = text.strip().lower()
@@ -553,12 +561,12 @@ class RuleRow(QWidget):
         default_btn.clicked.connect(
             lambda: self.default_requested.emit(self.rule["id"]))
         head.addWidget(default_btn)
-        for text, sig, tip in (
-                ("编辑", self.edit_requested, "改这条规则，引用它的游戏全部跟着变"),
-                ("复制", self.duplicate_requested, "复制一份再改，做成某款游戏专用"),
-                ("删除", self.delete_requested, "还有游戏在引用时会拒绝删除")):
+        for text, sig, tip, style in (
+                ("编辑", self.edit_requested, "改这条规则，引用它的游戏全部跟着变", "ghost"),
+                ("复制", self.duplicate_requested, "复制一份再改，做成某款游戏专用", "ghost"),
+                ("删除", self.delete_requested, "还有游戏在引用时会拒绝删除", "danger")):
             b = QPushButton(text)
-            b.setObjectName("ghost")
+            b.setObjectName(style)
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedHeight(26)
             b.setToolTip(tip)
@@ -648,7 +656,8 @@ class GameRuleRow(QWidget):
             "总开关在页顶部）")
         self.thr_on.toggled.connect(self._on_thr_enabled)
         l1.addWidget(self.thr_on)
-        self.thr_lbl = _label("日志阈值 ⓘ", 10, "text_muted")
+        # 行内阈值标签明确是「覆盖默认阈值」的语义
+        self.thr_lbl = _label("覆盖阈值 ⓘ", 10, "text_muted")
         self.thr_lbl.setToolTip(
             f"自动化程序 debug 日志文件夹顶层 .log 合计超过该值标记为「存疑」；\n"
             f"默认 {self._default_mb}MB，调成默认值就回到跟随默认")
@@ -672,7 +681,7 @@ class GameRuleRow(QWidget):
         # 内置程序也能移除（v1.7.16）：找不到的程序留着只会每轮报未完成，
         # 移除后记在 removed_games 里，页顶「恢复已移除」可以随时加回来。
         b = QPushButton("移除")
-        b.setObjectName("ghost")
+        b.setObjectName("danger")
         b.setCursor(Qt.PointingHandCursor)
         b.setFixedHeight(28)
         if self.missing:
@@ -684,7 +693,13 @@ class GameRuleRow(QWidget):
         l1.addWidget(b)
         col.addLayout(l1)
 
-        self.rule_lbl = _label("", 10, "text_muted", wrap=True)
+        # 匹配说明：单行省略 + 完整 tooltip（wrap 版会把最小宽度顶宽整行）
+        self.rule_lbl = ElideLabel("")
+        frl = QFont("Microsoft YaHei UI")
+        frl.setPixelSize(10)
+        self.rule_lbl.setFont(frl)
+        self.rule_lbl.setProperty("_fg_key", "text_muted")
+        tint(self.rule_lbl, THEME.p.text_muted)
         info_row = QHBoxLayout()
         info_row.setContentsMargins(self.NAME_W + 8, 0, 0, 0)
         info_row.setSpacing(8)
@@ -703,9 +718,10 @@ class GameRuleRow(QWidget):
 
     def _update_text(self) -> None:
         r = core.rule_of(self.cfg, self.game.name)
-        self.rule_lbl.setText("匹配规则：" + core.rule_text(
-            self.cfg, self.game, r, with_folder=False))
-        self.rule_lbl.setToolTip(f"自动化程序目录：{self.game.folder}\n"
+        info_text = core.rule_text(self.cfg, self.game, r, with_folder=False)
+        self.rule_lbl.setText(info_text)
+        self.rule_lbl.setToolTip(f"匹配规则：{info_text}\n"
+                                 f"自动化程序目录：{self.game.folder}\n"
                                  + core.rule_text(self.cfg, self.game, r))
 
     def _on_change(self, rid: str) -> None:
@@ -791,12 +807,11 @@ class RulesView(QWidget):
         card.lay.setContentsMargins(12, 6, 12, 12)   # 顶边距 8：页面统一顶距（14 偏空、4 贴顶）
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.title = _label("规则库", 15, "text", bold=True)
-        head.addWidget(self.title)
+        # 页面大标题已是「规则库」，首卡不再重复同名标题；计数与主按钮保留在卡头
         self.count = _label("", 11, "text_muted")
         head.addWidget(self.count)
         head.addStretch(1)
-        new_rule_btn = QPushButton("新建规则…")
+        new_rule_btn = QPushButton("新建规则")
         new_rule_btn.setObjectName("primary")
         new_rule_btn.setCursor(Qt.PointingHandCursor)
         new_rule_btn.setFixedHeight(30)
@@ -859,16 +874,29 @@ class GameRulesView(QWidget):
         body = scroll.lay
         outer.addWidget(scroll)
 
+        # ---------- 标题卡：标题（不与页面大标题同名）+ 描述 + 添加游戏 ----------
         card = Card(padding=12)
         card.lay.setContentsMargins(12, 6, 12, 12)   # 顶边距 8：页面统一顶距（同规则库页）
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.title = _label("程序检查规则", 15, "text", bold=True)
+        self.title = _label("规则绑定", 15, "text", bold=True)
+        self.title.setToolTip(
+            "规则用法\n\n"
+            "· 每行是一款游戏和它引用的规则；改下拉即时换规则，并只重新检查这一款\n"
+            "· 没在下拉里选过规则的「未设定」游戏排最前，先用规则库里标的默认规则；"
+            "选一条规则（选默认规则也算）后就固定用它\n"
+            "· 扫描目录里新出现的自动化程序会自动加进这个清单（只新增，不删除）；"
+            "程序目录已找不到的会标红「程序不存在」，下一轮检查时按设置里的"
+            "「程序不存在时自动移除」处理（开=直接移除，关=只标红不动清单）\n"
+            "· 手动移除的程序可以用右上角「恢复已移除」加回来\n"
+            "· 下方工具行可以改行排序，默认把「未配置」的游戏排最前\n"
+            "· 「启用日志阈值检查」控制是否按日志体积判定「存疑」；超过阈值的"
+            "自动化程序日志会列入关注列表，每行可以单独改自己的上限")
         head.addWidget(self.title)
         self.count = _label("", 11, "text_muted")
         head.addWidget(self.count)
         head.addStretch(1)
-        add_game_btn = QPushButton("添加游戏…")
+        add_game_btn = QPushButton("添加游戏")
         add_game_btn.setObjectName("soft")
         add_game_btn.setCursor(Qt.PointingHandCursor)
         add_game_btn.setFixedHeight(30)
@@ -883,32 +911,17 @@ class GameRulesView(QWidget):
         self.restore_btn.clicked.connect(self.restore_removed_requested.emit)
         head.addWidget(self.restore_btn)
         card.lay.addLayout(head)
-        # 顶部说明只留一句核心用法；完整机制说明（自动新增/移除、恢复、排序）
-        # 移到标题 tooltip，不再占一整块版面：旧版一大段 11px 灰字
-        # 是「左下角白区大、字体密」的主因。
-        self.title.setToolTip(
-            "规则用法\n\n"
-            "· 每行是一款游戏和它引用的规则；改下拉即时换规则，并只重新检查这一款\n"
-            "· 没在下拉里选过规则的「未设定」游戏排最前，先用规则库里标的默认规则；"
-            "选一条规则（选默认规则也算）后就固定用它\n"
-            "· 扫描目录里新出现的自动化程序会自动加进这个清单（只新增，不删除）；"
-            "程序目录已找不到的会标红「程序不存在」，下一轮检查时按设置里的"
-            "「程序不存在时自动移除」处理（开=直接移除，关=只标红不动清单）\n"
-            "· 手动移除的程序可以用右上角「恢复已移除」加回来\n"
-            "· 上方可以改行排序，默认把「未配置」的游戏排最前\n"
-            "· 下方开关控制日志阈值检查是否启用；超过阈值的自动化程序日志会列入"
-            "关注列表，每行可以单独改自己的上限")
+        # 顶部说明只留一句核心用法；完整机制说明在标题 tooltip
         card.lay.addWidget(_label(
             "每行是一款游戏和它引用的规则；改下拉即时换规则并重查这一款，"
             "移除的程序可用右上角「恢复已移除」加回。",
             11, "text_muted", wrap=True))
+        body.addWidget(card)
 
-        # 排序 + 日志阈值总开关 + 默认阈值合为一行：原来两条各自靠右，
-        # 左侧留大片空白，是卡片「左下角白区多」的另一半原因
-        sort_bar = QWidget()
-        flat(sort_bar)
-        sl = QHBoxLayout(sort_bar)
-        sl.setContentsMargins(0, 10, 0, 0)
+        # ---------- 独立工具行：排序组 + 日志阈值组 ----------
+        tool_card = Card(padding=12)
+        tool_card.lay.setContentsMargins(12, 6, 12, 12)
+        sl = QHBoxLayout()
         sl.setSpacing(8)
         lbl_sort = _label("排序 ⓘ", 11, "text_muted")
         lbl_sort.setToolTip(
@@ -920,7 +933,6 @@ class GameRulesView(QWidget):
         self.sort_combo.setToolTip(
             "常见排序和游戏列表一致；无错天数 / 日志大小 / 未完成优先要用上一轮检查结果")
         sl.addWidget(self.sort_combo)
-        sl.addSpacing(10)
         self.unbound_toggle = ToggleSwitch(core.game_rules_unbound_first(self.cfg))
         self.unbound_toggle.setToolTip(
             "开启时没在下拉里选过规则的「未设定」游戏整体排最前；"
@@ -932,7 +944,7 @@ class GameRulesView(QWidget):
             "开启时没在下拉里选过规则的「未设定」游戏整体排最前；"
             "关闭后完全按左侧的排序方式排")
         sl.addWidget(lbl_unbound)
-        sl.addStretch(1)   # 分隔左右两组控件，右侧不再挤
+        sl.addStretch(1)   # 分隔左右两组控件
         self.log_thr_toggle = ToggleSwitch(core.log_threshold_check_enabled(self.cfg))
         self.log_thr_toggle.setToolTip(
             "开启时超过阈值的自动化程序日志会列入关注列表；"
@@ -955,9 +967,8 @@ class GameRulesView(QWidget):
         self.thr_spin.valueChanged.connect(self._save_check_opts)
         self.thr_spin.setToolTip("调成默认值后，各游戏行会回到「跟随默认」")
         sl.addWidget(self.thr_spin)
-        card.lay.addWidget(sort_bar)
-
-        body.addWidget(card)
+        tool_card.lay.addLayout(sl)
+        body.addWidget(tool_card)
 
         holder = QWidget()
         self.rows_lay = QVBoxLayout(holder)
@@ -1085,31 +1096,43 @@ class FolderMapView(QWidget):
         body = scroll.lay
         outer.addWidget(scroll)
 
-        btn = QPushButton("管理…")
+        btn = QPushButton("管理")
         btn.setObjectName("ghost")
         btn.setCursor(Qt.PointingHandCursor)
-        btn.setFixedHeight(30)
+        btn.setFixedHeight(28)
         btn.setToolTip("编辑 / 删除任意一条映射（含内置 20 条），也能一键恢复内置")
         btn.clicked.connect(self.folder_map_manage_requested.emit)
-        self.row = SettingRow("folder", "文件夹关键词映射", "", btn)
-        body.addWidget(self.row)
+        # 首卡与页面大标题同名（「文件夹关键词映射」），按规范删除；
+        # 「管理」入口上移到「映射 · N 条」标题行右侧
+        map_head = QWidget()
+        flat(map_head)
+        mh = QHBoxLayout(map_head)
+        mh.setContentsMargins(4, 6, 4, 0)
+        mh.setSpacing(8)
+        self.map_title = _label("", 13, "text", bold=True)
+        mh.addWidget(self.map_title)
+        mh.addStretch(1)
+        mh.addWidget(btn)
+        body.addWidget(map_head)
 
         # 日志文件夹判定：只在程序根目录下这几个文件夹里查关键字 / 目标文件
         lf_box = QWidget()
         flat(lf_box)
         lfl = QVBoxLayout(lf_box)
-        # 与卡片标题文字左对齐（图标 26px + 间距 13px 之后）
-        lfl.setContentsMargins(39, 0, 0, 0)
+        # 与卡片标题文字左对齐（SettingRow：边距 17 + 图标 26 + 间距 14 → 内容列 57，
+        # 相对内容区再缩进 57-17=40）
+        lfl.setContentsMargins(40, 0, 0, 0)
         lfl.setSpacing(8)
         lf_line = QHBoxLayout()
         lf_line.setSpacing(10)
         self.lf_toggle = ToggleSwitch(core.log_folder_check_enabled(cfg))
         self.lf_toggle.toggled.connect(self._save_log_folders)
+        lf_line.addWidget(self.lf_toggle)
+        lf_line.addWidget(_label("文件夹名", 11, "text_muted"))
         self.lf_edit = QLineEdit("，".join(core.get_log_folders(cfg)))
-        self.lf_edit.setPlaceholderText("logs，log，debug，.log")
+        self.lf_edit.setPlaceholderText("logs，log，debug，.log（逗号分隔）")
         self.lf_edit.setMinimumHeight(30)
         self.lf_edit.editingFinished.connect(self._save_log_folders)
-        lf_line.addWidget(self.lf_toggle)
         lf_line.addWidget(self.lf_edit, 1)
         lfl.addLayout(lf_line)
         lfl.addWidget(_label(
@@ -1122,43 +1145,50 @@ class FolderMapView(QWidget):
             None, lf_box)
         body.addWidget(self.lf_row)
 
-        # 旧日志清理（v1.10.48）：总开关 + 立即清理按钮；勾选哪些程序在程序库编辑对话框
+        # 旧日志清理（v1.10.48）：开关单独一行；「立即清理」为危险 tonal（红），
+        # 「选择范围」为次级操作，两者同组
         import automation as _auto
         lc_box = QWidget()
         flat(lc_box)
         lcl = QVBoxLayout(lc_box)
-        lcl.setContentsMargins(39, 0, 0, 0)
+        lcl.setContentsMargins(40, 0, 0, 0)
         lcl.setSpacing(8)
         lc_line = QHBoxLayout()
         lc_line.setSpacing(10)
         self.lc_toggle = ToggleSwitch(_auto.log_cleanup_enabled(cfg))
         self.lc_toggle.setFixedSize(34, 19)
-        self.lc_toggle.setToolTip("开启后每次检查与队列执行前，自动删除勾选程序的非当日日志")
+        self.lc_toggle.setToolTip(
+            "开启后：每次检查与队列执行前，以及每天首次运行时，"
+            "自动删除勾选程序的非当日日志与产物")
         self.lc_toggle.toggled.connect(self._save_log_cleanup)
+        lc_line.addWidget(self.lc_toggle)
+        lc_line.addStretch(1)
+        lcl.addLayout(lc_line)
+        lc_btn_line = QHBoxLayout()
+        lc_btn_line.setSpacing(8)
         self.lc_btn = QPushButton("立即清理")
-        self.lc_btn.setObjectName("soft")
+        self.lc_btn.setObjectName("danger")
         self.lc_btn.setCursor(Qt.PointingHandCursor)
         self.lc_btn.setFixedHeight(30)
+        self.lc_btn.setToolTip("按当前勾选范围立即清理一次非当日日志")
         self.lc_btn.clicked.connect(self._run_log_cleanup)
         self.lc_scope_btn = QPushButton("选择范围")
-        self.lc_scope_btn.setObjectName("soft")
+        self.lc_scope_btn.setObjectName("ghost")
         self.lc_scope_btn.setCursor(Qt.PointingHandCursor)
         self.lc_scope_btn.setFixedHeight(30)
         self.lc_scope_btn.setToolTip(
             "勾选哪些程序参与清理（全选 / 全不选），保存后同样生效于自动清理")
         self.lc_scope_btn.clicked.connect(self._pick_log_cleanup_scope)
-        lc_line.addWidget(self.lc_toggle)
-        lc_line.addWidget(self.lc_btn)
-        lc_line.addWidget(self.lc_scope_btn)
-        lc_line.addStretch(1)
-        lcl.addLayout(lc_line)
+        lc_btn_line.addWidget(self.lc_btn)
+        lc_btn_line.addWidget(self.lc_scope_btn)
+        lc_btn_line.addStretch(1)
+        lcl.addLayout(lc_btn_line)
         self.lc_result = _label("", 11, "text_muted", wrap=True)
         lcl.addWidget(self.lc_result)
         lcl.addWidget(_label(
-            "删除勾选程序目录下 logs / log / debug 文件夹顶层的非当日 "
-            ".log、onerror* / cap* 文件（不进子文件夹，今天的日志保留）；"
-            "点「选择范围」勾选参与清理的程序，也可在「自动化 → 程序库」"
-            "编辑对话框里逐个勾选。",
+            "删除勾选程序目录下 logs / log / debug 顶层的非当日 .log、"
+            "onerror* / cap* 文件；onerror* / cap* 文件夹（报错转储 / 截图）"
+            "递归清理并移除空目录（今天的产物保留）；开关开启时每天也会自动清理一次。",
             11, "text_muted", wrap=True))
         self.lc_row = SettingRow(
             "delete", "旧日志清理",
@@ -1187,18 +1217,23 @@ class FolderMapView(QWidget):
             if w is not None:
                 w.hide()
                 w.deleteLater()
+        # 三列等宽：映射胶囊统一列宽对齐（短项不挤、长项省略）
+        for c in range(3):
+            grid.setColumnStretch(c, 1)
         for i, text in enumerate(items):
             b = QPushButton(text)
             b.setObjectName("soft")
             b.setCursor(Qt.PointingHandCursor)
             b.setMinimumHeight(28)
-            b.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.setToolTip(f"{text}\n点击编辑或删除该映射（含内置）")
             b.setStyleSheet(
                 f"QPushButton{{text-align:left;padding:4px 10px;border-radius:8px;"
                 f"background:{rgba(THEME.p.text, 0.055)};color:{THEME.p.text};font-size:11px;}}"
-                f"QPushButton:hover{{background:{rgba(THEME.p.text, 0.1)};}}")
+                f"QPushButton:hover{{background:{rgba(THEME.p.text, 0.12)};"
+                f"color:{THEME.p.accent};font-weight:600;}}")
             b.clicked.connect(lambda _=False: self.folder_map_manage_requested.emit())
-            grid.addWidget(b, i // 3, i % 3, Qt.AlignLeft)
+            grid.addWidget(b, i // 3, i % 3)
 
     def _save_log_folders(self, *_):
         self._commit_log_folders()
@@ -1273,11 +1308,10 @@ class FolderMapView(QWidget):
         self.lf_edit.setEnabled(self.lf_toggle.isChecked())
         effective = core.get_folder_map(self.cfg)
 
-        self.row.set_desc(
-            f"程序文件夹名里「包含」关键词即算映射成功 · "
-            f"共 {len(effective)} 条，点击任意一条可修改或删除（含内置）")
-
         self.map_title.setText(f"映射 · {len(effective)} 条")
+        self.map_title.setToolTip(
+            "程序文件夹名里「包含」关键词即算映射成功；"
+            "点击下方任意一条映射可修改或删除（含内置 20 条）")
         self._fill(self.map_grid, [f"{k} → {v}" for k, v in effective.items()])
 
 
@@ -1317,8 +1351,20 @@ class HistorySpark(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._runs: list = []
+        self._bars: list = []          # (x0, x1, tooltip) 逐柱悬停提示
         self.setMinimumHeight(46)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
+
+    def mouseMoveEvent(self, e) -> None:
+        x = e.position().x()
+        tip = ""
+        for x0, x1, t in self._bars:
+            if x0 <= x <= x1:
+                tip = t
+                break
+        self.setToolTip(tip or "每次检查一根柱：高度 ∝ 用时，绿=正常、黄=存疑、红=异常/未完成")
+        super().mouseMoveEvent(e)
 
     def set_runs(self, runs) -> None:
         # runs 为新→旧；只保留最近 30 次，绘制时反转成旧→左、新→右
@@ -1358,9 +1404,11 @@ class HistorySpark(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), Qt.transparent)
         runs = self._runs
+        self._bars = []
         if not runs:
             p.setPen(QPen(THEME.p.text_muted, 1))
             p.drawText(self.rect(), Qt.AlignCenter, "还没有趋势数据")
+            self.setToolTip("每次检查一根柱：高度 ∝ 用时，绿=正常、黄=存疑、红=异常/未完成")
             p.end()
             return
         elts = []
@@ -1399,7 +1447,9 @@ class HistorySpark(QWidget):
             infos.append("%s · %s · 用时 %s" % (
                 str(r.get("time") or "")[5:16], st,
                 history.fmt_elapsed(r.get("elapsed"))))
-        self.setToolTip("最近 %d 次检查（旧→左、新→右）\n%s" % (n, "\n".join(infos)))
+            self._bars.append((x, x + bw, infos[-1]))
+        self.setToolTip("每次检查一根柱：高度 ∝ 用时，绿=正常、黄=存疑、红=异常/未完成\n"
+                        "最近 %d 次（旧→左、新→右）\n%s" % (n, "\n".join(infos)))
         p.end()
 
 
@@ -1500,6 +1550,8 @@ class DashboardView(QWidget):
         # ---------- 最近检查历史（v1.10.5） ----------
         # 实时扫描结果仍按原逻辑刷新；这里另存一份可回看的历史摘要，
         # 让「刚打开 / 还没点开始检查」时也有上一轮结果可看。
+        # 最近检查历史（v1.10.5）：标题居左，操作按钮（导出记录 / 本次报告 /
+        # 展开更多）同组右上对齐
         self.history_card = Card(padding=10)
         hl = QVBoxLayout()
         hl.setSpacing(6)
@@ -1508,6 +1560,7 @@ class DashboardView(QWidget):
         hhead.addWidget(_label("最近检查历史", 13, "text", bold=True))
         self.history_count = _label("", 10, "text_muted")
         hhead.addWidget(self.history_count)
+        hhead.addStretch(1)
         self.history_export = QPushButton("导出记录")
         self.history_export.setObjectName("ghost")
         self.history_export.setCursor(Qt.PointingHandCursor)
@@ -1523,7 +1576,6 @@ class DashboardView(QWidget):
         self.history_report.setToolTip("把最近一次检查的结果（未完成 / 存疑 / 目录异常明细）导出为 Markdown 或 CSV")
         self.history_report.clicked.connect(self.report_requested.emit)
         hhead.addWidget(self.history_report)
-        hhead.addStretch(1)
         self.history_more = QPushButton("展开更多")
         self.history_more.setObjectName("ghost")
         self.history_more.setCursor(Qt.PointingHandCursor)
@@ -1551,6 +1603,13 @@ class DashboardView(QWidget):
         self.summary_title = _label("关注列表", 13, "text", bold=True)
         head.addWidget(self.summary_title)
         head.addStretch(1)
+        # 「查看全部」收进标题行右侧作次级入口，替代底部通栏按钮
+        self.summary_all = QPushButton("在游戏列表查看全部 →")
+        self.summary_all.setObjectName("ghost")
+        self.summary_all.setCursor(Qt.PointingHandCursor)
+        self.summary_all.setFixedHeight(26)
+        self.summary_all.clicked.connect(self.goto_games.emit)
+        head.addWidget(self.summary_all)
         self.summary_sort = ThemedCombo(core.SUMMARY_SORTS,
                                         core.DEFAULT_SUMMARY_SORT, 132)
         self.summary_sort.setToolTip(
@@ -1561,12 +1620,6 @@ class DashboardView(QWidget):
         self.summary_lay = QGridLayout()
         self.summary_lay.setSpacing(6)
         sl.addLayout(self.summary_lay)
-        self.summary_all = QPushButton("在游戏列表查看全部 →")
-        self.summary_all.setObjectName("ghost")
-        self.summary_all.setCursor(Qt.PointingHandCursor)
-        self.summary_all.setFixedHeight(28)
-        self.summary_all.clicked.connect(self.goto_games.emit)
-        sl.addWidget(self.summary_all)
         self.summary_card.lay.addLayout(sl)
         lay.addWidget(self.summary_card, 1)
 
@@ -1741,6 +1794,10 @@ class DashboardView(QWidget):
         failed = sum(1 for i in visible
                      if core.effective_failed(self._cfg, i))
         susp = sum(1 for i in visible if self._suspect_of(i))
+        # 0 值统计块回归中性灰，不用红/橙警示底——警示色只留给真正有事的数字
+        self.tile_error.color_key = "danger" if err else "text_dim"
+        self.tile_failed.color_key = "warning" if failed else "text_dim"
+        self.tile_susp.color_key = "warning" if susp else "text_dim"
         self.tile_error.set_values(str(err))
         self.tile_failed.set_values(str(failed))
         self.tile_susp.set_values(str(susp))
@@ -1753,8 +1810,10 @@ class DashboardView(QWidget):
                 self.title.setText(f"{err + failed + susp} 个游戏需要关注")
                 self.subtitle.setText("异常、未完成与存疑的游戏会汇总推送（通知方式见设置）")
             else:
+                # 状态去重：标题已说「一切正常」，统计块也是三个 0，
+                # 副标题不再重复「全部完成」，只给规模信息
                 self.title.setText("一切正常")
-                self.subtitle.setText(f"共检查 {len(self._items)} 个游戏，全部完成")
+                self.subtitle.setText(f"共检查 {len(self._items)} 个游戏")
         self._rebuild_summary()
 
     def _rebuild_summary(self) -> None:
@@ -1787,10 +1846,14 @@ class DashboardView(QWidget):
         if not attn:
             txt = "暂无需要关注的游戏" if any(i.scanned for i in self._items) \
                 else "还没有检查结果，点「开始检查」跑一轮"
+            # 空状态压缩高度：不留整页高的空卡片，一行说明即可
+            self.summary_card.setMaximumHeight(88)
             empty = _label(txt, 12, "text_muted")
+            empty.setAlignment(Qt.AlignCenter)
             self.summary_lay.addWidget(empty, 0, 0, 1, 2)
             self._summary_tail(1)
             return
+        self.summary_card.setMaximumHeight(16777215)
 
         # 统一的不透明底色：由卡片表面色与文字色按固定比例混合，所有行一模一样
         base, fg = p.surface(), QColor(p.text)
@@ -2124,7 +2187,7 @@ class RuleDialog(ThemedDialog):
         self.folder_edit.setToolTip(
             "相对路径按「这款游戏的自动化程序根目录」展开，程序换盘/换目录不用改规则；\n"
             "填绝对路径则所有引用这条规则的玩法都去同一个目录找，多条用 ; 分隔。")
-        pick = QPushButton("浏览…")
+        pick = QPushButton("浏览")
         pick.setObjectName("ghost")
         pick.setCursor(Qt.PointingHandCursor)
         pick.setFixedHeight(28)
@@ -2277,7 +2340,7 @@ class AddGameDialog(ThemedDialog):
 
         self.folder_edit = _edit(r"自动化程序目录，如 D:\Automate\XXX",
                                 editing.get("folder", ""))
-        browse = QPushButton("浏览…")
+        browse = QPushButton("浏览")
         browse.setObjectName("soft")
         browse.setCursor(Qt.PointingHandCursor)
         browse.setFixedHeight(32)
@@ -2555,7 +2618,7 @@ class ScanDirDialog(ThemedDialog):
 
         add_line = QHBoxLayout()
         add_line.setSpacing(8)
-        add_dir = QPushButton("添加目录…")
+        add_dir = QPushButton("添加目录")
         add_dir.setObjectName("soft")
         add_dir.setCursor(Qt.PointingHandCursor)
         add_dir.setFixedHeight(32)
@@ -2582,7 +2645,7 @@ class ScanDirDialog(ThemedDialog):
         self._excl_scroll = self._list_scroll(self.excl_lay, 2)
         self.body.addWidget(self._excl_scroll)
 
-        add_excl = QPushButton("排除一个子目录…")
+        add_excl = QPushButton("排除一个子目录")
         add_excl.setObjectName("soft")
         add_excl.setCursor(Qt.PointingHandCursor)
         add_excl.setFixedHeight(32)
@@ -3138,10 +3201,16 @@ class _NotifyCard(Card):
         self.body = QWidget()
         self.body_lay = QVBoxLayout(self.body)
         self.body_lay.setContentsMargins(0, 0, 0, 0)
+        # 与普通设置行列表同间距（_scroll_page spacing=7），展开后行高一致
         self.body_lay.setSpacing(7)
         self.lay.addWidget(self.header)
         self.lay.addWidget(self.body)
         self.set_open(self._open)
+
+    def paintEvent(self, e) -> None:
+        # 外壳不再画第二层底板：内部 SettingRow 自带同款卡片底，
+        # 折叠卡展开行与普通行同高、同对齐（旧版双层嵌套多一圈描边）
+        return
 
     def set_summary(self, text: str) -> None:
         self.header.set_desc(text)
@@ -3423,7 +3492,7 @@ class SettingsPage(QWidget):
             "自动化任务专用渠道；统一配置时沿用上方",
             self.combo_auto_channels)
 
-        self.btn_auto_creds = QPushButton("配置…")
+        self.btn_auto_creds = QPushButton("配置")
         self.btn_auto_creds.setObjectName("soft")
         self.btn_auto_creds.setCursor(Qt.PointingHandCursor)
         self.btn_auto_creds.setFixedHeight(30)
@@ -3443,7 +3512,7 @@ class SettingsPage(QWidget):
             "自动化任务推送使用的机器人，留空沿用日常", acbox)
 
         # 合并 Webhook / 加签密钥 / 连通性测试到一个「钉钉机器人」按钮
-        self.btn_creds = QPushButton("配置…")
+        self.btn_creds = QPushButton("配置")
         self.btn_creds.setObjectName("soft")
         self.btn_creds.setCursor(Qt.PointingHandCursor)
         self.btn_creds.setFixedHeight(30)
@@ -3707,7 +3776,7 @@ class SettingsPage(QWidget):
 
         # 「启用日志阈值检查」与「默认日志阈值」已搬到「判定规则 · 程序检查规则」页，
         # 和每行自己的阈值放在一起；设置页不再重复。
-        scan_btn = self._small_btn("管理…", self.scan_dir_manage_requested.emit)
+        scan_btn = self._small_btn("管理", self.scan_dir_manage_requested.emit)
         self.scan_row = self._row(lay, "folder", "扫描目录",
                                   self._scan_desc(), scan_btn)
         self.scan_row.setToolTip("可以加多个根目录（比如别的盘），也可以排除其中的子目录")
@@ -3723,7 +3792,7 @@ class SettingsPage(QWidget):
             self.miss_toggle)
 
         excluded = core.get_excluded(self.cfg)
-        excl_btn = self._small_btn("管理…", self.exclude_manage_requested.emit)
+        excl_btn = self._small_btn("管理", self.exclude_manage_requested.emit)
         self.excl_row = self._row(
             lay, "delete", "排除的游戏",
             "、".join(excluded) if excluded else "暂无排除，全部游戏都参与检查",

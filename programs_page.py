@@ -10,10 +10,10 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QScrollArea,
                                QVBoxLayout, QWidget)
 
-from theme import GLYPH, THEME, glyph_font, rgba, scoped, tint
+from theme import THEME, scoped
 from widgets import ThemedCombo
 
 import automation
@@ -47,34 +47,25 @@ class ProgramsPage(QWidget):
         root.setContentsMargins(0, 12, 0, 0)
         root.setSpacing(12)
 
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        ico = QLabel(GLYPH["apps"])
-        ico.setFont(glyph_font(13))
-        ico.setFixedSize(34, 34)
-        ico.setAlignment(Qt.AlignCenter)
-        ico.setProperty("_fg_key", "accent")
-        tint(ico, THEME.p.accent)
-        ico.setProperty("_auto_ui", "soft_accent")
-        ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.13)};border-radius:10px;")
-        head.addWidget(ico)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self.title_lbl = _label("程序库", 16, "text", bold=True)
-        title_col.addWidget(self.title_lbl)
-        title_col.addWidget(_label(
+        # 页面大标题已是「程序库」，页首不再重复同名标题；只留一句说明 + 主操作
+        intro = QHBoxLayout()
+        intro.setSpacing(10)
+        self.intro_lbl = _label(
             "与游戏列表共用：添加游戏时可一并加入，也可手动添加；队列任务可引用这里的条目，路径与参数实时同步。",
-            11, "text_muted", wrap=True))
-        head.addLayout(title_col, 1)
-        self.btn_add = _btn("＋ 手动添加程序", ghost=True)
+            11, "text_muted", wrap=True)
+        intro.addWidget(self.intro_lbl, 1)
+        self.btn_add = _btn("手动添加", ghost=True)
         self.btn_add.clicked.connect(self._prog_add)
-        head.addWidget(self.btn_add)
-        self.btn_import = _btn("从游戏列表导入…", primary=True)
+        intro.addWidget(self.btn_add)
+        self.btn_import = _btn("导入", primary=True)
+        self.btn_import.setToolTip("从游戏列表一键导入自动化程序（自动填入可识别的启动参数）")
         self.btn_import.clicked.connect(self._prog_import)
-        head.addWidget(self.btn_import)
-        root.addLayout(head)
+        intro.addWidget(self.btn_import)
+        root.addLayout(intro)
 
-        filter_card = _SectionCard("", pad=14)
+        # 筛选 + 程序列表合并为一张卡：列表标题并入卡头，「查看运行日志」
+        # 移到卡头右侧（不再孤立页脚）
+        list_card = _SectionCard("", pad=14)
         frow = QHBoxLayout()
         frow.setSpacing(8)
         self.ed_search = _line_edit("搜索名称 / 路径 / 参数 / 解释器…")
@@ -88,11 +79,14 @@ class ProgramsPage(QWidget):
         self.btn_clear = _btn("清除筛选", ghost=True, height=32)
         self.btn_clear.clicked.connect(self._clear_filter)
         frow.addWidget(self.btn_clear)
-        filter_card.lay.addLayout(frow)
-        root.addWidget(filter_card)
+        self.btn_view_logs = _btn("查看运行日志", ghost=True, height=32)
+        self.btn_view_logs.setToolTip("打开「运行日志」页查看队列与程序输出")
+        self.btn_view_logs.clicked.connect(self.open_logs_requested.emit)
+        frow.addWidget(self.btn_view_logs)
+        list_card.lay.addLayout(frow)
 
         head_row = QHBoxLayout()
-        head_row.setContentsMargins(4, 6, 4, 0)
+        head_row.setContentsMargins(0, 4, 0, 0)
         head_row.setSpacing(6)
         self._sec_bar = QFrame()
         self._sec_bar.setFixedSize(4, 14)
@@ -102,28 +96,22 @@ class ProgramsPage(QWidget):
                                    10, "text_muted")
         head_row.addWidget(self.sec_hint_lbl)
         head_row.addStretch(1)
-        root.addLayout(head_row)
+        self.count_lbl = _label("", 11, "text_muted")
+        head_row.addWidget(self.count_lbl)
+        list_card.lay.addLayout(head_row)
 
-        holder = QWidget()
-        self.prog_lay = QVBoxLayout(holder)
-        self.prog_lay.setContentsMargins(0, 0, 2, 0)
+        inner = QWidget()
+        self.prog_lay = QVBoxLayout(inner)
+        self.prog_lay.setContentsMargins(0, 6, 0, 0)
         self.prog_lay.setSpacing(8)
         self.prog_lay.addStretch(1)
         sc = QScrollArea()
         sc.setWidgetResizable(True)
         sc.setFrameShape(QFrame.NoFrame)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sc.setWidget(holder)
-        root.addWidget(sc, 1)
-
-        foot = QHBoxLayout()
-        foot.setSpacing(8)
-        self.count_lbl = _label("", 11, "text_muted")
-        foot.addWidget(self.count_lbl, 1)
-        self.btn_view_logs = _btn("查看运行日志", ghost=True)
-        self.btn_view_logs.clicked.connect(self.open_logs_requested.emit)
-        foot.addWidget(self.btn_view_logs)
-        root.addLayout(foot)
+        sc.setWidget(inner)
+        list_card.lay.addWidget(sc, 1)
+        root.addWidget(list_card, 1)
         self._style_hierarchy()
 
     def _style_hierarchy(self) -> None:
@@ -160,7 +148,7 @@ class ProgramsPage(QWidget):
                 "apps", "程序库还是空的",
                 "从游戏列表一键导入自动化程序，或手动添加任意程序；"
                 "加入后可在队列执行中一键导入，或手动填路径与参数。",
-                action_text="从游戏列表导入…", action_cb=self._prog_import,
+                action_text="从游戏列表导入", action_cb=self._prog_import,
                 alt_text="＋ 手动添加程序", alt_cb=self._prog_add))
         elif not progs:
             self.prog_lay.addWidget(_EmptyState(
@@ -180,6 +168,8 @@ class ProgramsPage(QWidget):
                 row.launched.connect(self._prog_launch)
                 self.prog_lay.addWidget(row)
         self.prog_lay.addStretch(1)
+        # 清除筛选：没有任何筛选条件时禁用，避免无效按钮
+        self.btn_clear.setEnabled(bool(q) or t != "all")
         self.count_lbl.setText(
             "显示 %d / %d 个程序 · 队列任务可引用程序库条目"
             % (len(progs), len(all_progs)) if all_progs else "")

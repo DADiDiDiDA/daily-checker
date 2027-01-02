@@ -400,13 +400,49 @@ def _cleanup_stale(path: str, today: str) -> bool:
     return m != today
 
 
+def _prune_stale_dir(path: str, today: str, count: list, errors: list,
+                     depth: int = 0) -> None:
+    """清理 onerror* / cap* 这类产物文件夹：删除其中所有旧文件（递归），
+    全空后顺手把空目录也删掉；今天的文件一律保留。depth 防符号环。"""
+    if depth > 6:
+        return
+    try:
+        names = os.listdir(path)
+    except OSError as exc:
+        errors.append("%s: %s" % (path, exc))
+        return
+    empty = True
+    for n in names:
+        full = os.path.join(path, n)
+        if os.path.isdir(full):
+            _prune_stale_dir(full, today, count, errors, depth + 1)
+            if os.path.isdir(full) and os.listdir(full):
+                empty = False
+            continue
+        if not _cleanup_stale(full, today):
+            empty = False
+            continue
+        try:
+            os.remove(full)
+            count[0] += 1
+        except OSError as exc:
+            errors.append("%s: %s" % (full, exc))
+            empty = False
+    if empty:
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+
+
 def cleanup_old_logs(cfg: dict, now: Optional[float] = None) -> dict:
-    """删除勾选程序的旧日志（v1.10.48）。
+    """删除勾选程序的旧日志（v1.10.48；v1.10.58 增强产物文件夹）。
 
     总开关开启时，对勾选了 ``log_cleanup`` 的程序：在其根目录与全局日志
     文件夹（logs / log / debug 等）顶层，删除修改日期不是今天的
-    .log 文件与 onerror* / cap* 文件；只删文件、不进子文件夹，今天的
-    日志一律保留。返回 {"skipped", "count", "dirs", "errors"}。
+    .log 文件与 onerror* / cap* 文件；``onerror*`` / ``cap*`` 文件夹
+    （报错转储 / 截图目录）递归清理其中的旧文件并顺手移除空目录；
+    只动这些产物，不碰配置与今天的日志。返回 {"skipped", "count", "dirs", "errors"}。
     """
     if not log_cleanup_enabled(cfg):
         return {"skipped": True, "count": 0, "dirs": [], "errors": []}
@@ -424,7 +460,8 @@ def cleanup_old_logs(cfg: dict, now: Optional[float] = None) -> dict:
             continue
         seen.add(key)
         dirs.append(d)
-    count, errors = 0, []
+    counter = [0]
+    errors: list = []
     for d in dirs:
         try:
             root_names = os.listdir(d)
@@ -447,19 +484,46 @@ def cleanup_old_logs(cfg: dict, now: Optional[float] = None) -> dict:
                 continue
             cands.extend(os.path.join(base, n) for n in names)
         for full in dict.fromkeys(cands):
-            if not os.path.isfile(full):
-                continue               # 子文件夹与目录一律不动
             low = os.path.basename(full).lower()
-            if not (low.endswith(".log") or low.startswith(LOG_CLEANUP_PREFIXES)):
+            is_dir = os.path.isdir(full)
+            is_file = os.path.isfile(full)
+            if not (low.startswith(LOG_CLEANUP_PREFIXES)
+                    or (is_file and low.endswith(".log"))):
                 continue
+            # v1.10.58：onerror* / cap* 产物文件夹整体递归清理
+            if is_dir and low.startswith(LOG_CLEANUP_PREFIXES):
+                _prune_stale_dir(full, today, counter, errors)
+                continue
+            if not is_file:
+                continue               # 其它子文件夹与目录一律不动
             if not _cleanup_stale(full, today):
                 continue
             try:
                 os.remove(full)
-                count += 1
+                counter[0] += 1
             except OSError as exc:
                 errors.append("%s: %s" % (full, exc))
-    return {"skipped": False, "count": count, "dirs": dirs, "errors": errors}
+    return {"skipped": False, "count": counter[0], "dirs": dirs, "errors": errors}
+
+
+def maybe_daily_log_cleanup(cfg: dict, now: Optional[float] = None) -> Optional[dict]:
+    """每日自动清理（v1.10.58）：总开关开启时每天执行一次旧日志清理。
+
+    记录在 ``automation.log_cleanup_last_date``（本地日期）；日期变化即触发，
+    与「检查 / 队列执行前清理」互相独立、共享同一套清理结果。
+    返回清理结果 dict；总开关关闭或今天已清过返回 None（调用方据此落盘）。
+    """
+    if not log_cleanup_enabled(cfg):
+        return None
+    now = time.time() if now is None else now
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ac = automation_cfg(cfg)
+    if ac.get("log_cleanup_last_date") == today:
+        return None
+    ac["log_cleanup_last_date"] = today
+    r = cleanup_old_logs(cfg, now=now)
+    r["daily"] = True
+    return r
 
 
 class GameInfo:

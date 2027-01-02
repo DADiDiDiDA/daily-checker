@@ -404,14 +404,15 @@ class ProgramRow(Card):
             "队列优先级（高/中/低）：低优先级仅当没有高/中程序可执行时才启动")
         top.addWidget(self.prio_lbl)
 
-        # 常驻操作按钮：不用展开即可运行 / 编辑 / 删除
-        self.btn_run = _btn("▶ 运行", ghost=True, height=26)
-        self.btn_run.setToolTip("单独启动该程序"
-                                if t != "wait" else "等待步骤无需启动程序")
+        # 常驻操作按钮：不用展开即可运行 / 编辑 / 删除；
+        # 统一为 26px mini 图标按钮（同一语义统一图标形态），删除红色 + 确认弹窗
+        self.btn_run = _IconBtn(GLYPH["play"],
+                                "单独启动该程序" if t != "wait"
+                                else "等待步骤无需启动程序")
         self.btn_run.setEnabled(t != "wait")
         top.addWidget(self.btn_run)
         self.btn_edit = _IconBtn(GLYPH["edit"], "编辑")
-        self.btn_del = _IconBtn(GLYPH["close"], "删除", danger=True)
+        self.btn_del = _IconBtn(GLYPH["delete"], "删除（有确认）", danger=True)
         top.addWidget(self.btn_edit)
         top.addWidget(self.btn_del)
         body.addLayout(top)
@@ -489,7 +490,9 @@ class ProgramRow(Card):
             elif GameRow._failed(game):
                 badge = ("未完成", "danger")
             else:
-                badge = ("已完成", "success")
+                # 正常完成弱化「已完成」胶囊：无异常标记的行不再显示重复状态，
+                # 类型胶囊保留；完整状态进 tooltip（meta 行仍有「已完成 · 无错 N 天」）
+                badge = ("", "success")
             d = None
             d_txt = badge[0]
             if getattr(game, "is_maawork", False) and getattr(game, "scanned", False) \
@@ -643,7 +646,7 @@ class _ProgramDialog(ThemedDialog):
         self.btn_edit_py.setToolTip("在内置编辑器中打开并修改这个 Python 脚本")
         self.btn_edit_py.clicked.connect(self._edit_py)
         prow.addWidget(self.btn_edit_py)
-        pick = _btn("浏览…", ghost=True)
+        pick = _btn("浏览", ghost=True)
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)

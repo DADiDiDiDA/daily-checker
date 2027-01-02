@@ -15,7 +15,18 @@ from PySide6.QtWidgets import (QApplication, QFrame, QGraphicsOpacityEffect, QHB
 import core
 
 from backdrop import BACKDROP, paint_glass
-from theme import (GLYPH, THEME, badge_fg, card_color, flat, glyph_font, qc, rgba, scoped, tint)
+from theme import (GLYPH, THEME, badge_fg, card_color, flat, glyph_font,
+                   icon_font_family, qc, rgba, scoped, tint)
+
+
+def _row_hint_label(text: str) -> QLabel:
+    """行内 10px 灰字小标签（错误检测开关等语义提示）。"""
+    lbl = QLabel(text)
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(10)
+    lbl.setFont(f)
+    tint(lbl, THEME.p.text_muted)
+    return lbl
 
 
 class _MenuAction(QObject):
@@ -1105,23 +1116,20 @@ class GameRow(QFrame):
         fv.setPixelSize(12)
         self.size_lbl.setFont(fv)
 
-        self.dir_btn = QPushButton("目录")
-        self.dir_btn.setObjectName("ghost")
-        self.dir_btn.setFixedHeight(30)
-        self.dir_btn.setCursor(Qt.PointingHandCursor)
-        self.dir_btn.setToolTip("打开自动化程序目录")
+        # 目录 / 日志：高频行内操作用 28px mini 图标按钮（文字形态在窄窗口
+        # 下会把行撑高），完整语义放 tooltip
+        self.dir_btn = self._mini_icon_btn(
+            "folder", "打开自动化程序目录")
         self.dir_btn.clicked.connect(
             lambda: self.open_requested.emit(self.item.key))
-
-        self.log_btn = QPushButton("日志")
-        self.log_btn.setObjectName("ghost")
-        self.log_btn.setFixedHeight(30)
-        self.log_btn.setCursor(Qt.PointingHandCursor)
-        self.log_btn.setToolTip("打开存放日志关键字的文件夹")
+        self.log_btn = self._mini_icon_btn(
+            "log", "打开存放日志关键字的文件夹")
         self.log_btn.clicked.connect(
             lambda: self.log_requested.emit(self.item.key))
 
         # 行尾：单独关闭这款游戏的 onerror 检查（总开关关时这里仍显示各自状态）
+        # 行内小标签点明开关语义，完整说明放 tooltip
+        self.onerror_hint = _row_hint_label("检测")
         self.onerror_toggle = ToggleSwitch(True)
         self.onerror_toggle.setFixedSize(34, 19)
         self.onerror_toggle.setCursor(Qt.PointingHandCursor)
@@ -1136,8 +1144,42 @@ class GameRow(QFrame):
         lay.addWidget(self.size_lbl)
         lay.addWidget(self.dir_btn)
         lay.addWidget(self.log_btn)
+        lay.addWidget(self.onerror_hint, 0, Qt.AlignVCenter)
         lay.addWidget(self.onerror_toggle, 0, Qt.AlignVCenter)
         self.refresh()
+
+    @staticmethod
+    def _mini_icon_btn(glyph_name: str, tip: str) -> QPushButton:
+        """28px mini 图标按钮：图标字体 + tooltip，主题悬停由全局 QSS 提供。"""
+        b = QPushButton(GLYPH.get(glyph_name, ""))
+        b.setObjectName("iconbtn")
+        b.setFixedSize(28, 28)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolTip(tip)
+        b.setAccessibleName(tip)
+        b.setFont(glyph_font(14))
+        b.setStyleSheet(
+            f"QPushButton#iconbtn{{padding:0;min-height:0;"
+            f"font-family:\"{icon_font_family()}\";"
+            f"background:{rgba(THEME.p.text, 0.055)};border:none;"
+            f"border-radius:{max(6, min(THEME.p.radius_btn, 10))}px;"
+            f"color:{THEME.p.text_dim};font-size:14px;}}"
+            f"QPushButton#iconbtn:hover{{background:{rgba(THEME.p.text, 0.11)};"
+            f"color:{THEME.p.text};}}")
+        return b
+
+    def _restyle_icon_btns(self) -> None:
+        """主题切换后重刷 mini 图标按钮配色。"""
+        p = THEME.p
+        for b in (self.dir_btn, self.log_btn):
+            b.setStyleSheet(
+                f"QPushButton#iconbtn{{padding:0;min-height:0;"
+                f"font-family:\"{icon_font_family()}\";"
+                f"background:{rgba(p.text, 0.055)};border:none;"
+                f"border-radius:{max(6, min(p.radius_btn, 10))}px;"
+                f"color:{p.text_dim};font-size:14px;}}"
+                f"QPushButton#iconbtn:hover{{background:{rgba(p.text, 0.11)};"
+                f"color:{p.text};}}")
 
     # ---------- 状态刷新 ----------
     def set_item(self, item) -> None:
@@ -1153,9 +1195,16 @@ class GameRow(QFrame):
     def refresh(self) -> None:
         p = THEME.p
         it = self.item
+        self._restyle_icon_btns()
+        tint(self.onerror_hint, p.text_muted)
         self.name_lbl.setText(it.name)
         tint(self.name_lbl, p.text)
-        self.detail_lbl.setText(it.detail or it.folder)
+        # 正常完成的行弱化副标题：成功语句（「xxx日常已完成！」）人人都一样，
+        # 只保留在 tooltip 里；异常 / 未检查 / 失败仍照常显示
+        normal_done = (it.scanned and not it.excluded
+                       and it.state != "running" and not self._failed(it)
+                       and not it.has_error and not it.suspicious)
+        self.detail_lbl.setText("" if normal_done else (it.detail or it.folder))
         tip = [it.detail or "尚未检查", f"自动化程序目录：{it.folder}"]
         if it.rule:
             tip.append(f"匹配规则：{it.rule}")
@@ -1180,14 +1229,16 @@ class GameRow(QFrame):
             self.status_badge.set_color("danger")
         else:
             # 手动「设为已完成 / 强制已完成」时 daily 仍是 failed，
-            # 但 effective_failed 已经为 False，徽章要跟着走，别和总览打架
-            self.status_badge.setText("已完成")
+            # 但 effective_failed 已经为 False，徽章要跟着走，别和总览打架；
+            # 正常完成不再显示「已完成」胶囊（整行已无异常标记，重复信息弱化）
+            self.status_badge.setText("" if normal_done else "已完成")
             self.status_badge.set_color("success")
 
-        # 无错天数（仅 My-maawork 游戏有意义，其它隐藏）
+        # 无错天数（仅 My-maawork 游戏有意义，其它隐藏）：
+        # 0 天用中性灰，不与异常的橙黄混淆（橙黄保留给「存疑」语义）
         if it.is_maawork and it.scanned and not it.excluded:
             self.streak_badge.setText(f"无错 {it.streak} 天")
-            self.streak_badge.set_color("success" if it.streak > 0 else "warning")
+            self.streak_badge.set_color("success" if it.streak > 0 else "dim")
         else:
             self.streak_badge.setText("")
 
@@ -1214,7 +1265,7 @@ class GameRow(QFrame):
         else:
             self.susp_badge.setText("")
 
-        # 日志体积
+        # 日志体积：统一「75.7 MB / 22 MB」格式（阈值也用 format_size）
         if it.excluded:
             self.size_lbl.setText("")
         elif it.is_maawork and it.log_size > 0:
@@ -1222,9 +1273,12 @@ class GameRow(QFrame):
             color = p.danger if over else p.text_dim
             self.size_lbl.setText(
                 f"<span style='color:{color}'>{core.format_size(it.log_size)}</span>"
-                f"<span style='color:{p.text_muted}'> / {it.threshold_mb}MB</span>")
+                f"<span style='color:{p.text_muted}'> / "
+                f"{core.format_size(it.threshold_mb * 1024 * 1024)}</span>")
             self.size_lbl.setToolTip(
-                f"debug 目录日志合计，超过 {it.threshold_mb}MB 标记为存疑"
+                f"debug 目录日志合计 {core.format_size(it.log_size)}，"
+                f"阈值 {core.format_size(it.threshold_mb * 1024 * 1024)}"
+                f"（{it.threshold_mb} MB），超过阈值标记为存疑"
                 + ("（已超过）" if over else ""))
         elif it.is_maawork and it.scanned:
             self.size_lbl.setText(f"<span style='color:{p.text_muted}'>0 B</span>")

@@ -250,7 +250,7 @@ class QueueItemDialog(ThemedDialog):
         self.btn_edit_py.setToolTip("在内置编辑器中打开并修改这个 Python 脚本")
         self.btn_edit_py.clicked.connect(self._edit_py)
         prow.addWidget(self.btn_edit_py)
-        pick = _btn("浏览…", ghost=True)
+        pick = _btn("浏览", ghost=True)
         pick.setFixedWidth(70)
         pick.clicked.connect(self._pick)
         prow.addWidget(pick)
@@ -1289,7 +1289,7 @@ class GlobalSettingsDialog(ThemedDialog):
         prow.addWidget(_label("定时强制暂停", 12), 1)
         self.lbl_pause = _label("", 10, "text_muted")
         prow.addWidget(self.lbl_pause)
-        self.btn_pause = _btn("编辑…", ghost=True)
+        self.btn_pause = _btn("编辑", ghost=True)
         self.btn_pause.setFixedHeight(28)
         self.btn_pause.clicked.connect(self._edit_pause_rules)
         prow.addWidget(self.btn_pause)
@@ -1578,7 +1578,15 @@ class QueueItemCard(Card):
             top.addWidget(dep_badge)
         if executable:
             top.addWidget(_StatusBadge("可执行", True))
-            top.addWidget(_label(reason, 10, "text_dim"))
+            # 原因说明单行省略 + tooltip（长原因会把行顶宽）
+            reason_lbl = ElideLabel(reason)
+            rf = QFont("Microsoft YaHei UI")
+            rf.setPixelSize(10)
+            reason_lbl.setFont(rf)
+            reason_lbl.setToolTip(reason)
+            reason_lbl.setProperty("_fg_key", "text_dim")
+            tint(reason_lbl, THEME.p.text_dim)
+            top.addWidget(reason_lbl, 1)
         top.addStretch(1)
 
         # v1.10.36：单独运行按钮（不经过队列调度，立即启动该任务程序）
@@ -1586,7 +1594,7 @@ class QueueItemCard(Card):
         btn_up = _mini_btn(GLYPH["chevron_up"], "上移")
         btn_down = _mini_btn(GLYPH["chevron_down"], "下移")
         btn_edit = _mini_btn(GLYPH["edit"], "编辑")
-        btn_del = _mini_btn(GLYPH["close"], "删除", danger=True)
+        btn_del = _mini_btn(GLYPH["delete"], "删除（有确认）", danger=True)
         self.btn_run = btn_run
         btn_up.setEnabled(index > 0)
         btn_down.setEnabled(index < total - 1)
@@ -1596,6 +1604,7 @@ class QueueItemCard(Card):
         top.addWidget(btn_edit)
         top.addWidget(btn_del)
         self.sw = ToggleSwitch(bool(item.get("enabled", True)))
+        self.sw.setToolTip("启用 / 停用该任务：停用后不参与队列执行，配置保留")
         top.addWidget(self.sw)
         btn_run.clicked.connect(lambda: self.run_requested.emit(iid))
         btn_up.clicked.connect(lambda: self.moved.emit(iid, -1))
@@ -1628,9 +1637,14 @@ class QueueItemCard(Card):
                    st.get("last_failure") or "—",
                    int(st.get("fail_count") or 0)))
         tail = str(st.get("last_output_tail") or "")
-        meta_lbl = _label(meta, 10, "text_muted")
+        # 右侧运行信息：单行省略 + 完整内容 tooltip（窄窗口不再互相挤压）
+        meta_lbl = ElideLabel(meta)
+        mf2 = QFont("Microsoft YaHei UI")
+        mf2.setPixelSize(10)
+        meta_lbl.setFont(mf2)
         meta_lbl.setToolTip(meta + (("\n\n上次失败输出末尾：\n" + tail) if tail else ""))
-        meta_lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        meta_lbl.setProperty("_fg_key", "text_muted")
+        tint(meta_lbl, THEME.p.text_muted)
         mid.addWidget(meta_lbl)
         body.addLayout(mid)
 
@@ -1729,12 +1743,11 @@ class QueuePage(QWidget):
         self.btn_preview.setToolTip("按真实调度规则模拟执行顺序：谁先谁后、谁和谁并发、预计用时")
         self.btn_preview.clicked.connect(self._open_preview)
         self._bar.addWidget(self.btn_preview)
-        self.btn_tags = _compact_btn("标签", ghost=True)
-        self.btn_tags.clicked.connect(self._open_tags)
-        self._bar.addWidget(self.btn_tags)
-        self.btn_settings = _compact_btn("设置", ghost=True)
-        self.btn_settings.clicked.connect(self._open_settings)
-        self._bar.addWidget(self.btn_settings)
+        # 标签 / 设置收进「配置」下拉（低频配置不占顶栏一席）
+        self.btn_more = _compact_btn("配置 ▾", ghost=True)
+        self.btn_more.setToolTip("标签管理 / 队列全局设置")
+        self.btn_more.clicked.connect(self._open_config_menu)
+        self._bar.addWidget(self.btn_more)
         self.btn_run = _compact_btn("▶ 执行", primary=True)
         self.btn_run.clicked.connect(self._on_run_clicked)
         self._bar.addWidget(self.btn_run)
@@ -1905,16 +1918,29 @@ class QueuePage(QWidget):
         self.btn_stop.setVisible(self._running)
         self.btn_pause.setVisible(self._running)
         self.btn_pause.setText("▶ 继续" if self._paused else "⏸ 暂停")
-        self.btn_retry_failed.setEnabled(not self._running and has_items)
+        self.btn_retry_failed.setEnabled(not self._running and has_items
+                                         and self._failed_count() > 0)
+        self.btn_retry_failed.setToolTip(
+            "只重跑上一轮失败 / 超时的任务（不重跑全部）"
+            if self._failed_count() else "上一轮没有失败 / 超时的任务")
         self.btn_preview.setEnabled(not self._running)
-        self.btn_settings.setEnabled(not self._running)
+        self.btn_more.setEnabled(not self._running)
         # v1.10.24：运行中仍可编辑队列（新增/启用/修改任务会热加入当前轮次），
         # 只有预览与全局设置这类影响规划/调度的入口运行中禁用
-        for b in (self.btn_add, self.btn_tags, self.btn_import_prog):
+        for b in (self.btn_add, self.btn_import_prog):
             b.setEnabled(True)
         self.combo_filter.setEnabled(True)
         for c in self._cards:
             c.setEnabled(True)
+
+    def _failed_count(self) -> int:
+        """上一轮队列失败 / 超时的任务数（重试失败按钮的启用条件）。"""
+        try:
+            recs = qe.last_queue_run_records() or {}
+        except Exception:
+            return 0
+        return sum(1 for r in recs.values()
+                   if str(r.get("status") or "") in ("failed", "timeout"))
 
     def save(self) -> None:
         core.save_config(self.cfg)
@@ -2067,6 +2093,22 @@ class QueuePage(QWidget):
             self.reload()
 
     # ---------- 标签 / 全局设置 ----------
+    def _open_config_menu(self) -> None:
+        """「配置」下拉：标签管理 / 队列全局设置。"""
+        from widgets import ThemedMenu
+        m = ThemedMenu(self.btn_more)
+        a_tags = m.addAction("标签管理…")
+        a_set = m.addAction("队列设置…")
+        try:
+            act = m.exec(self.btn_more.mapToGlobal(
+                self.btn_more.rect().bottomLeft()))
+        finally:
+            m.deleteLater()
+        if act is a_tags:
+            self._open_tags()
+        elif act is a_set:
+            self._open_settings()
+
     def _open_tags(self) -> None:
         dlg = TagManagerDialog(self.window(), self.cfg)
         dlg.changed.connect(self._on_tags_changed)

@@ -13,6 +13,7 @@ v1.10.24 紧凑化重做（与队列执行页同一视觉语言）：
 
 from __future__ import annotations
 
+import re
 import time
 
 from PySide6.QtCore import Qt, QRectF, QTimer, Signal
@@ -42,6 +43,10 @@ RUN_STATUS_TEXT = {"done": "全部完成", "failed": "有失败", "stopped": "�
                    "running": "运行中", "": "—"}
 _STATUS_KEY = {"done": "success", "failed": "danger", "timeout": "danger",
                "running": "accent", "pending": "text_muted", "skipped": "text_muted"}
+
+# 运行态说明「运行中（第 N 次尝试）」：与右上状态胶囊 / 尝试次数重复，展示时剔除
+_RE_RUN_DETAIL = re.compile(r"运行中（第\s*\d+\s*次尝试）")
+
 
 
 def _kind_badge(text: str, kind: str) -> QLabel:
@@ -160,6 +165,8 @@ class SlotCard(Card):
         prefix = "已运行" if st == "running" else "用时"
         self.time_lbl.setText("%s %02d:%02d" % (prefix, el // 60, el % 60))
         detail = str(entry.get("detail") or "")
+        # 第二行去掉重复的「运行中（第 N 次尝试）」：右上已有状态胶囊 + 尝试次数
+        detail = _RE_RUN_DETAIL.sub("", detail).strip("；; ·\u3000 ")  # noqa: B005
         self.detail_lbl.setText(detail)
         self.detail_lbl.setToolTip(detail)
 
@@ -547,10 +554,26 @@ class QueueExecWindow(QWidget):
     def set_status(self, text: str) -> None:
         self.status_lbl.setText(text)
 
+    def _line_html(self, line: str) -> str:
+        """调度日志轻着色：失败 / 超时红、完成绿、运行蓝，其余正文原样。"""
+        import html as _html
+        p = THEME.p
+        esc = _html.escape(line)
+        low = esc.lower()
+        if any(w in low for w in ("失败", "超时", "error", "failed", "timeout")):
+            col, bold = p.danger, "600;"
+        elif "完成" in esc or "done" in low or "成功" in esc:
+            col, bold = p.success, "400;"
+        elif "启动" in esc or "运行" in esc or "开始" in esc:
+            col, bold = p.accent, "400;"
+        else:
+            return esc
+        return "<span style='color:%s;font-weight:%s'>%s</span>" % (col, bold, esc)
+
     def append_log(self, line: str) -> None:
         if not line:
             return
-        self.log_box.appendPlainText(line)
+        self.log_box.appendHtml(self._line_html(str(line)))
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())
 

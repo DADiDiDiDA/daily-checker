@@ -15,11 +15,11 @@ import time
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget,
+from PySide6.QtWidgets import (QHBoxLayout, QListWidget,
                                QListWidgetItem, QPlainTextEdit, QVBoxLayout,
                                QWidget)
 
-from theme import GLYPH, THEME, glyph_font, rgba, tint
+from theme import THEME, rgba
 from widgets import SegmentedControl, ToggleSwitch
 
 import automation
@@ -85,29 +85,19 @@ class AutomationLogPage(QWidget):
         root.setContentsMargins(0, 12, 0, 0)
         root.setSpacing(12)
 
+        # 页面大标题已是「运行日志」，页首不再重复同名标题；「打开日志目录」
+        # 降为次级（与「刷新」同组，本页无主操作）
         head = QHBoxLayout()
         head.setSpacing(10)
-        ico = QLabel(GLYPH["log"])
-        ico.setFont(glyph_font(13))
-        ico.setFixedSize(34, 34)
-        ico.setAlignment(Qt.AlignCenter)
-        ico.setProperty("_fg_key", "accent")
-        tint(ico, THEME.p.accent)
-        ico.setProperty("_auto_ui", "soft_accent")
-        ico.setStyleSheet(f"background:{rgba(THEME.p.accent, 0.13)};border-radius:10px;")
-        head.addWidget(ico)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self.title_lbl = _label("运行日志", 16, "text", bold=True)
-        title_col.addWidget(self.title_lbl)
-        title_col.addWidget(_label(
+        self.head_lbl = _label(
             "队列执行与自动化检查的运行、完成、失败与调度记录实时写入日志；"
-            "队列开跑时自动切到「队列日志」跟随。", 11, "text_muted", wrap=True))
-        head.addLayout(title_col, 1)
+            "队列开跑时自动切到「队列日志」跟随。", 11, "text_muted", wrap=True)
+        head.addWidget(self.head_lbl, 1)
         self.btn_refresh = _btn("刷新", ghost=True)
         self.btn_refresh.clicked.connect(self.reload_files)
         head.addWidget(self.btn_refresh)
-        self.btn_open_dir = _btn("打开日志目录", primary=True)
+        self.btn_open_dir = _btn("打开日志目录", ghost=True)
+        self.btn_open_dir.setToolTip("在资源管理器中打开当前来源的日志文件夹")
         self.btn_open_dir.clicked.connect(self._open_log_dir)
         head.addWidget(self.btn_open_dir)
         root.addLayout(head)
@@ -128,6 +118,10 @@ class AutomationLogPage(QWidget):
         left.lay.addWidget(self.seg_source)
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QListWidget.SingleSelection)
+        # 左列表禁止横向滚动条：日期标签统一窄宽度，完整文件名进 tooltip
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.file_list.setTextElideMode(Qt.ElideMiddle)
+        self.file_list.setWordWrap(False)
         self.file_list.setProperty("_auto_ui", "file_list")
         self.file_list.currentItemChanged.connect(self._on_file_picked)
         self._restyle_file_list()
@@ -146,9 +140,9 @@ class AutomationLogPage(QWidget):
         self.ed_search = _line_edit("搜索日志内容（不区分大小写）…")
         self.ed_search.textChanged.connect(self._on_filter)
         filter_row.addWidget(self.ed_search, 1)
-        self.btn_clear = _btn("清空显示", ghost=True, height=32)
+        self.btn_clear = _btn("清空视图", ghost=True, height=32)
         self.btn_clear.clicked.connect(self._clear_display)
-        self.btn_clear.setToolTip("只清空当前显示，不删除日志文件")
+        self.btn_clear.setToolTip("仅清空当前显示，不删除日志文件")
         filter_row.addWidget(self.btn_clear)
         self.sw_error = ToggleSwitch(False)
         self.sw_error.setToolTip("只看包含错误 / 失败 / 超时 / 警告的行")
@@ -328,7 +322,7 @@ class AutomationLogPage(QWidget):
         if self._passes(text):
             sb = self.log_box.verticalScrollBar()
             at_bottom = sb.value() >= sb.maximum() - 24
-            self.log_box.appendPlainText(text)
+            self.log_box.appendHtml(self._line_html(text))
             self.lines_badge.setText("%d / %d 行" % (self._visible_count(), len(st["raw"])))
             if at_bottom:
                 sb.setValue(sb.maximum())
@@ -350,11 +344,40 @@ class AutomationLogPage(QWidget):
         start = min(int(st["cleared_upto"]), len(st["raw"]))
         return sum(1 for ln in st["raw"][start:] if self._passes(ln))
 
+    def _line_html(self, line: str) -> str:
+        """日志行轻着色：[ERROR]/[WARN] 等级别词整词染色，正文保持原样。
+
+        只染行首出现的第一处级别词（避免把正文里恰好含「ERROR」的内容染花），
+        非 HTML 字符全部转义。"""
+        import html as _html
+        p = THEME.p
+        esc = _html.escape(line)
+        for tag, key in (("[CRITICAL]", "danger"), ("[ERROR]", "danger"),
+                         ("[WARN]", "warning"), ("[WARNING]", "warning"),
+                         ("[INFO]", "text_dim"), ("[DEBUG]", "text_muted")):
+            i = esc.find(tag)
+            if i >= 0:
+                col = getattr(p, key)
+                esc = (esc[:i]
+                       + "<span style='color:%s;font-weight:600;'>%s</span>"
+                       % (col, tag)
+                       + esc[i + len(tag):])
+                break
+        return esc
+
     def _redraw(self) -> None:
         st = self._st()
         start = min(int(st["cleared_upto"]), len(st["raw"]))
         visible = [ln for ln in st["raw"][start:] if self._passes(ln)]
-        self.log_box.setPlainText("\n".join(visible))
+        self.log_box.clear()
+        self.log_box.blockSignals(True)
+        self.log_box.setUpdatesEnabled(False)
+        try:
+            for ln in visible:
+                self.log_box.appendHtml(self._line_html(ln))
+        finally:
+            self.log_box.setUpdatesEnabled(True)
+            self.log_box.blockSignals(False)
         self.lines_badge.setText("%d / %d 行" % (len(visible), len(st["raw"])))
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())

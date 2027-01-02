@@ -4,8 +4,7 @@
 - ``log_dir()``：本程序日志目录（config 缓存目录，队列日志 / 自动化日志在其下；
   crash.log 在 config_dir 根目录，见 ``crash_log_path()``）
 - ``crash_recent()``：最近一段时间 crash.log 是否有新异常（v1.10.55，只读）
-- ``install_crash_hook()``：未捕获异常追加进 <log_dir>/crash.log
-  （应用入口用的是自己的 `_excepthook`，写 config_dir/crash.log，二者路径不同）
+- ``install_crash_hook()``：未捕获异常追加进 config_dir/crash.log（与 crash_recent 同源）
 - ``collect()``：最近若干天日志 + 脱敏后的配置摘要打成 zip
 - ``open_log_dir()``：资源管理器打开日志目录
 
@@ -233,7 +232,8 @@ def collect(out_path: str | None = None, days: int = 7) -> str:
 
 
 def install_crash_hook(component: str = "") -> None:
-    """未捕获异常写进 <log_dir>/crash.log，再交回原钩子照常输出。"""
+    """未捕获异常写进 crash.log（config_dir 根目录，与 crash_recent 同源），
+    再交回原钩子照常输出。"""
     if getattr(sys, "_diag_crash_hook", False):
         return
     sys._diag_crash_hook = True
@@ -242,7 +242,7 @@ def install_crash_hook(component: str = "") -> None:
     def _hook(exc_type, exc, tb):
         try:
             text = "".join(traceback.format_exception(exc_type, exc, tb))
-            path = os.path.join(log_dir(), "crash.log")
+            path = crash_log_path()
             os.makedirs(os.path.dirname(path), exist_ok=True)
             try:
                 if os.path.getsize(path) > CRASH_MAX_BYTES:
