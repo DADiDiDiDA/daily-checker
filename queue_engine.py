@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from typing import Dict, List, Optional, Tuple
 
@@ -82,6 +83,8 @@ FAILSHOT_KEEP_DAYS = 7
 FG_FAIL_LOG_INTERVAL = 300.0
 # 会话锁定检测节流（秒）
 SESSION_CHECK_INTERVAL = 10.0
+# v1.10.54：调度主循环连续异常熔断阈值（单拍异常隔离后仍连续失败 → 中止本轮）
+MAIN_LOOP_ERROR_LIMIT = 20
 
 
 def _is_dragonheir_entry(entry: dict) -> bool:
@@ -2563,7 +2566,7 @@ def _default_spawn(entry: dict):
     kw = {"stdout": tail_fh, "stderr": subprocess.STDOUT} if tail_fh is not None else {}
     try:
         proc = subprocess.Popen(cmd, cwd=wd or None, **kw)
-    except Exception:
+    except Exception as e:
         if tail_fh is not None:
             try:
                 tail_fh.close()
@@ -2574,6 +2577,13 @@ def _default_spawn(entry: dict):
                     os.remove(tail_path)
             except OSError:
                 pass
+        # v1.10.54：启动错误说清是「程序不存在 / 权限被拒 / 其它 OSError」
+        if isinstance(e, FileNotFoundError):
+            raise ValueError("程序不存在：%s" % (cmd[0] if cmd else path)) from None
+        if isinstance(e, PermissionError):
+            raise ValueError("启动被拒绝（权限不足或被安全软件拦截）：%s" % path) from e
+        if isinstance(e, OSError):
+            raise ValueError("启动失败（%s）：%s" % (e, path)) from e
         raise
     if tail_fh is not None:
         proc._dc_tail_path = tail_path
@@ -3135,35 +3145,59 @@ class QueueRunner:
                     entries=[dict(e) for e in self.entries])
 
         stopped = False
+        err_streak = 0
         while True:
             if self.cancel.is_set():
                 stopped = True
                 break
-            if self._paused.is_set():
-                # v1.10.46 暂停：不启动新任务；运行中的照常收割/判超时，
-                # 待跑列表原样保留，继续后从断点接着调度
-                now = time.time()
-                self._reap(now)
-                self.cancel.wait(self.tick_sec)
-                continue
-            self._drain_inbox()
-            now = time.time()
-            self._track_games(now)
-            self._reap(now)
-            self._fill(now)
-            self._guard_fg_windows(now)
-            self._check_session(now)
-            if not self.pending and not self.running:
-                # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
+            # v1.10.54：主循环单拍异常隔离——任何一拍里未预期的异常只记 ERROR 并
+            # 继续下一拍（暂停/状态落盘等已各自容错）；连续失败达阈值才熔断中止，
+            # 避免调度线程直接死掉、界面永远停在「运行中」。
+            try:
+                if self._paused.is_set():
+                    # v1.10.46 暂停：不启动新任务；运行中的照常收割/判超时，
+                    # 待跑列表原样保留，继续后从断点接着调度
+                    now = time.time()
+                    self._reap(now)
+                    self.cancel.wait(self.tick_sec)
+                    err_streak = 0
+                    continue
                 self._drain_inbox()
+                now = time.time()
+                self._track_games(now)
+                self._reap(now)
+                self._fill(now)
+                self._guard_fg_windows(now)
+                self._check_session(now)
                 if not self.pending and not self.running:
-                    # v1.10.27：在锁内置结束标志并确认 inbox 为空，消除与
-                    # add_entries() 的竞态（要么它被拒绝，要么下面继续收）
-                    with self._inbox_lock:
-                        if not self._inbox:
-                            self._finished = True
-                            break
+                    # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
                     self._drain_inbox()
+                    if not self.pending and not self.running:
+                        # v1.10.27：在锁内置结束标志并确认 inbox 为空，消除与
+                        # add_entries() 的竞态（要么它被拒绝，要么下面继续收）
+                        with self._inbox_lock:
+                            if not self._inbox:
+                                self._finished = True
+                                break
+                        self._drain_inbox()
+                err_streak = 0
+            except Exception as e:
+                err_streak += 1
+                try:
+                    log.write("调度主循环异常（连续第 %d 次，已隔离继续）：%s\n%s"
+                              % (err_streak, e, traceback.format_exc()), "ERROR")
+                except Exception:
+                    pass
+                if err_streak >= MAIN_LOOP_ERROR_LIMIT:
+                    try:
+                        log.write("调度主循环连续 %d 次异常，判定无法恢复：中止本轮队列"
+                                  % err_streak, "ERROR")
+                    except Exception:
+                        pass
+                    if str(getattr(self, "stop_reason", "") or "用户停止") == "用户停止":
+                        self.stop_reason = "调度异常中止"
+                    stopped = True
+                    break
             self.cancel.wait(self.tick_sec)
 
         with self._inbox_lock:
@@ -3193,63 +3227,127 @@ class QueueRunner:
             self.stop_reason = r
 
     def _reap(self, now: float) -> None:
+        """收割运行中的任务（v1.10.54：单个任务的意外异常不再拖垮整轮收割）。"""
         for _iid, slot in list(self.running.items()):
-            # v1.10.50：龙息神迹任务先看 WeGame 登录窗口（持续 20 秒才结束任务）
-            if _is_dragonheir_entry(slot["entry"]) and self._wegame_login_check(slot, now):
-                continue
-            proc = slot["proc"]
             try:
-                rc = proc.poll()
+                self._reap_one(slot, now)
+            except Exception as e:
+                self._recover_reap_failure(slot, now, e)
+
+    def _recover_reap_failure(self, slot: dict, now: float, exc: Exception) -> None:
+        """收割某任务时出现未预期异常：尽量收尾为失败并写 ERROR，保证主循环继续。"""
+        entry = slot.get("entry") or {}
+        name = str(entry.get("name") or "?")
+        try:
+            log.write("任务「%s」结束处理异常，按失败收尾：%s\n%s"
+                      % (name, exc, traceback.format_exc()), "ERROR")
+        except Exception:
+            pass
+        iid = entry.get("item_id")
+        try:
+            if iid is not None:
+                self.running.pop(iid, None)
+        except Exception:
+            pass
+        proc = slot.get("proc")
+        try:
+            if proc is not None and proc.poll() is None:
+                self._kill(getattr(proc, "pid", 0))
+        except Exception:
+            pass
+        tail = ""
+        try:
+            tail = read_output_tail(proc)
+        except Exception:
+            tail = ""
+        try:
+            cleanup_output_tail(proc)
+        except Exception:
+            pass
+        detail = "结束处理异常：%s" % exc
+        try:
+            entry["ended_at"] = format_time(now)
+            entry["elapsed_sec"] = max(0, int(now - float(slot.get("started_at") or now)))
+            entry["status"] = "failed"
+            entry["detail"] = detail
+        except Exception:
+            pass
+        try:
+            self._close_task_script(slot)
+        except Exception:
+            pass
+        try:
+            self._close_task_game(entry)
+        except Exception:
+            pass
+        try:
+            self._on_failure(entry, format_time(now), "failed", detail, tail=tail)
+        except Exception:
+            # 连失败落账都异常：至少保证条目与状态文件不悬空
+            try:
+                self._entry_ev(entry)
+                self._save()
             except Exception:
-                rc = -1
-            if rc is not None and slot.get("proc_rc") is None:
-                slot["proc_rc"] = rc
-            elapsed = now - slot["started_at"]
-            # v1.10.53：失败输出早判 / 输出静默看门狗（进程还活着时提前止损，不等超时）
+                pass
+
+    def _reap_one(self, slot: dict, now: float) -> None:
+        entry = slot["entry"]
+        # v1.10.50：龙息神迹任务先看 WeGame 登录窗口（持续 20 秒才结束任务）
+        if _is_dragonheir_entry(entry) and self._wegame_login_check(slot, now):
+            return
+        proc = slot["proc"]
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = -1
+        if rc is not None and slot.get("proc_rc") is None:
+            slot["proc_rc"] = rc
+        elapsed = now - slot["started_at"]
+        # v1.10.53：失败输出早判 / 输出静默看门狗（进程还活着时提前止损，不等超时）
+        if rc is None:
+            early = self._probe_output(slot, now)
+            if early:
+                try:
+                    self._kill(getattr(proc, "pid", 0))
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                try:
+                    rc = proc.poll()
+                except Exception:
+                    rc = None
+                if slot.get("proc_rc") is None:
+                    slot["proc_rc"] = rc
+                self._complete(slot, now, rc=rc, ok=False, detail=early[1])
+                return
+        if elapsed >= slot["timeout_sec"]:
             if rc is None:
-                early = self._probe_output(slot, now)
-                if early:
-                    try:
-                        self._kill(getattr(proc, "pid", 0))
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-                    try:
-                        rc = proc.poll()
-                    except Exception:
-                        rc = None
-                    if slot.get("proc_rc") is None:
-                        slot["proc_rc"] = rc
-                    self._complete(slot, now, rc=rc, ok=False, detail=early[1])
-                    continue
-            if elapsed >= slot["timeout_sec"]:
-                if rc is None:
-                    try:
-                        self._kill(getattr(proc, "pid", 0))
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-                    try:
-                        rc = proc.poll()
-                    except Exception:
-                        rc = None
-                self._complete(slot, now, rc=rc, timeout=True)
-                continue
-            act, detail = self._judge_finish(slot, rc, elapsed, now)
-            # v1.10.53：输出里出现过强失败标记（如「任务流程失败」「停止前状态：FAILED」）
-            # 时，即使进程 0 码退出 / 游戏进程退出被旧口径判完成，也按失败记
-            if (act == "done" and self.fail_detect and slot.get("fail_hit_strong")
-                    and slot.get("fail_hit")):
-                act = "fail"
-                detail = "检测到失败输出「%s」，判定失败" % slot.get("fail_hit")
-            if act in ("done", "fail"):
-                self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
+                try:
+                    self._kill(getattr(proc, "pid", 0))
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                try:
+                    rc = proc.poll()
+                except Exception:
+                    rc = None
+            self._complete(slot, now, rc=rc, timeout=True)
+            return
+        act, detail = self._judge_finish(slot, rc, elapsed, now)
+        # v1.10.53：输出里出现过强失败标记（如「任务流程失败」「停止前状态：FAILED」）
+        # 时，即使进程 0 码退出 / 游戏进程退出被旧口径判完成，也按失败记
+        if (act == "done" and self.fail_detect and slot.get("fail_hit_strong")
+                and slot.get("fail_hit")):
+            act = "fail"
+            detail = "检测到失败输出「%s」，判定失败" % slot.get("fail_hit")
+        if act in ("done", "fail"):
+            self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
 
     def _probe_output(self, slot: dict, now: float):
         """v1.10.53：读任务输出临时文件做两件事（无输出文件时跳过）：
@@ -3397,6 +3495,26 @@ class QueueRunner:
             pass
         self._complete(slot, now, rc=rc, ok=False, detail=detail)
 
+    def _try_start(self, entry: dict, now: float) -> None:
+        """启动单个任务（v1.10.54 异常隔离：启动阶段未预期异常记为失败，不拖垮调度）。"""
+        name = str(entry.get("name") or "?")
+        try:
+            self._start(entry, now)
+        except Exception as e:
+            try:
+                log.write("任务「%s」启动阶段异常：%s\n%s"
+                          % (name, e, traceback.format_exc()), "ERROR")
+            except Exception:
+                pass
+            try:
+                entry["ended_at"] = format_time(now)
+                entry["status"] = "failed"
+                entry["detail"] = "启动异常：%s" % e
+                self._entry_ev(entry)
+                self._save()
+            except Exception:
+                pass
+
     def _fill(self, now: float) -> None:
         """调度决策（v1.10.15 规则）。
 
@@ -3433,10 +3551,10 @@ class QueueRunner:
                     if alt is None:
                         break
                     self.pending.remove(alt)
-                    self._start(alt, now)
+                    self._try_start(alt, now)
                     continue
                 entry = self.pending.pop(0)
-                self._start(entry, now)
+                self._try_start(entry, now)
                 continue
             fg_running = any(s["entry"].get("kind") == SCHED_FG
                              for s in self.running.values())
@@ -3453,7 +3571,7 @@ class QueueRunner:
                 if fg_running:
                     break
                 entry = self._pop_pending(SCHED_BG, now)
-                self._start(entry, now)
+                self._try_start(entry, now)
                 if has_fg:
                     if not self._gate_armed:
                         self.gate_until = now + self.bg_delay
@@ -3465,7 +3583,7 @@ class QueueRunner:
                 if not self._fg_gate_open(now, bg_running):
                     break
                 entry = self._pop_pending(SCHED_FG, now)
-                self._start(entry, now)
+                self._try_start(entry, now)
                 self._gate_armed = False
                 self._gate_gp = []
                 continue
@@ -3483,7 +3601,7 @@ class QueueRunner:
                 if hit is None:
                     break          # 剩的都是同设备（同游戏）后台：等它结束
                 self.pending.remove(hit)
-                self._start(hit, now)
+                self._try_start(hit, now)
                 continue
             break
 
@@ -3883,6 +4001,23 @@ class QueueRunner:
             log.write("任务「%s」结束：已清理 ACE 反作弊残留（%s）"
                       % (name, "、".join(stopped or running)))
 
+    def _forensics_async(self, entry: dict) -> None:
+        """v1.10.54：失败现场取证放后台守护线程（截屏约 0.1–0.2 秒）——不在主调度
+        线程里同步做，避免拖慢失败重跑与下一拍收割；传入条目快照，日志仍走线程
+        安全的 log.write，任何异常吞掉不影响队列。"""
+        snap = dict(entry or {})
+
+        def _run():
+            try:
+                self._write_forensics(snap)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_run, name="dc-forensics", daemon=True).start()
+        except Exception:
+            pass
+
     def _write_forensics(self, entry: dict) -> None:
         """失败/超时现场取证：截屏 + 前台窗口 + 可见窗口 + ACE 状态 + 相关进程。"""
         name = str(entry.get("name") or "")
@@ -4241,7 +4376,7 @@ class QueueRunner:
         # v1.10.53：失败/超时现场取证（截屏 + 前台窗口 + ACE 状态 + 相关进程）
         if self.failshot:
             try:
-                self._write_forensics(entry)
+                self._forensics_async(entry)
             except Exception:
                 pass
         cur = item_state(self.state, iid)

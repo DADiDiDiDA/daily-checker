@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import winreg
 from typing import Optional
 
@@ -391,16 +392,40 @@ class QueueWorker(QThread):
             self.runner._emit = lambda ev: self.event.emit(ev)
             summary = self.runner.run()
         except Exception as e:
-            qe.log.write("队列运行器异常：%s" % e, "ERROR")
-            summary = {"run_id": "", "trigger": self.trigger, "status": "failed",
-                       "started_at": "", "ended_at": "", "fatal": str(e),
-                       "entries": []}
+            # v1.10.54：队列线程任何未捕获异常都写完整堆栈，并拼一份含条目的失败
+            # 汇总给主窗口收尾——否则 done 不发、界面永远停在「运行中」。
+            try:
+                qe.log.write("队列运行器异常：%s\n%s" % (e, traceback.format_exc()),
+                             "ERROR")
+            except Exception:
+                pass
+            last = getattr(self.runner, "last_run", None)
+            entries = []
+            if isinstance(last, dict) and isinstance(last.get("entries"), list):
+                entries = [dict(x) for x in last["entries"] if isinstance(x, dict)]
+            else:
+                entries = [dict(x) for x in getattr(self.runner, "entries", [])
+                           if isinstance(x, dict)]
+            for x in entries:
+                if x.get("status") in ("pending", "running"):
+                    x["status"] = "failed"
+                    x["detail"] = "队列运行器异常中止：%s" % e
+            rid = str(getattr(self.runner, "run_id", "") or "")
+            summary = {"run_id": rid, "trigger": self.trigger, "status": "failed",
+                       "started_at": "", "ended_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "fatal": "%s: %s" % (type(e).__name__, e),
+                       "entries": entries,
+                       "last_run": {"run_id": rid, "trigger": self.trigger,
+                                    "status": "failed", "entries": entries}}
         finally:
             try:
                 qe.log.set_sink(prev_sink)
             except Exception:
                 pass
-        self.done.emit(summary)
+        try:
+            self.done.emit(summary)
+        except Exception:
+            pass
 
 
 class SingleCheckWorker(QThread):
@@ -4890,6 +4915,33 @@ def main() -> int:
 _CRASH_SEEN = {"key": None, "t": 0.0, "skipped": 0}
 
 
+def _write_crash_text(text: str) -> None:
+    """把已格式化的异常文本追加进 config/crash.log（1MB 轮转 + 600 行封顶）。
+
+    v1.10.54：从 _excepthook 抽出来，后台线程 / unraisable / 顶层启动异常共用。"""
+    path = os.path.join(core.config_dir(), "crash.log")
+    try:
+        if os.path.getsize(path) > 1024 * 1024:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n===== %s =====\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+        # 兜底截断：60 秒折叠只挡「同位置」刷屏，不同位置的异常轮流出现时
+        # 每条仍完整落盘，长跑会无限累积。600 行封顶，与保存日志的截断一致。
+        # 注意不能用字节数估算行数（短异常行 600 行只有几 KB，估算会漏截），
+        # 异常本身是低频事件，全量读开销可忽略。
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > 600:
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-600:])
+    except Exception:
+        pass
+
+
 def _excepthook(exc_type, exc, tb):
     """Qt 事件循环里的异常不会冒到 main()，必须挂 excepthook 才能留下日志。
 
@@ -4912,39 +4964,64 @@ def _excepthook(exc_type, exc, tb):
     text = "".join(traceback.format_exception(exc_type, exc, tb))
     if folded:
         text = "（同类异常在最近 60 秒内又发生 %d 次，已折叠）\n%s" % (folded, text)
-    path = os.path.join(core.config_dir(), "crash.log")
-    try:
-        if os.path.getsize(path) > 1024 * 1024:
-            os.replace(path, path + ".1")
-    except OSError:
-        pass
-    try:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{text}")
-        # 兜底截断：60 秒折叠只挡「同位置」刷屏，不同位置的异常轮流出现时
-        # 每条仍完整落盘，长跑会无限累积。600 行封顶，与保存日志的截断一致。
-        # 注意不能用字节数估算行数（短异常行 600 行只有几 KB，估算会漏截），
-        # 异常本身是低频事件（60 秒折叠后每分钟最多一条），全量读开销可忽略。
-        with open(path, encoding="utf-8") as f:
-            lines = f.readlines()
-        if len(lines) > 600:
-            with open(path, "w", encoding="utf-8") as f:
-                f.writelines(lines[-600:])
-    except Exception:
-        pass
+    _write_crash_text(text)
     sys.__excepthook__(exc_type, exc, tb)
 
 
-if __name__ == "__main__":
+def _thread_excepthook(args) -> None:
+    """v1.10.54：后台线程的未捕获异常不再静默丢失，写入 crash.log。"""
+    if getattr(args, "exc_type", None) is SystemExit:
+        return
+    import traceback
+    try:
+        name = getattr(getattr(args, "thread", None), "name", "") or "?"
+        text = "后台线程 %s 未捕获异常：\n%s" % (
+            name, "".join(traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback)))
+        _write_crash_text(text)
+    except Exception:
+        pass
+    try:
+        sys.__excepthook__(args.exc_type, args.exc_value, args.exc_traceback)
+    except Exception:
+        pass
+
+
+def _unraisable_hook(unraisable) -> None:
+    """v1.10.54：__del__ / 弱引用回调等无法抛出的异常（unraisable）也留痕。"""
+    import traceback
+    try:
+        text = "无法抛出的异常（unraisable，对象 %r）：\n%s" % (
+            getattr(unraisable, "object", None),
+            "".join(traceback.format_exception(
+                unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback)))
+        _write_crash_text(text)
+    except Exception:
+        pass
+
+
+def install_crash_hooks() -> None:
+    """安装全局异常钩子：主线程 / 后台线程 / unraisable 异常全部进 crash.log。"""
     sys.excepthook = _excepthook
     try:
-        sys.exit(main())
+        threading.excepthook = _thread_excepthook
     except Exception:
+        pass
+    try:
+        sys.unraisablehook = _unraisable_hook
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    install_crash_hooks()
+    try:
+        sys.exit(main())
+    except Exception as e:
         import traceback
+        _write_crash_text(traceback.format_exc())
         try:
-            log_path = os.path.join(core.config_dir(), "crash.log")
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(traceback.format_exc())
+            _show_error_box("日常检查器启动或运行失败：%s\n\n详细信息见 config/crash.log" % e)
         except Exception:
             pass
-        raise
+        sys.exit(1)
