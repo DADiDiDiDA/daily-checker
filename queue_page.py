@@ -1358,7 +1358,7 @@ class GlobalSettingsDialog(ThemedDialog):
                 if s.get("repeat_line_limit") is not None else 50),
             0, 1000, 10, " 行", 116)
         _row(self.body, "连续重复行判失败", self.spin_repeat,
-             "0 = 关闭；归一化后连续相同行数达阈值即终止任务")
+             "0 = 关闭；连续相同行数达阈值且持续 3 分钟才终止任务")
         self.sw_fail_detect = ToggleSwitch(bool(s.get("fail_detect", True)))
         fdrow = QHBoxLayout()
         fdrow.setSpacing(10)
@@ -1376,7 +1376,9 @@ class GlobalSettingsDialog(ThemedDialog):
             "输出中出现「任务流程失败」「停止前状态：FAILED/NOT_STARTED」等标记时，"
             "等宽限秒数后进程仍未退出即提前结束并按失败记（不等超时）；"
             "静默看门狗同时监控队列输出流与任务自身自动化日志，两者都超过阈值无变化才判卡死，"
-            "任一通道只要产出过内容即启用；连续重复行按去时间戳/进程号/数字后的行文本计数。",
+            "任一通道只要产出过内容即启用；连续重复行按去时间戳/进程号/数字后的行文本计数，"
+            "且须持续 3 分钟（MuMu 高频轮询行须连续 500 行并持续 3 分钟）才判卡死，"
+            "避免启动阶段高速刷屏误杀。",
             10, "text_muted", wrap=True))
         self.sw_failshot = ToggleSwitch(bool(s.get("failshot", True)))
         fsrow = QHBoxLayout()

@@ -65,11 +65,12 @@ FAIL_OUTPUT_STRONG = (
 )
 # 软信号：单条警告本身不一定判死（可能是可恢复的网络抖动），但持续刷屏说明卡住，
 # 等待宽限期后仍未退出才提前结束；不覆盖进程自然退出的返回码判定。
-FAIL_OUTPUT_SOFT = (
-    r"代理设置的SSL验证错误",
-)
+# v1.10.57：移除「代理设置的SSL验证错误」——实测 MFAAvalonia 全系列实例启动后
+# 固定触发约 10 行 .NET 未观察任务异常（后台网络检查），任务本身仍正常执行；
+# 旧版把它当软失败信号会误杀前台任务。真正的卡死由双通道静默看门狗兜底。
+FAIL_OUTPUT_SOFT = ()
 _FAIL_STRONG_RE = re.compile("|".join(FAIL_OUTPUT_STRONG))
-_FAIL_SOFT_RE = re.compile("|".join(FAIL_OUTPUT_SOFT))
+_FAIL_SOFT_RE = re.compile("|".join(FAIL_OUTPUT_SOFT) or r"(?!)")
 
 # 日志静默看门狗：N 分钟（v1.10.56 默认 3）无新日志判卡死；到一半时先 WARN。
 # 同时监控 DC 捕获的输出流与任务自身自动化日志（两者都静默才判），
@@ -78,6 +79,15 @@ SILENCE_WARN_RATIO = 0.5
 # v1.10.56：归一化后连续 N 行完全相同（去时间戳/进程号/数字）判重试循环失败
 DEFAULT_REPEAT_LINE_LIMIT = 50
 REPEAT_NORM_MAX = 220
+# v1.10.57：重复行必须同时满足最小持续时长，避免 MuMuPlayerExtras 等
+# 高频轮询在数秒内刷出 50 行被误判卡死（实测 3.6 秒 101 行）。
+DEFAULT_REPEAT_MIN_SEC = 180.0
+POLL_REPEAT_LINE_LIMIT = 500
+REPEAT_POLL_PATTERNS = (
+    r"MuMuPlayerExtras::get_display_id",
+    r"\[display_id=#?\]",
+)
+_REPEAT_POLL_RE = re.compile("|".join(REPEAT_POLL_PATTERNS), re.I)
 AUTO_LOG_SCAN_INTERVAL = 2.0
 # 自适应超时：按最近成功耗时 2×P90 估算，下限 20 分钟、上限为默认/手动超时
 ADAPTIVE_MIN_SAMPLES = 3
@@ -2375,10 +2385,15 @@ def _top_windows() -> list:
 
 
 # v1.10.56：重复运行弹窗自动关闭（拦截残留实例后仍出现的模态框）
+# v1.10.57：移除过宽的「已启动」，并增加正常提示排除词，防止误关 MFA
+# 「启动时间较长，尚未打开窗口」等无害启动提示。
 POPUP_KEYWORDS = (
     "请勿执行两次", "请勿重复", "重复运行", "重复执行", "已在运行", "已经运行",
-    "不要重复", "请勿再次", "已启动", "只能运行一个", "单实例",
+    "不要重复", "请勿再次", "只能运行一个", "单实例",
     "already running", "do not run", "running twice", "multiple instance",
+)
+POPUP_EXCLUDE_KEYWORDS = (
+    "启动时间较长", "尚未打开窗口", "等待主窗口显示",
 )
 
 def _running_exe_paths(want_names=None) -> dict:
@@ -2471,6 +2486,8 @@ def _find_popup_window(pid_set, skip_hwnds=None) -> tuple:
                 continue
             txt = _popup_text_of(hwnd)
             low = txt.lower()
+            if any(x.lower() in low for x in POPUP_EXCLUDE_KEYWORDS):
+                continue
             if any(k.lower() in low for k in POPUP_KEYWORDS):
                 return int(hwnd), txt[:160]
     except Exception:
@@ -2953,17 +2970,39 @@ def _norm_log_line(line: str) -> str:
 
 
 class _RepeatLineDetector:
-    """连续相同日志行检测：归一化后连续 limit 行相同即返回 (行文本, 次数)。"""
+    """连续相同日志行检测：归一化后连续 limit 行相同且持续 min_sec 才返回命中。
 
-    def __init__(self, limit: int = DEFAULT_REPEAT_LINE_LIMIT):
+    v1.10.57：
+    - 行数与时间双门槛，避免 MuMu 连接期数秒内刷出 50 行高频轮询被误杀；
+    - 已知高频轮询行（REPEAT_POLL_PATTERNS）使用更高的 poll_limit，但持续
+      卡死数分钟仍可检出（保留对 M9A get_display_id 卡死的识别能力）。
+    - now 由调用方传入（与探测节拍一致）；省略时用 time.monotonic()。
+    """
+
+    def __init__(self, limit: int = DEFAULT_REPEAT_LINE_LIMIT,
+                 min_sec: float = DEFAULT_REPEAT_MIN_SEC,
+                 poll_limit: int = POLL_REPEAT_LINE_LIMIT):
         self.limit = max(0, int(limit or 0))
+        self.min_sec = max(0.0, float(min_sec if min_sec is not None else 0.0))
+        self.poll_limit = max(self.limit, int(poll_limit or self.limit))
         self.last = ""
         self.streak = 0
+        self.since = None
         self.hit = ""
 
-    def feed(self, text: str):
+    def _reset(self) -> None:
+        self.last = ""
+        self.streak = 0
+        self.since = None
+
+    def feed(self, text: str, now=None):
         if self.limit <= 0 or not text:
             return None
+        if now is None:
+            now = time.monotonic()
+        now = float(now)
+        if self.since is not None and now < self.since:
+            self.since = now      # 系统时钟回拨保护
         for line in str(text).splitlines():
             n = _norm_log_line(line)
             if not n:
@@ -2973,7 +3012,12 @@ class _RepeatLineDetector:
             else:
                 self.last = n
                 self.streak = 1
-            if self.streak >= self.limit:
+                self.since = now
+            if self.since is None:
+                self.since = now
+            is_poll = bool(_REPEAT_POLL_RE.search(n))
+            need = self.poll_limit if is_poll else self.limit
+            if self.streak >= need and (now - self.since) >= self.min_sec:
                 self.hit = n
                 return (n, self.streak)
         return None
@@ -3730,12 +3774,13 @@ class QueueRunner:
                     slot["last_auto_ts"] = now
                     slot["auto_log_seen"] = True
                     det = slot.get("rep_auto")
-                    hit = det.feed(txt) if det is not None else None
+                    hit = det.feed(txt, now) if det is not None else None
                     if hit:
+                        dur = max(0.0, now - float(det.since or now))
                         return ("repeat_line",
-                                "自动化日志连续 %d 行重复（%s），判定卡死"
-                                "（提前结束，不等超时）"
-                                % (hit[1], hit[0][:80]))
+                                "自动化日志连续 %d 行重复（%s），持续 %.1f 分钟，"
+                                "判定卡死（提前结束，不等超时）"
+                                % (hit[1], hit[0][:80], dur / 60.0))
         return None
 
     def _probe_output(self, slot: dict, now: float):
@@ -3743,8 +3788,9 @@ class QueueRunner:
 
         1) 失败输出早判：命中强/软失败标记后等 fail_detect_grace_sec 秒，进程仍不退
            就返回提前结束原因；强信号还会覆盖进程自然退出的「完成」判定（见 _reap）。
-        2) 连续重复行判失败：任一通道归一化后连续 repeat_line_limit 行相同，判定
-           自动化陷入重试循环，立即终止该任务。
+        2) 连续重复行判失败：任一通道归一化后连续 repeat_line_limit 行相同且持续
+           DEFAULT_REPEAT_MIN_SEC 秒（高频轮询行需 POLL_REPEAT_LINE_LIMIT 行），
+           判定自动化陷入重试循环并终止该任务；短时高速刷屏不误杀。
         3) 双通道静默看门狗：任一通道产出过内容后启用，两个通道同时静默
            silence_sec（默认 3 分钟）才判定卡死（纯 GUI 无输出程序不误杀）。
         返回 (kind, detail) 或 None。
@@ -3762,11 +3808,13 @@ class QueueRunner:
                 slot["last_out_ts"] = now
                 slot["out_seen"] = True
                 det = slot.get("rep_out")
-                hit = det.feed(_read_range_text(path, prev, size)) if det else None
+                hit = det.feed(_read_range_text(path, prev, size), now) if det else None
                 if hit:
+                    dur = max(0.0, now - float(det.since or now))
                     return ("repeat_line",
-                            "任务输出连续 %d 行重复（%s），判定卡死"
-                            "（提前结束，不等超时）" % (hit[1], hit[0][:80]))
+                            "任务输出连续 %d 行重复（%s），持续 %.1f 分钟，"
+                            "判定卡死（提前结束，不等超时）"
+                            % (hit[1], hit[0][:80], dur / 60.0))
             if self.fail_detect and not slot.get("fail_hit_strong"):
                 if (not slot.get("scan_done")) or size != slot.get("scan_size"):
                     slot["scan_size"] = size
