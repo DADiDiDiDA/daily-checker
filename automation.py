@@ -1824,3 +1824,99 @@ def shutdown_mumu_device(manager: str, index: int, timeout: float = 20.0) -> boo
         if attempt == 0:
             time.sleep(0.5)
     return False
+
+
+# ==================== MuMu 关闭兜底（v1.10.53） ====================
+
+def _tcp_port_open(port: int, timeout: float = 0.25) -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _listen_pids_on_port(port: int) -> list:
+    """解析 `netstat -ano -p tcp`：本机 port 上处于 LISTENING 的 PID 列表。"""
+    out = []
+    try:
+        r = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                           creationflags=CREATE_NO_WINDOW,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=8)
+        if r.returncode != 0 or not r.stdout:
+            return out
+        try:
+            txt = r.stdout.decode("gbk", "replace")
+        except Exception:
+            txt = r.stdout.decode("utf-8", "replace")
+        want = str(int(port))
+        for ln in txt.splitlines():
+            parts = ln.split()
+            if len(parts) < 5 or parts[0].upper() != "TCP":
+                continue
+            if parts[1].rsplit(":", 1)[-1] != want:
+                continue
+            # 中文/英文系统状态列均输出 LISTENING；再兜底看外部地址端口是否为 0
+            if not (parts[3].upper() == "LISTENING" or parts[2].endswith(":0")):
+                continue
+            try:
+                pid = int(parts[4])
+            except ValueError:
+                continue
+            if pid > 0 and pid not in out:
+                out.append(pid)
+    except Exception:
+        pass
+    return out
+
+
+def force_close_mumu_device(index: int, manager: str = "", timeout: float = 6.0):
+    """MuMu 设备优雅关闭失败后的兜底：结束该设备 adb 端口对应的模拟器进程。
+
+    只杀「监听 16384+32×index 且进程名属于模拟器」的 PID——多开共用同名进程
+    （MuMuNxDevice.exe）时不会连坐其它设备。返回 (ok, detail)。
+    """
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return False, "多开号无效"
+    port = 16384 + 32 * idx
+    pids = _listen_pids_on_port(port)
+    if not pids:
+        return False, "未找到监听 adb 端口 %d 的设备进程" % port
+    table = {}
+    try:
+        for p, _pp, exe in process_table():
+            table[int(p)] = str(exe or "")
+    except Exception:
+        table = {}
+    killed = []
+    skipped = []
+    for pid in pids:
+        exe = table.get(pid, "")
+        if exe and not is_emulator_process(exe):
+            skipped.append("%d(%s)" % (pid, exe))
+            continue
+        try:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                           creationflags=CREATE_NO_WINDOW,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10)
+            killed.append(pid)
+        except Exception:
+            pass
+    if not killed:
+        return False, ("端口 %d 的进程不是模拟器进程，未结束：%s" % (port, "、".join(skipped))
+                       if skipped else "结束设备进程失败（端口 %d）" % port)
+    deadline = time.time() + max(0.5, float(timeout))
+    while time.time() < deadline:
+        if not _tcp_port_open(port):
+            break
+        time.sleep(0.25)
+    still_open = _tcp_port_open(port)
+    msg = "已结束 PID %s（adb 端口 %d）" % ("、".join(str(p) for p in killed), port)
+    if still_open:
+        msg += "，但端口仍被占用"
+    return (not still_open), msg

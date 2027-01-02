@@ -2092,6 +2092,12 @@ class MainWindow(QWidget):
                 if self.queue_win is not None:
                     self.queue_win.append_log(ev.get("line") or "")
                 self.page_logs.queue_line.emit(ev.get("line") or "")
+            elif kind == "session_warn":
+                # v1.10.53：会话锁定/断开 / ACE 残留告警（日志已由 log 事件写入）
+                ln = str(ev.get("line") or "")
+                if ln:
+                    self.page_queue.set_status(ln)
+                    self.toast.show_text(ln, ok=False)
             elif kind == "plan":
                 # 运行中加入任务：整份执行列表更新（执行窗口/通知序号同步刷新）
                 if self.queue_win is not None:
@@ -2133,7 +2139,12 @@ class MainWindow(QWidget):
         status = summary.get("status") or "failed"
         entries = summary.get("entries") or []
         n_done = sum(1 for e in entries if e.get("status") == "done")
-        n_bad = sum(1 for e in entries if e.get("status") in ("failed", "timeout"))
+        # v1.10.53：未执行（定时暂停/停止/依赖失败等）单独一栏，不混进失败/超时
+        n_notrun = sum(1 for e in entries
+                       if str(e.get("detail") or "").startswith("未执行"))
+        n_bad = sum(1 for e in entries
+                    if e.get("status") in ("failed", "timeout")
+                    and not str(e.get("detail") or "").startswith("未执行"))
         n_skip = sum(1 for e in entries if e.get("status") == "skipped")
         if status == "done":
             if not entries:
@@ -2143,9 +2154,16 @@ class MainWindow(QWidget):
             else:
                 msg = "队列执行完成：%d 项全部成功" % n_done
         elif status == "stopped":
-            msg = "队列已停止：完成 %d，失败/未执行 %d" % (n_done, n_bad)
+            if n_notrun:
+                msg = "队列已停止：完成 %d，失败 %d，未执行 %d" % (n_done, n_bad, n_notrun)
+            else:
+                msg = "队列已停止：完成 %d，失败/未执行 %d" % (n_done, n_bad + n_notrun)
         else:
-            msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad)
+            if n_notrun:
+                msg = "队列执行结束：完成 %d，失败/超时 %d，未执行 %d" % (
+                    n_done, n_bad, n_notrun)
+            else:
+                msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad + n_notrun)
         self.page_queue.set_status(msg + "（日志：queue_logs/）")
         self.toast.show_text(msg, ok=(status == "done"))
         # v1.10.35：本轮有条目才发汇总（CLI 无可执行任务时不再发空汇总）
@@ -2542,6 +2560,12 @@ class MainWindow(QWidget):
             return
         w = getattr(self, "queue_worker", None)
         if w is not None and w.isRunning():
+            # v1.10.53：停止原因改写为「定时强制暂停」——未执行/强杀条目的说明与
+            # 日志不再混写成「用户停止」，与手动点停止区分
+            try:
+                w.runner.set_stop_reason("定时强制暂停")
+            except Exception:
+                pass
             w.cancel.set()
             self.page_queue.set_status("定时强制暂停：正在强杀当前任务并清理脚本/游戏…")
             if self.queue_win is not None:
@@ -4576,12 +4600,68 @@ def parse_cli(argv: list) -> dict:
     return out
 
 
+ELEVATE_RETRY_ARG = "--elevated-retry"   # v1.10.53：提权重启后带回的防循环标记（不对外公开）
+
+
+def _show_error_box(text: str, title: str = "") -> None:
+    """无主窗口时的系统错误弹框（测试可替换为 no-op）。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(0, str(text), title or core.APP_NAME, 0x10)
+    except Exception:
+        pass
+
+
+def _ensure_admin() -> Optional[int]:
+    """v1.10.53：程序必须管理员运行——未提权时自动请求以管理员身份重启自己。
+
+    - 打包版由 exe 清单（spec 的 uac_admin=True）在启动前强制 UAC 提权，这里直接
+      返回 None；
+    - 源码方式（python app.py）或清单未生效时，用 ShellExecuteW("runas") 拉起
+      管理员实例并让当前进程退出（返回 0）；用户拒绝 UAC 或提权失败返回 5。
+    返回 None 表示已是管理员、继续启动。"""
+    if os.name != "nt":
+        return None
+    argv = list(sys.argv[1:])
+    if ELEVATE_RETRY_ARG in argv:
+        sys.argv = [sys.argv[0]] + [a for a in argv if a != ELEVATE_RETRY_ARG]
+    try:
+        import sysprobe
+        if sysprobe.is_elevated():
+            return None
+    except Exception:
+        return None                      # 探针异常不阻塞（打包版清单已兜底）
+    if ELEVATE_RETRY_ARG in argv:
+        msg = ("本程序必须以管理员身份运行，但当前仍未取得管理员权限（UAC 被拒绝，"
+               "或当前账户不是管理员）。请右键程序选择「以管理员身份运行」。")
+        _cli_out(msg)
+        _show_error_box(msg)
+        return 5
+    try:
+        ok, err = sysprobe.relaunch_as_admin(argv + [ELEVATE_RETRY_ARG])
+    except Exception as e:
+        ok, err = False, str(e)
+    if ok:
+        return 0
+    msg = ("本程序必须以管理员身份运行，自动请求管理员权限失败：%s。"
+           "请右键程序选择「以管理员身份运行」。" % (err or "未知原因"))
+    _cli_out(msg)
+    _show_error_box(msg)
+    return 5
+
+
 def main() -> int:
+    # v1.10.53：必须管理员运行（所有结束进程 / 关闭模拟器 / 停 ACE 服务等操作均以
+    # 管理员身份执行）；未提权时自动以管理员身份重启，当前进程直接退出
+    admin_rc = _ensure_admin()
+    if admin_rc is not None:
+        return admin_rc
     # 一次性迁移旧版误用的开机自启注册表值名（升级用户无需手动处理）
     autostart.migrate_legacy_value()
     parsed = parse_cli(sys.argv[1:])
     if parsed["help"]:
         _cli_out("用法: DailyChecker.exe [选项]\n"
+              "说明: 本程序必须以管理员身份运行（启动时自动请求 UAC 提权，\n"
+              "      源码方式 python app.py 会自动以管理员身份重启自己）。\n"
               "  --check       启动后立即执行一轮检查\n"
               "  --notify      检查完成后发送钉钉通知（配合 --check）\n"
               "  --run-queue   运行当前可执行队列（不显示主窗口，只弹执行窗口）\n"

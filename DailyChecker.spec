@@ -39,6 +39,9 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    # v1.10.53：程序必须管理员运行——exe 内嵌清单要求提权（启动即弹 UAC，
+    # 结束进程 / 关闭 MuMu 设备 / 停止 ACE 服务与驱动等操作全部以管理员身份执行）
+    uac_admin=True,
     contents_directory='_internal',
 )
 

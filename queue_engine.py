@@ -50,6 +50,39 @@ SCHED_SOLO = "solo"
 # 持续超过该秒数判定需要重新登录，直接结束任务并标记失败、不自动重跑。
 WEGAME_LOGIN_CONFIRM_SEC = 20.0
 
+# ==================== 智能看护常量（v1.10.53） ====================
+
+# 失败输出早判：任务 stdout 尾部命中这些标记时说明机器人已明确失败，但进程常常
+# 挂起不退出（实测崩坏三「任务流程失败」、雷索纳斯 SSL 警告刷屏、MFAA 停止前状态
+# FAILED/NOT_STARTED）。命中后等 fail_detect_grace_sec 秒，进程仍不退就提前结束，
+# 不再干等超时。
+FAIL_OUTPUT_STRONG = (
+    r"任务流程失败",
+    r"停止前状态\s*[：:]\s*(?:FAILED|NOT_STARTED)",
+    r"Tasker\.Task\.Failed",
+)
+# 软信号：单条警告本身不一定判死（可能是可恢复的网络抖动），但持续刷屏说明卡住，
+# 等待宽限期后仍未退出才提前结束；不覆盖进程自然退出的返回码判定。
+FAIL_OUTPUT_SOFT = (
+    r"代理设置的SSL验证错误",
+)
+_FAIL_STRONG_RE = re.compile("|".join(FAIL_OUTPUT_STRONG))
+_FAIL_SOFT_RE = re.compile("|".join(FAIL_OUTPUT_SOFT))
+
+# 输出静默看门狗：N 分钟（默认 30）无新输出判卡死；到一半时先 WARN。
+# 只对「启动后确实产出过输出」的任务生效（纯 GUI 无 stdout 的程序不误杀）。
+SILENCE_WARN_RATIO = 0.5
+# 自适应超时：按最近成功耗时 2×P90 估算，下限 20 分钟、上限为默认/手动超时
+ADAPTIVE_MIN_SAMPLES = 3
+ADAPTIVE_FLOOR_MIN = 20.0
+DURATION_HISTORY_MAX = 20
+# 失败现场取证：截屏 + 窗口 + ACE 状态，保留同队列日志（7 天）
+FAILSHOT_KEEP_DAYS = 7
+# 切前台守卫失败态日志节流（秒）：首次立即记，此后同状态每 5 分钟记一次
+FG_FAIL_LOG_INTERVAL = 300.0
+# 会话锁定检测节流（秒）
+SESSION_CHECK_INTERVAL = 10.0
+
 
 def _is_dragonheir_entry(entry: dict) -> bool:
     """任务是否对应龙息神迹（名称/程序/路径/游戏进程任一命中）。"""
@@ -101,6 +134,14 @@ DEFAULT_SETTINGS = {
     "force_pause_rules": [],
     # 定时强制暂停后，执行电源动作前的倒计时秒数（可取消）
     "force_pause_delay_sec": 30,
+    # v1.10.53 智能看护：按历史耗时自适应超时 / 输出静默看门狗 / 失败输出早判 /
+    # 失败与超时现场取证 / 任务结束与前台启动前的 ACE 反作弊残留清理
+    "adaptive_timeout": True,
+    "silence_timeout_min": 30,
+    "fail_detect": True,
+    "fail_detect_grace_sec": 30,
+    "failshot": True,
+    "ace_cleanup": True,
 }
 PAUSE_ACTIONS = (
     ("stop", "仅停止队列"),
@@ -540,6 +581,15 @@ def sanitize_queue(q: dict) -> bool:
     # 重置回默认 true；wegame_login_notify 为本次新增）
     s_out["win_notify_failed"] = bool(raw_s.get("win_notify_failed", True))
     s_out["wegame_login_notify"] = bool(raw_s.get("wegame_login_notify", True))
+    # v1.10.53 智能看护设置
+    s_out["adaptive_timeout"] = bool(raw_s.get("adaptive_timeout", True))
+    stm = _to_number(raw_s.get("silence_timeout_min"), 30)
+    s_out["silence_timeout_min"] = max(0, min(240, int(stm))) if stm is not None else 30
+    s_out["fail_detect"] = bool(raw_s.get("fail_detect", True))
+    fdg = _to_number(raw_s.get("fail_detect_grace_sec"), 30)
+    s_out["fail_detect_grace_sec"] = max(5, min(600, int(fdg))) if fdg is not None else 30
+    s_out["failshot"] = bool(raw_s.get("failshot", True))
+    s_out["ace_cleanup"] = bool(raw_s.get("ace_cleanup", True))
     # v1.10.46：队列每天自动执行时刻 + 当天闸门
     s_out["queue_auto_time"] = norm_hhmm(raw_s.get("queue_auto_time")) or ""
     s_out["queue_auto_last"] = str(raw_s.get("queue_auto_last") or "").strip()[:10]
@@ -951,7 +1001,9 @@ def state_path() -> str:
 
 
 def default_state() -> dict:
-    return {"version": STATE_VERSION, "items": {}, "last_run": None, "updated_at": 0}
+    # v1.10.53：emu_dirty = 关闭失败、标记为异常待清理的 MuMu 多开号列表
+    return {"version": STATE_VERSION, "items": {}, "last_run": None,
+            "emu_dirty": [], "updated_at": 0}
 
 
 def _sanitize_state(st) -> dict:
@@ -973,11 +1025,25 @@ def _sanitize_state(st) -> dict:
             erd = v.get("extra_retry_date") if isinstance(v.get("extra_retry_date"), str) else ""
             ard = v.get("auto_rerun_date") if isinstance(v.get("auto_rerun_date"), str) else ""
             arc = v.get("auto_rerun_cycle") if isinstance(v.get("auto_rerun_cycle"), str) else ""
+            # v1.10.53：成功耗时历史（自适应超时用，按进度取整秒，保留最近 20 次）
+            durs: List[int] = []
+            if isinstance(v.get("durations"), list):
+                for x in v.get("durations"):
+                    try:
+                        n = int(float(x))
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= n <= 1440 * 60:
+                        durs.append(n)
+            durs = durs[-DURATION_HISTORY_MAX:]
+            ltail = v.get("last_output_tail") if isinstance(v.get("last_output_tail"), str) else ""
             out["items"][k] = {"last_success": ls, "last_failure": lf,
                                "fail_count": fc, "last_status": status,
                                "extra_retry_date": erd,
                                "auto_rerun_date": ard,
-                               "auto_rerun_cycle": arc}
+                               "auto_rerun_cycle": arc,
+                               "durations": durs,
+                               "last_output_tail": ltail}
     lr = st.get("last_run")
     if isinstance(lr, dict):
         entries = []
@@ -1005,6 +1071,17 @@ def _sanitize_state(st) -> dict:
             "entries": entries,
         }
     out["updated_at"] = _to_number(st.get("updated_at", 0), 0)
+    # v1.10.53：关闭失败、待清理的 MuMu 多开号
+    dirty = []
+    if isinstance(st.get("emu_dirty"), list):
+        for x in st.get("emu_dirty"):
+            try:
+                idx = int(x)
+            except (TypeError, ValueError):
+                continue
+            if idx >= 0 and idx not in dirty:
+                dirty.append(idx)
+    out["emu_dirty"] = dirty
     return out
 
 
@@ -1054,7 +1131,14 @@ def item_state(st: dict, item_id: str) -> dict:
         return {"last_success": "", "last_failure": "", "fail_count": 0,
                 "last_status": "", "extra_retry_date": "",
                 "auto_rerun_date": "", "auto_rerun_cycle": "",
-                "last_output_tail": ""}
+                "last_output_tail": "", "durations": []}
+    durs = []
+    if isinstance(v.get("durations"), list):
+        for x in v.get("durations"):
+            try:
+                durs.append(int(float(x)))
+            except (TypeError, ValueError):
+                continue
     return {
         "last_success": v.get("last_success") if isinstance(v.get("last_success"), str) else "",
         "last_failure": v.get("last_failure") if isinstance(v.get("last_failure"), str) else "",
@@ -1068,6 +1152,7 @@ def item_state(st: dict, item_id: str) -> dict:
                              if isinstance(v.get("auto_rerun_cycle"), str) else ""),
         "last_output_tail": (v.get("last_output_tail")
                              if isinstance(v.get("last_output_tail"), str) else ""),
+        "durations": durs[-DURATION_HISTORY_MAX:],
     }
 
 
@@ -1510,6 +1595,7 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "interpreter": (prog or {}).get("interpreter", "") if prog is not None else "",
             "workdir": it.get("workdir") or "",
             "timeout_min": item_timeout_min(it, settings),
+            "timeout_custom": bool(_to_number(it.get("timeout_min", 0), 0) > 0),
             "tags": list(it.get("tags") or []),
             "deps": [str(d or "").strip() for d in (it.get("deps") or [])],
             "kind": item_sched_kind(it.get("tags") or [], tag_map),
@@ -2285,19 +2371,68 @@ def _fg_window_pid() -> int:
         return 0
 
 
-def force_foreground_windows(proc_names, snapshot=None) -> list:
-    """把属于给定进程名（如前台任务的游戏进程）的可见顶层窗口强制切到前台
-    （v1.10.18，替代 v1.10.16 的后台窗口最小化——最小化会让部分程序执行异常）。
+class ForegroundResult(list):
+    """置前结果（list 子类：仍是本次置前的 hwnd 列表，兼容旧调用）。
 
-    - 当前前台窗口已属于目标进程 → 不做任何事（返回 []，避免抖动）；
-    - 找不到目标窗口 / 非 Windows → 返回 []；
+    v1.10.53：附带 detail 字段，供守卫判断「是否真的切过去了」并记录当前前台窗口：
+      already   当前前台已是目标窗口（未动作）
+      attempted 是否调用了置前 API
+      ok        复查 GetForegroundWindow 是否命中目标进程（SetForegroundWindow
+                失败是静默的，旧版不看返回值就写「已强制切到前台」）
+      reason    未动作/失败原因
+      fg_before / fg_after  {"hwnd","pid","exe","title"}
+    """
+
+    def __init__(self, items=(), detail=None):
+        super().__init__(items or ())
+        self.detail = dict(detail or {})
+
+
+def _fg_info(snap=None) -> dict:
+    """当前前台窗口 {"hwnd","pid","exe","title"}；取不到返回空字段。"""
+    info = {"hwnd": 0, "pid": 0, "exe": "", "title": ""}
+    if os.name != "nt":
+        return info
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        fg = user32.GetForegroundWindow()
+        if not fg:
+            return info
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        p = int(pid.value or 0)
+        exe = ""
+        if snap:
+            exe = next((e for _p, _pp, e in snap if int(_p) == p), "")
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(fg, buf, 256)
+        info.update({"hwnd": int(fg or 0), "pid": p, "exe": str(exe or ""),
+                     "title": str(buf.value or "").strip()[:60]})
+    except Exception:
+        pass
+    return info
+
+
+def force_foreground_windows(proc_names, snapshot=None) -> list:
+    """把属于给定进程名（如前台任务的游戏进程）的可见顶层窗口强制切到前台。
+
+    - 当前前台窗口已属于目标进程 → 不做任何事（返回空列表，detail.already）；
+    - 找不到目标窗口 / 非 Windows → 返回空列表（detail 写原因）；
     - 目标窗口最小化了先 SW_RESTORE，否则 SW_SHOW；再 BringWindowToTop +
       SetForegroundWindow（必要时 AttachThreadInput 绕过前台锁）；
-    返回本次被强制置前的窗口句柄列表。
+    - v1.10.53：调用后复查 GetForegroundWindow 是否真的命中目标进程（SetForegroundWindow
+      失败是静默的），把成功与否、切换前后前台窗口写进 detail；返回值只在确实切过去时
+      含该 hwnd。返回对象是 ForegroundResult（list 子类），旧调用按列表照常可用。
     """
     want = [n for n in (proc_names or []) if str(n or "").strip()]
     if not want or os.name != "nt":
-        return []
+        return ForegroundResult([], {"attempted": False, "reason": "无目标进程或非 Windows"})
     try:
         import ctypes
         from ctypes import wintypes
@@ -2315,37 +2450,33 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
                                              wintypes.BOOL]
         k32.GetCurrentThreadId.restype = wintypes.DWORD
     except Exception:
-        return []
+        return ForegroundResult([], {"attempted": False, "reason": "Windows API 初始化失败"})
     snap = _process_snapshot() if snapshot is None else snapshot
     exe_of = {pid: _proc_norm(exe) for pid, _ppid, exe in snap}
     # v1.10.51：支持通配符 / re: 正则（把模式解析成当前命中的真实 exe 名）
     resolved = _resolve_proc_targets(want) if any(_is_proc_pattern(x) for x in want) else want
     want_norm = {_proc_norm(n) for n in resolved}
     tgt = [(h, p) for h, p in _top_windows() if exe_of.get(p, "") in want_norm]
+    fg_before = _fg_info(snap)
+    target_txt = ", ".join(sorted(x for x in want_norm if x))
     if not tgt:
-        return []
+        return ForegroundResult([], {"attempted": False, "reason": "未找到目标窗口",
+                                     "target_exe": target_txt,
+                                     "fg_before": fg_before, "fg_after": fg_before})
     tgt_pids = {p for _h, p in tgt}
-    fg = 0
-    try:
-        fg = int(user32.GetForegroundWindow() or 0)
-    except Exception:
-        fg = 0
-    fg_pid = 0
-    if fg:
-        try:
-            d = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(fg, ctypes.byref(d))
-            fg_pid = int(d.value)
-        except Exception:
-            fg_pid = 0
-    if fg and fg_pid in tgt_pids:
-        return []                      # 前台已经是目标窗口，不动
+    if fg_before.get("pid") and int(fg_before["pid"]) in tgt_pids:
+        return ForegroundResult([], {"already": True, "ok": True,
+                                     "target_exe": target_txt,
+                                     "fg_before": fg_before, "fg_after": fg_before})
     hwnd = tgt[0][0]
+    detail = {"attempted": True, "ok": False, "target_exe": target_txt,
+              "fg_before": fg_before, "fg_after": fg_before}
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
         else:
             user32.ShowWindow(hwnd, SW_SHOW)
+        fg = int(fg_before.get("hwnd") or 0)
         cur_tid = int(k32.GetCurrentThreadId() or 0)
         fg_tid = 0
         if fg:
@@ -2360,15 +2491,35 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
             except Exception:
                 attached = False
         user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
+        detail["api_ok"] = bool(user32.SetForegroundWindow(hwnd))
         if attached:
             try:
                 user32.AttachThreadInput(cur_tid, fg_tid, False)
             except Exception:
                 pass
-    except Exception:
-        return []
-    return [hwnd]
+    except Exception as e:
+        detail["reason"] = "置前 API 异常：%s" % e
+        detail["fg_after"] = _fg_info(snap)
+        return ForegroundResult([], detail)
+    # 复查：SetForegroundWindow 的返回值不可靠，直接看 GetForegroundWindow 落在谁头上
+    fg_after = _fg_info(snap)
+    ok = (int(fg_after.get("pid") or 0) in tgt_pids
+          or int(fg_after.get("hwnd") or 0) == int(hwnd))
+    if not ok:
+        for _ in range(3):
+            time.sleep(0.03)
+            fg_after = _fg_info(snap)
+            if (int(fg_after.get("pid") or 0) in tgt_pids
+                    or int(fg_after.get("hwnd") or 0) == int(hwnd)):
+                ok = True
+                break
+    detail["ok"] = bool(ok)
+    detail["fg_after"] = fg_after
+    if not ok:
+        detail["reason"] = ("SetForegroundWindow 返回失败"
+                            if not detail.get("api_ok")
+                            else "SetForegroundWindow 已调用但前台未切换")
+    return ForegroundResult([int(hwnd)] if ok else [], detail)
 
 
 def _default_spawn(entry: dict):
@@ -2499,6 +2650,126 @@ def cleanup_output_tail(proc) -> None:
         pass
 
 
+# ==================== 智能看护辅助（v1.10.53） ====================
+
+def _read_tail_text(path: str, max_bytes: int = TAIL_READ_BYTES) -> str:
+    """读取输出临时文件末尾并解码（UTF-8 失败回退 GBK），失败返回空串。"""
+    try:
+        if not path or not os.path.exists(path):
+            return ""
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - int(max_bytes)))
+            raw = f.read()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", "replace")
+
+
+def scan_fail_output(text: str):
+    """在任务输出里找失败标记：返回 (命中片段, 是否强信号) | None。"""
+    if not text:
+        return None
+    m = _FAIL_STRONG_RE.search(text)
+    if m:
+        return (str(m.group(0))[:40], True)
+    m = _FAIL_SOFT_RE.search(text)
+    if m:
+        return (str(m.group(0))[:40], False)
+    return None
+
+
+def _is_endfield_entry(entry: dict) -> bool:
+    """任务是否对应终末地（ACE 反作弊在启动时装载内核驱动）。"""
+    e = entry or {}
+    txt = " ".join(str(e.get(k) or "") for k in (
+        "name", "program", "path", "game_process", "args")).lower()
+    return ("终末地" in txt) or ("endfield" in txt) or ("maaend" in txt)
+
+
+def failshots_dir() -> str:
+    """失败现场截屏目录：queue_logs/failshots/YYYY-MM-DD。"""
+    return os.path.join(log.log_dir(), "failshots", time.strftime("%Y-%m-%d"))
+
+
+def _safe_tag(name: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip())
+    return (s or "task")[:40]
+
+
+def capture_failshot(entry: dict, now: Optional[float] = None):
+    """截一张桌面图存到 failshots 目录：返回 (相对路径或"", 错误信息)。"""
+    now = time.time() if now is None else now
+    name = _safe_tag(str((entry or {}).get("name") or "task"))
+    fn = "%s_%s_a%s.png" % (name, time.strftime("%H%M%S", time.localtime(now)),
+                            int((entry or {}).get("attempt") or 0))
+    path = os.path.join(failshots_dir(), fn)
+    try:
+        import sysprobe
+        ok, err = sysprobe.capture_screen(path)
+    except Exception as e:
+        ok, err = False, str(e)
+    if ok:
+        return ("failshots/%s/%s" % (time.strftime("%Y-%m-%d", time.localtime(now)), fn)), ""
+    return "", err or "不可用"
+
+
+def cleanup_failshots(keep_days: int = FAILSHOT_KEEP_DAYS) -> int:
+    """清理超过保留天数的失败现场目录（按日期目录 mtime 判断）。"""
+    root = os.path.join(log.log_dir(), "failshots")
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    now = time.time()
+    for n in names:
+        p = os.path.join(root, n)
+        if not os.path.isdir(p):
+            continue
+        try:
+            if now - os.path.getmtime(p) > keep_days * 86400:
+                shutil.rmtree(p, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _session_probe():
+    """桌面会话锁定/断开探测：返回 (locked, detail)。（测试可替换本函数）"""
+    try:
+        import sysprobe
+        return sysprobe.session_state()
+    except Exception as e:
+        return False, "探针不可用：%s" % e
+
+
+def _ace_status() -> dict:
+    """ACE 反作弊驻留状态 {"running": [...], "details": {...}}。（测试可替换）"""
+    try:
+        import sysprobe
+        return sysprobe.ace_state()
+    except Exception:
+        return {"running": [], "details": {}}
+
+
+def _ace_try_stop() -> dict:
+    """best-effort 停止 ACE 服务/驱动。（测试可替换）"""
+    try:
+        import sysprobe
+        return sysprobe.ace_stop()
+    except Exception as e:
+        return {"attempted": [], "stopped": [], "failed": {},
+                "still_running": [], "error": str(e)}
+
+
 def _retry_ready(e: dict, now: float) -> bool:
     """任务是否到点可启动（v1.10.16：失败重跑先等 retry_delay_sec，等待期不计
     入可启动待跑，不会被调度提前拉起）。"""
@@ -2596,6 +2867,26 @@ class QueueRunner:
         self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
+        # v1.10.53：切前台守卫状态机（降噪 + 记录当前前台窗口）
+        self._fg_state = None            # None | "ok" | "forced" | "fail"
+        self._fg_fail_count = 0
+        self._fg_fail_since = 0.0
+        self._fg_fail_sig = ""
+        self._fg_fail_log_ts = 0.0
+        # v1.10.53：会话锁定检测 / ACE 残留 / 智能看护参数
+        self._session_ts = 0.0
+        self._session_locked = None
+        self.stop_reason = "用户停止"     # 停止原因（强制暂停等由启动方改写）
+        self.adaptive_timeout = bool(self.settings.get("adaptive_timeout", True))
+        self.silence_sec = max(0.0, float(_to_number(
+            self.settings.get("silence_timeout_min"),
+            DEFAULT_SETTINGS["silence_timeout_min"])) * 60.0)
+        self.fail_detect = bool(self.settings.get("fail_detect", True))
+        self.fail_grace = max(0.0, float(_to_number(
+            self.settings.get("fail_detect_grace_sec"),
+            DEFAULT_SETTINGS["fail_detect_grace_sec"])))
+        self.failshot = bool(self.settings.get("failshot", True))
+        self.ace_cleanup = bool(self.settings.get("ace_cleanup", True))
         # v1.10.24 运行中热加入：GUI 线程投递新任务批次，主循环下一拍并入 pending
         self._inbox: List[List[dict]] = []
         # v1.10.29 运行中取消待执行：GUI 线程投递 {item_id: 原因}，只影响 pending
@@ -2797,6 +3088,10 @@ class QueueRunner:
     def run(self) -> dict:
         started = time.time()
         log.cleanup()
+        try:
+            cleanup_failshots()
+        except Exception:
+            pass
         self.state = load_queue_state()
         self.pending = list(self.entries)
         self.running = {}
@@ -2811,6 +3106,13 @@ class QueueRunner:
         self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
+        self._fg_state = None
+        self._fg_fail_count = 0
+        self._fg_fail_since = 0.0
+        self._fg_fail_sig = ""
+        self._fg_fail_log_ts = 0.0
+        self._session_ts = 0.0
+        self._session_locked = None
         self.status = "running"
         self.last_run = {
             "run_id": self.run_id, "trigger": self.trigger,
@@ -2850,6 +3152,7 @@ class QueueRunner:
             self._reap(now)
             self._fill(now)
             self._guard_fg_windows(now)
+            self._check_session(now)
             if not self.pending and not self.running:
                 # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
                 self._drain_inbox()
@@ -2881,6 +3184,14 @@ class QueueRunner:
     def is_paused(self) -> bool:
         return self._paused.is_set()
 
+    def set_stop_reason(self, reason: str) -> None:
+        """v1.10.53：由启动方在 cancel 前改写停止原因（如「定时强制暂停」）。
+
+        只影响停止时写入的条目说明与日志文案（未执行/强杀），不改判定语义。"""
+        r = str(reason or "").strip()
+        if r:
+            self.stop_reason = r
+
     def _reap(self, now: float) -> None:
         for _iid, slot in list(self.running.items()):
             # v1.10.50：龙息神迹任务先看 WeGame 登录窗口（持续 20 秒才结束任务）
@@ -2894,6 +3205,26 @@ class QueueRunner:
             if rc is not None and slot.get("proc_rc") is None:
                 slot["proc_rc"] = rc
             elapsed = now - slot["started_at"]
+            # v1.10.53：失败输出早判 / 输出静默看门狗（进程还活着时提前止损，不等超时）
+            if rc is None:
+                early = self._probe_output(slot, now)
+                if early:
+                    try:
+                        self._kill(getattr(proc, "pid", 0))
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                    try:
+                        rc = proc.poll()
+                    except Exception:
+                        rc = None
+                    if slot.get("proc_rc") is None:
+                        slot["proc_rc"] = rc
+                    self._complete(slot, now, rc=rc, ok=False, detail=early[1])
+                    continue
             if elapsed >= slot["timeout_sec"]:
                 if rc is None:
                     try:
@@ -2911,8 +3242,106 @@ class QueueRunner:
                 self._complete(slot, now, rc=rc, timeout=True)
                 continue
             act, detail = self._judge_finish(slot, rc, elapsed, now)
+            # v1.10.53：输出里出现过强失败标记（如「任务流程失败」「停止前状态：FAILED」）
+            # 时，即使进程 0 码退出 / 游戏进程退出被旧口径判完成，也按失败记
+            if (act == "done" and self.fail_detect and slot.get("fail_hit_strong")
+                    and slot.get("fail_hit")):
+                act = "fail"
+                detail = "检测到失败输出「%s」，判定失败" % slot.get("fail_hit")
             if act in ("done", "fail"):
                 self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
+
+    def _probe_output(self, slot: dict, now: float):
+        """v1.10.53：读任务输出临时文件做两件事（无输出文件时跳过）：
+
+        1) 失败输出早判：命中强/软失败标记后等 fail_detect_grace_sec 秒，进程仍不退
+           就返回提前结束原因；强信号还会覆盖进程自然退出的「完成」判定（见 _reap）。
+        2) 输出静默看门狗：启动后确实产出过输出，随后静默达 silence_sec/2 先 WARN，
+           达 silence_sec 判定卡死并返回提前结束原因（纯 GUI 无 stdout 不误杀）。
+        返回 (kind, detail) 或 None。
+        """
+        path = str(slot.get("tail_path") or "")
+        if not path:
+            return None
+        try:
+            size = os.path.getsize(path) if os.path.exists(path) else 0
+        except OSError:
+            size = int(slot.get("tail_size") or 0)
+        if size > int(slot.get("tail_size") or 0):
+            slot["tail_size"] = size
+            slot["last_out_ts"] = now
+            slot["out_seen"] = True
+        if self.fail_detect and not slot.get("fail_hit_strong"):
+            if (not slot.get("scan_done")) or size != slot.get("scan_size"):
+                slot["scan_size"] = size
+                slot["scan_done"] = True
+                hit = scan_fail_output(_read_tail_text(path))
+                if hit:
+                    kw, strong = hit
+                    if strong or not slot.get("fail_hit"):
+                        slot["fail_hit"] = kw
+                        if strong:
+                            slot["fail_hit_strong"] = True
+                        if slot.get("fail_hit_ts") in (None, 0, 0.0):
+                            slot["fail_hit_ts"] = now
+                        log.write(
+                            "任务「%s」输出中出现失败标记「%s」→ 等待进程自行退出（最多 %g 秒），"
+                            "逾期未退将提前结束"
+                            % (str(slot["entry"].get("name") or ""), kw, self.fail_grace),
+                            "WARN")
+        if slot.get("fail_hit"):
+            hit_ts = float(slot.get("fail_hit_ts") or now)
+            if now - hit_ts >= self.fail_grace:
+                return ("fail_output",
+                        "检测到失败输出「%s」，进程未退出已提前结束（不等超时）"
+                        % slot.get("fail_hit"))
+        if self.silence_sec > 0 and slot.get("out_seen"):
+            last_ts = float(slot.get("last_out_ts") or slot.get("started_at") or now)
+            gap = max(0.0, now - last_ts)
+            if (not slot.get("silence_warned")
+                    and gap >= self.silence_sec * SILENCE_WARN_RATIO):
+                slot["silence_warned"] = True
+                log.write("任务「%s」已 %.1f 分钟无新输出，疑似卡住（%g 分钟无输出将判定卡死）"
+                          % (str(slot["entry"].get("name") or ""),
+                             gap / 60.0, self.silence_sec / 60.0), "WARN")
+            if gap >= self.silence_sec:
+                return ("silence",
+                        "输出静默 %g 分钟，判定卡死（提前结束，不等超时）"
+                        % (self.silence_sec / 60.0))
+        return None
+
+    def _check_session(self, now: float) -> None:
+        """v1.10.53：队列运行期间每 10 秒探测一次桌面会话锁定/断开，状态变化时写日志。"""
+        if now - self._session_ts < SESSION_CHECK_INTERVAL:
+            return
+        self._session_ts = now
+        if not self.running and not self.pending:
+            self._session_locked = None
+            return
+        try:
+            locked, detail = _session_probe()
+        except Exception:
+            return
+        locked = bool(locked)
+        if self._session_locked is None:
+            self._session_locked = locked
+            if locked:
+                self._on_session_change(True, detail)
+            return
+        if locked != bool(self._session_locked):
+            self._session_locked = locked
+            self._on_session_change(locked, detail)
+
+    def _on_session_change(self, locked: bool, detail: str) -> None:
+        if locked:
+            msg = ("检测到桌面会话已锁定/断开（%s）：前台任务可能拿不到焦点，"
+                   "若随后切前台失败请优先检查会话状态" % (detail or "未知"))
+            log.write(msg, "WARN")
+            self._event(kind="session_warn", locked=True, line=msg)
+        else:
+            msg = "桌面会话已恢复（解锁/重连），队列继续运行"
+            log.write(msg)
+            self._event(kind="session_warn", locked=False, line=msg)
 
     def _wegame_login_check(self, slot: dict, now: float) -> bool:
         """运行中的龙息神迹任务是否触发 WeGame 重新登录终止。
@@ -3133,16 +3562,23 @@ class QueueRunner:
         return False
 
     def _guard_fg_windows(self, now: float) -> None:
-        """前台窗口守卫（v1.10.18，替代 v1.10.16 的后台最小化）：运行中的前台
-        任务填了「游戏进程」时，约每 0.5 秒检查一次，若这些游戏进程的窗口不是
-        当前前台窗口，就把它强制切到前台——防止后台程序/弹窗抢走焦点导致前台
-        识别失败（如 BetterGI 报「当前获取焦点的窗口不是原神」）。不对任何任务
-        做最小化（部分程序最小化会执行异常）。"""
+        """前台窗口守卫（v1.10.18 起；v1.10.53 增加结果校验与降噪）。
+
+        运行中的前台任务填了「游戏进程」时约每 0.5 秒检查一次，若这些游戏进程的
+        窗口不是当前前台窗口就强制置前（不对任何任务做最小化）。v1.10.53 起：
+          - 复查 GetForegroundWindow 是否真的切过去（SetForegroundWindow 失败是
+            静默的），失败时把当前前台窗口 exe + 标题写进 WARN 日志；
+          - 同状态不再每 10 秒刷一行：首次立即记，之后每 5 分钟或前台窗口/状态
+            变化时才记一次（一次故障不再刷出上千行）；恢复时记一条恢复日志。
+        """
         if os.name != "nt":
             return
         fg_entries = [s["entry"] for s in self.running.values()
                       if s["entry"].get("kind") == SCHED_FG]
         if not fg_entries:
+            if self._fg_state not in (None, "ok"):
+                self._fg_state = None
+                self._fg_fail_count = 0
             return
         names = []
         for e in fg_entries:
@@ -3153,14 +3589,67 @@ class QueueRunner:
             return
         self._guard_ts = now
         try:
-            hit = force_foreground_windows(names)
+            res = force_foreground_windows(names)
         except Exception:
             return
-        if hit and now - self._fg_log_ts >= 10.0:
-            self._fg_log_ts = now
-            log.write("前台任务「%s」的游戏窗口不在前台 → 已强制切到前台（%s）"
-                      % (fg_entries[0].get("name") or "",
-                         ", ".join(parse_proc_names(fg_entries[0].get("game_process")))))
+        detail = getattr(res, "detail", None)
+        tname = str(fg_entries[0].get("name") or "")
+        gm_txt = ", ".join(parse_proc_names(fg_entries[0].get("game_process")))
+        if not isinstance(detail, dict):
+            # 兼容旧版/桩实现（只返回 hwnd 列表）：保留旧节流日志
+            if res and now - self._fg_log_ts >= 10.0:
+                self._fg_log_ts = now
+                log.write("前台任务「%s」的游戏窗口不在前台 → 已强制切到前台（%s）"
+                          % (tname, gm_txt))
+            return
+        if not detail.get("attempted"):
+            if detail.get("already"):
+                if self._fg_state == "fail":
+                    log.write("前台任务「%s」已恢复前台（此前切前台失败 %d 次，持续约 %d 秒）"
+                              % (tname, self._fg_fail_count,
+                                 max(0, int(now - self._fg_fail_since))))
+                self._fg_state = "ok"
+                self._fg_fail_count = 0
+                self._fg_fail_since = 0.0
+            # 其它未动作（如目标窗口尚未出现）不记失败，也不改变状态
+            return
+        if detail.get("ok"):
+            if self._fg_state == "fail":
+                log.write("前台任务「%s」已恢复前台（此前切前台失败 %d 次，持续约 %d 秒）"
+                          % (tname, self._fg_fail_count,
+                             max(0, int(now - self._fg_fail_since))))
+            elif self._fg_state != "forced":
+                fp = detail.get("fg_before") or {}
+                log.write("前台任务「%s」的游戏窗口不在前台 → 已强制切到前台（%s；"
+                          "切换前前台：%s「%s」）"
+                          % (tname, gm_txt, fp.get("exe") or "?",
+                             fp.get("title") or ""))
+            self._fg_state = "forced"
+            self._fg_fail_count = 0
+            self._fg_fail_since = 0.0
+            return
+        # ---- 失败态：记录当前前台窗口 + 节流 ----
+        fp = detail.get("fg_after") or detail.get("fg_before") or {}
+        sig = "%s|%s" % (fp.get("exe") or "", fp.get("title") or "")
+        if self._fg_state != "fail":
+            self._fg_state = "fail"
+            self._fg_fail_since = now
+            self._fg_fail_count = 0
+            self._fg_fail_sig = ""
+            self._fg_fail_log_ts = 0.0
+        self._fg_fail_count += 1
+        first = self._fg_fail_log_ts <= 0.0
+        changed = bool(self._fg_fail_sig) and sig != self._fg_fail_sig
+        if first or changed or now - self._fg_fail_log_ts >= FG_FAIL_LOG_INTERVAL:
+            self._fg_fail_log_ts = now
+            self._fg_fail_sig = sig
+            extra = ("" if first else
+                     "（同一状态每 %g 分钟最多记一次）" % (FG_FAIL_LOG_INTERVAL / 60.0))
+            log.write("前台任务「%s」切前台失败（%s）：当前前台：%s「%s」；"
+                      "已连续失败 %d 次%s"
+                      % (tname, detail.get("reason") or "未知原因",
+                         fp.get("exe") or "?", fp.get("title") or "",
+                         self._fg_fail_count, extra), "WARN")
 
     def _start(self, entry: dict, now: float) -> None:
         entry["attempt"] = int(entry.get("attempt", 0)) + 1
@@ -3172,6 +3661,19 @@ class QueueRunner:
         entry["detail"] = "运行中（第 %d 次尝试）" % entry["attempt"]
         kind_txt = {"bg": "后台", "solo": "单独运行"}.get(
             entry.get("kind"), "前台")
+        # v1.10.53：超时时间（手动优先，其次按历史耗时自适应）+ 启动前预检
+        timeout_min = self._effective_timeout_min(entry)
+        if self.adaptive_timeout and not entry.get("timeout_custom"):
+            base_tmo = float(entry.get("timeout_min") or 0) or float(
+                self.settings.get("default_timeout_min")
+                or DEFAULT_SETTINGS["default_timeout_min"])
+            if timeout_min < base_tmo:
+                log.write("任务「%s」按历史成功耗时自适应超时：%g 分钟（默认 %g 分钟）"
+                          % (entry["name"], timeout_min, base_tmo))
+        try:
+            self._preflight_task(entry, now)
+        except Exception:
+            pass
         try:
             proc = self._spawn(entry)
         except Exception as e:
@@ -3179,9 +3681,6 @@ class QueueRunner:
             entry["ended_at"] = format_time(now)
             self._on_failure(entry, format_time(now), "failed", "启动失败：%s" % e)
             return
-        timeout_min = float(entry.get("timeout_min") or 0) or float(
-            self.settings.get("default_timeout_min")
-            or DEFAULT_SETTINGS["default_timeout_min"])
         pid = getattr(proc, "pid", 0)
         self.running[entry["item_id"]] = {
             "entry": entry, "proc": proc, "started_at": now,
@@ -3194,11 +3693,234 @@ class QueueRunner:
             "emu_target": _emu_target_of_entry(entry),
             "emu_next": 0.0,
             "emu_running": None,
+            # v1.10.53：输出临时文件监控（失败输出早判 / 静默看门狗）
+            "tail_path": str(getattr(proc, "_dc_tail_path", "") or ""),
+            "tail_size": 0,
+            "last_out_ts": now,
+            "out_seen": False,
+            "scan_done": False,
+            "scan_size": -1,
+            "fail_hit": "",
+            "fail_hit_strong": False,
+            "fail_hit_ts": 0.0,
+            "silence_warned": False,
         }
         log.write("启动任务「%s」（%s，第 %d 次尝试）PID=%s"
                   % (entry["name"], kind_txt, entry["attempt"], pid))
         self._entry_ev(entry)
         self._save()
+
+    def _effective_timeout_min(self, entry: dict) -> float:
+        """v1.10.53：任务超时（分钟）——手动设置优先，其次按历史成功耗时自适应。
+
+        - 单任务手动设置（timeout_custom）永远按手动值；
+        - 否则在 adaptive_timeout 开启且该任务有 ≥3 次成功耗时记录时，取
+          2×P90 估算（下限 20 分钟，且不超过基础超时；基础超时本身更小时不抬高）；
+        - 其余退回基础超时（entry.timeout_min / 全局默认）。
+        """
+        base = float(entry.get("timeout_min") or 0) or float(
+            self.settings.get("default_timeout_min")
+            or DEFAULT_SETTINGS["default_timeout_min"])
+        if entry.get("timeout_custom") or not self.adaptive_timeout:
+            return base
+        iid = str(entry.get("item_id") or "")
+        if not iid:
+            return base
+        try:
+            durs = [int(x) for x in (item_state(self.state, iid).get("durations") or [])
+                    if isinstance(x, (int, float))]
+        except Exception:
+            durs = []
+        if len(durs) < ADAPTIVE_MIN_SAMPLES:
+            return base
+        recent = sorted(durs[-DURATION_HISTORY_MAX:])
+        rank = min(len(recent) - 1, max(0, int(math.ceil(0.9 * len(recent))) - 1))
+        p90 = float(recent[rank])
+        floor = min(ADAPTIVE_FLOOR_MIN, base)
+        est = max(floor, math.ceil(2.0 * p90 / 60.0))
+        return float(min(base, est))
+
+    # ---------- 智能看护：预检 / 脏模拟器 / ACE（v1.10.53） ----------
+
+    def _preflight_task(self, entry: dict, now: float) -> None:
+        """启动前预检：前台任务检查 ACE 残留；模拟器任务预检多开设备并清理脏设备。"""
+        if entry.get("kind") == SCHED_FG and self.ace_cleanup:
+            self._ace_before_fg(entry)
+        target = None
+        try:
+            target = _emu_target_of_entry(entry)
+        except Exception:
+            target = None
+        if target is None:
+            try:
+                names = parse_proc_names(entry.get("game_process"))
+                if names and any(_is_emulator_proc_name(n) for n in names):
+                    import automation as _auto
+                    idx = _auto.mumu_device_index(
+                        str(entry.get("path") or ""), str(entry.get("args") or ""),
+                        default=0)
+                    target = ("", int(idx))
+            except Exception:
+                target = None
+        if target:
+            self._emu_preflight(entry, target)
+
+    def _emu_preflight(self, entry: dict, target) -> None:
+        mgr, idx = str(target[0] or ""), int(target[1])
+        name = str(entry.get("name") or "")
+        dirty = list(self.state.get("emu_dirty") or [])
+        if idx in dirty:
+            log.write("模拟器预检：MuMu 多开设备 %d 上次关闭失败（异常残留），"
+                      "启动任务「%s」前先清理" % (idx, name), "WARN")
+            if self._cleanup_dirty_emu(idx, mgr):
+                log.write("模拟器预检：MuMu 多开设备 %d 已清理完成，继续启动任务「%s」"
+                          % (idx, name))
+            else:
+                log.write("模拟器预检：MuMu 多开设备 %d 清理未成功，仍继续启动"
+                          "（任务可能连接失败，请手动检查模拟器）" % idx, "WARN")
+        try:
+            online = bool(_emu_port_open(idx))
+        except Exception:
+            online = False
+        if online:
+            log.write("模拟器预检：MuMu 多开设备 %d 已在线（adb 端口 %d 已监听）"
+                      % (idx, MUMU_ADB_PORT_BASE + MUMU_ADB_PORT_STEP * idx))
+        else:
+            log.write("模拟器预检：MuMu 多开设备 %d 未运行（由任务自行冷启动）" % idx)
+
+    def _cleanup_dirty_emu(self, idx: int, mgr: str = "") -> bool:
+        """清理关闭失败留下的脏 MuMu 设备：核验已停 → 优雅关一次 → 强制结束设备进程。"""
+        try:
+            import automation as _auto
+            manager = str(mgr or "")
+            if not manager:
+                try:
+                    manager = _auto.find_mumu_manager()
+                except Exception:
+                    manager = ""
+            if manager:
+                try:
+                    st = _auto.mumu_device_state(manager, int(idx))
+                except Exception:
+                    st = None
+                if (st is not None and not st.get("is_process_started")
+                        and not st.get("is_android_started")):
+                    self._emu_clear_dirty(int(idx))
+                    return True
+                try:
+                    if _auto.shutdown_mumu_device(manager, int(idx)):
+                        self._emu_clear_dirty(int(idx))
+                        return True
+                except Exception:
+                    pass
+            killed, _msg = _auto.force_close_mumu_device(int(idx), manager)
+            if killed:
+                self._emu_clear_dirty(int(idx))
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _emu_mark_dirty(self, idx: int) -> None:
+        d = self.state.get("emu_dirty")
+        if not isinstance(d, list):
+            d = []
+            self.state["emu_dirty"] = d
+        if int(idx) not in d:
+            d.append(int(idx))
+
+    def _emu_clear_dirty(self, idx: int) -> None:
+        d = self.state.get("emu_dirty")
+        if isinstance(d, list) and int(idx) in d:
+            d.remove(int(idx))
+
+    def _ace_before_fg(self, entry: dict) -> None:
+        """前台任务启动前检查 ACE 残留：仍在驻留则再清一次并告警。"""
+        try:
+            st = _ace_status()
+        except Exception:
+            return
+        running = list(st.get("running") or [])
+        if not running:
+            return
+        name = str(entry.get("name") or "")
+        res = _ace_try_stop()
+        still = list(res.get("still_running") or [])
+        stopped = list(res.get("stopped") or [])
+        if still:
+            log.write("ACE 残留告警：前台任务「%s」启动前检测到 ACE 反作弊仍在驻留（%s）；"
+                      "再次清理后仍运行：%s（%s）。若本任务切前台失败，建议重启电脑"
+                      % (name, "、".join(running), "、".join(still),
+                         res.get("error") or "停止未生效"), "WARN")
+            self._event(kind="session_warn", locked=False,
+                        line="ACE 反作弊残留仍在运行（%s），可能拦截前台切换"
+                             % "、".join(still))
+        elif stopped:
+            log.write("ACE 残留清理：前台任务「%s」启动前发现 ACE 仍在驻留（%s），已停止：%s"
+                      % (name, "、".join(running), "、".join(stopped)))
+
+    def _ace_after_task(self, entry: dict) -> None:
+        """终末地任务结束后 best-effort 清理 ACE 残留，结果写日志。"""
+        if not self.ace_cleanup or not _is_endfield_entry(entry):
+            return
+        try:
+            st = _ace_status()
+        except Exception:
+            return
+        running = list(st.get("running") or [])
+        if not running:
+            return
+        res = _ace_try_stop()
+        still = list(res.get("still_running") or [])
+        stopped = list(res.get("stopped") or [])
+        name = str(entry.get("name") or "")
+        if still:
+            log.write("任务「%s」结束：检测到 ACE 反作弊残留（%s），清理后仍在运行：%s（%s）；"
+                      "下一个前台任务启动前会再试并告警"
+                      % (name, "、".join(running), "、".join(still),
+                         res.get("error") or "停止未生效（可能需管理员权限）"), "WARN")
+        else:
+            log.write("任务「%s」结束：已清理 ACE 反作弊残留（%s）"
+                      % (name, "、".join(stopped or running)))
+
+    def _write_forensics(self, entry: dict) -> None:
+        """失败/超时现场取证：截屏 + 前台窗口 + 可见窗口 + ACE 状态 + 相关进程。"""
+        name = str(entry.get("name") or "")
+        try:
+            shot, err = capture_failshot(entry)
+            if shot:
+                log.write("任务「%s」现场取证：截屏 %s" % (name, shot))
+            else:
+                log.write("任务「%s」现场取证：截屏不可用（%s）" % (name, err or "未知原因"))
+            import sysprobe
+            fg = sysprobe.foreground_info()
+            log.write("任务「%s」失败时前台窗口：%s「%s」"
+                      % (name, fg.get("exe") or "?", fg.get("title") or ""))
+            wins = sysprobe.window_list(8)
+            if wins:
+                txt = "；".join("%s「%s」" % (w.get("exe") or "?", w.get("title") or "")
+                               for w in wins[:8])
+                log.write("任务「%s」失败时可见窗口（由前到后）：%s" % (name, txt))
+            st = sysprobe.ace_state()
+            running = list(st.get("running") or [])
+            if running:
+                log.write("任务「%s」失败时 ACE 反作弊驻留：%s" % (name, "、".join(running)))
+            else:
+                log.write("任务「%s」失败时 ACE 反作弊：未检测到驻留" % name)
+            keys = {_proc_norm(n) for n in parse_proc_names(entry.get("game_process")) if n}
+            counts = {}
+            for _pid, _pp, exe in _process_snapshot():
+                e = str(exe or "")
+                if not e:
+                    continue
+                if (_proc_norm(e) in keys or _is_emulator_proc_name(e)
+                        or "anticheat" in e or e.startswith("ace") or "sguard" in e):
+                    counts[e] = counts.get(e, 0) + 1
+            if counts:
+                log.write("任务「%s」失败时相关进程：%s" % (
+                    name, "、".join("%s×%d" % (k, v) for k, v in sorted(counts.items()))))
+        except Exception:
+            pass
 
     def _finish_game_names(self, entry: dict) -> list:
         """任务条目的「游戏进程」名（结束判定 / 结束后关闭游戏用）。"""
@@ -3354,13 +4076,39 @@ class QueueRunner:
                 target = automation.mumu_close_target(
                     str(entry.get("path") or ""), str(entry.get("args") or ""))
                 if target:
-                    ok = automation.shutdown_mumu_device(target[0], target[1])
+                    mgr, idx = target[0], int(target[1])
+                    ok = automation.shutdown_mumu_device(mgr, idx)
+                    if not ok:
+                        # v1.10.53：兜底①状态核验（设备其实已停）→ 兜底②强制结束该设备进程
+                        st = None
+                        try:
+                            st = automation.mumu_device_state(mgr, idx)
+                        except Exception:
+                            st = None
+                        if (st is not None and not st.get("is_process_started")
+                                and not st.get("is_android_started")):
+                            ok = True
+                            log.write("任务「%s」MuMu 设备已处于停止状态（多开号 %d，核验通过）"
+                                      % (name, idx))
+                        else:
+                            try:
+                                forced, fmsg = automation.force_close_mumu_device(idx, mgr)
+                            except Exception as fe:
+                                forced, fmsg = False, str(fe)
+                            if forced:
+                                ok = True
+                                log.write("任务「%s」关闭 MuMu 设备失败 → 兜底强制结束该设备进程"
+                                          "（多开号 %d）：%s" % (name, idx, fmsg), "WARN")
+                            else:
+                                log.write("任务「%s」兜底强制结束 MuMu 设备也失败（多开号 %d）：%s"
+                                          % (name, idx, fmsg), "WARN")
                     if ok:
-                        log.write("任务「%s」已关闭 MuMu 设备：多开号 %d"
-                                  % (name, target[1]))
+                        self._emu_clear_dirty(idx)
+                        log.write("任务「%s」已关闭 MuMu 设备：多开号 %d" % (name, idx))
                     else:
-                        log.write("任务「%s」关闭 MuMu 设备失败：多开号 %d，请手动检查"
-                                  % (name, target[1]), "WARN")
+                        self._emu_mark_dirty(idx)
+                        log.write("任务「%s」关闭 MuMu 设备失败：多开号 %d，已标记该设备为异常"
+                                  "（下次使用前先清理），请手动检查" % (name, idx), "WARN")
                 else:
                     log.write("任务「%s」未找到 MuMuManager，无法关闭模拟器设备"
                               % name, "WARN")
@@ -3447,6 +4195,12 @@ class QueueRunner:
         now_txt = format_time(now)
         self._close_task_script(slot)
         self._close_task_game(entry)
+        # v1.10.53：任务结束（任何结果）后做一次 ACE 残留检查/清理（只对终末地生效）
+        if self.ace_cleanup:
+            try:
+                self._ace_after_task(entry)
+            except Exception:
+                pass
         # v1.10.44：先把输出末尾读出来（仅失败时保留），临时文件无论成败都删掉
         proc = slot.get("proc")
         tail = "" if ok else read_output_tail(proc)
@@ -3461,8 +4215,17 @@ class QueueRunner:
             entry["status"] = "done"
             entry["detail"] = detail or "完成"
             entry.pop("output_tail", None)
+            # v1.10.53：记录成功耗时（自适应超时用，保留最近 20 次）
+            try:
+                prev = item_state(self.state, entry["item_id"]).get("durations") or []
+                durs = [int(x) for x in prev][-(DURATION_HISTORY_MAX - 1):]
+                durs.append(int(elapsed))
+            except Exception:
+                durs = []
+            extra = {"durations": durs} if durs else {}
             set_item_state(self.state, entry["item_id"], last_success=now_txt,
-                           fail_count=0, last_status="done", last_output_tail="")
+                           fail_count=0, last_status="done", last_output_tail="",
+                           **extra)
             log.write("任务「%s」完成：%s，用时 %d 秒"
                       % (entry["name"], entry["detail"], elapsed))
             self._entry_ev(entry)
@@ -3475,6 +4238,12 @@ class QueueRunner:
     def _on_failure(self, entry: dict, now_txt: str, status: str, detail: str,
                     tail: str = "") -> None:
         iid = entry["item_id"]
+        # v1.10.53：失败/超时现场取证（截屏 + 前台窗口 + ACE 状态 + 相关进程）
+        if self.failshot:
+            try:
+                self._write_forensics(entry)
+            except Exception:
+                pass
         cur = item_state(self.state, iid)
         extra_state = {"last_output_tail": tail} if tail else {}
         set_item_state(self.state, iid, last_failure=now_txt,
@@ -3520,7 +4289,12 @@ class QueueRunner:
         self._save()
 
     def _stop(self, now: float) -> None:
-        log.write("收到停止请求：强杀运行中的任务，未执行的任务记为失败（不自动重跑）", "WARN")
+        reason = str(getattr(self, "stop_reason", "") or "用户停止").strip() or "用户停止"
+        if reason == "用户停止":
+            log.write("收到停止请求：强杀运行中的任务，未执行的任务记为失败（不自动重跑）", "WARN")
+        else:
+            log.write("收到停止请求（%s）：强杀运行中的任务，未执行的任务记为失败"
+                      "（不自动重跑）" % reason, "WARN")
         now_txt = format_time(now)
         for iid, slot in list(self.running.items()):
             entry = slot["entry"]
@@ -3534,14 +4308,19 @@ class QueueRunner:
             entry["ended_at"] = now_txt
             entry["elapsed_sec"] = max(0, int(now - slot["started_at"]))
             entry["status"] = "failed"
-            entry["detail"] = "用户停止（强杀进程树）"
+            entry["detail"] = "%s（强杀进程树）" % reason
             self._close_task_game(entry)
+            if self.ace_cleanup:
+                try:
+                    self._ace_after_task(entry)
+                except Exception:
+                    pass
             cur = item_state(self.state, iid)
             extra_state = {"last_output_tail": tail} if tail else {}
             set_item_state(self.state, iid, last_failure=now_txt,
                            fail_count=int(cur.get("fail_count", 0)) + 1,
                            last_status="failed", **extra_state)
-            log.write("任务「%s」被用户停止强杀（记失败，本次不重跑）" % entry["name"], "WARN")
+            log.write("任务「%s」被%s强杀（记失败，本次不重跑）" % (entry["name"], reason), "WARN")
             if tail:
                 entry["output_tail"] = tail
                 log.write("任务「%s」输出末尾（最后 %d 行）：\n%s"
@@ -3550,10 +4329,10 @@ class QueueRunner:
         self.running.clear()
         for entry in self.pending:
             entry["status"] = "failed"
-            entry["detail"] = "未执行：用户停止"
+            entry["detail"] = "未执行：%s" % reason
             entry["ended_at"] = now_txt
-            log.write("任务「%s」未执行：用户停止（本次列表记失败，不写持久失败记录）"
-                      % entry["name"], "WARN")
+            log.write("任务「%s」未执行：%s（本次列表记失败，不写持久失败记录）"
+                      % (entry["name"], reason), "WARN")
             self._entry_ev(entry)
         self.pending.clear()
         self._finish(now, stopped=True)

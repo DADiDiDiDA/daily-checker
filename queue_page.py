@@ -1321,6 +1321,64 @@ class GlobalSettingsDialog(ThemedDialog):
             "模拟器（模拟器按 M9A 配置的多开号精确关闭）。",
             10, "text_muted", wrap=True))
 
+        # ---------- 高级：智能看护（v1.10.53） ----------
+        self.body.addWidget(_label("智能看护（队列执行自动止损与现场留证）",
+                                   11, "text_muted"))
+        self.sw_adaptive = ToggleSwitch(bool(s.get("adaptive_timeout", True)))
+        arow = QHBoxLayout()
+        arow.setSpacing(10)
+        arow.addWidget(self.sw_adaptive)
+        arow.addWidget(_label("按历史成功耗时自适应超时", 12))
+        arow.addStretch(1)
+        self.body.addLayout(arow)
+        self.body.addWidget(_label(
+            "任务有 3 次以上成功耗时记录时取 2×P90 估算（下限 20 分钟、不超过默认超时）；"
+            "单独设置了超时时间的任务始终按手动值。", 10, "text_muted", wrap=True))
+        self.spin_silence = NumberStepper(
+            int(s.get("silence_timeout_min")
+                if s.get("silence_timeout_min") is not None else 30),
+            0, 240, 5, " 分钟", 116)
+        _row(self.body, "输出静默看门狗", self.spin_silence, "0 = 关闭；仅对产出过输出的任务")
+        self.sw_fail_detect = ToggleSwitch(bool(s.get("fail_detect", True)))
+        fdrow = QHBoxLayout()
+        fdrow.setSpacing(10)
+        fdrow.addWidget(self.sw_fail_detect)
+        fdrow.addWidget(_label("失败输出早判", 12))
+        fdrow.addStretch(1)
+        self.body.addLayout(fdrow)
+        self.spin_fail_grace = NumberStepper(
+            int(s.get("fail_detect_grace_sec")
+                if s.get("fail_detect_grace_sec") is not None else 30),
+            5, 600, 5, " 秒", 116)
+        _row(self.body, "失败输出早判宽限", self.spin_fail_grace,
+             "输出命中失败标记后等进程自退的时间")
+        self.body.addWidget(_label(
+            "输出中出现「任务流程失败」「停止前状态：FAILED/NOT_STARTED」等标记时，"
+            "等宽限秒数后进程仍未退出即提前结束并按失败记（不等超时）；"
+            "静默看门狗只在任务确实产出过输出、随后长时间无新输出时才生效。",
+            10, "text_muted", wrap=True))
+        self.sw_failshot = ToggleSwitch(bool(s.get("failshot", True)))
+        fsrow = QHBoxLayout()
+        fsrow.setSpacing(10)
+        fsrow.addWidget(self.sw_failshot)
+        fsrow.addWidget(_label("失败 / 超时现场取证", 12))
+        fsrow.addStretch(1)
+        self.body.addLayout(fsrow)
+        self.body.addWidget(_label(
+            "失败或超时时截一张桌面图（queue_logs/failshots，保留 7 天），并在日志记录"
+            "当时的前台窗口、可见窗口、ACE 反作弊驻留与相关进程。",
+            10, "text_muted", wrap=True))
+        self.sw_ace = ToggleSwitch(bool(s.get("ace_cleanup", True)))
+        acrow = QHBoxLayout()
+        acrow.setSpacing(10)
+        acrow.addWidget(self.sw_ace)
+        acrow.addWidget(_label("ACE 反作弊残留自动清理", 12))
+        acrow.addStretch(1)
+        self.body.addLayout(acrow)
+        self.body.addWidget(_label(
+            "终末地任务结束后、以及前台任务启动前，检查 ACE 服务/驱动是否残留并尝试停止；"
+            "清不掉时写告警日志提醒重启电脑。", 10, "text_muted", wrap=True))
+
         self._sync_end_check()
         self._switch_tab("common")
         self.body = outer_body
@@ -1389,6 +1447,13 @@ class GlobalSettingsDialog(ThemedDialog):
         s["wegame_login_notify"] = bool(self.sw_wegame_notify.isChecked())
         s["force_pause_rules"] = [dict(r) for r in self._pause_rules]
         s["force_pause_delay_sec"] = int(self._pause_delay)
+        # v1.10.53 智能看护
+        s["adaptive_timeout"] = bool(self.sw_adaptive.isChecked())
+        s["silence_timeout_min"] = int(self.spin_silence.value())
+        s["fail_detect"] = bool(self.sw_fail_detect.isChecked())
+        s["fail_detect_grace_sec"] = int(self.spin_fail_grace.value())
+        s["failshot"] = bool(self.sw_failshot.isChecked())
+        s["ace_cleanup"] = bool(self.sw_ace.isChecked())
         super().accept()
 
 
