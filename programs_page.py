@@ -242,7 +242,8 @@ class ProgramsPage(QWidget):
                                       prog["args"], prog["type"],
                                       prog.get("interpreter", ""),
                                       prog.get("game_process", ""),
-                                      bool(prog.get("log_cleanup")))
+                                      bool(prog.get("log_cleanup")),
+                                      priority=prog.get("priority", "medium"))
             self.save()
             self.reload()
 
@@ -265,7 +266,8 @@ class ProgramsPage(QWidget):
                                       prog["args"], prog["type"],
                                       prog.get("interpreter", ""),
                                       prog.get("game_process", ""),
-                                      bool(prog.get("log_cleanup")))
+                                      bool(prog.get("log_cleanup")),
+                                      priority=prog.get("priority", "medium"))
             self.save()
             self.reload()
 
@@ -299,7 +301,8 @@ class ProgramsPage(QWidget):
                     args, automation.type_of_path(it["path"]),
                     (old or {}).get("interpreter", ""),
                     (old or {}).get("game_process", ""),
-                    bool((old or {}).get("log_cleanup"))):
+                    bool((old or {}).get("log_cleanup")),
+                    priority=(old or {}).get("priority", "medium")):
                 n += 1
         self.save()
         self.reload()

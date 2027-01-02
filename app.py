@@ -557,6 +557,26 @@ class MainWindow(QWidget):
                           % (_n_gp, _n_tag))
             except Exception as _e:
                 print("[migrate] v1.10.14 failed: %r" % (_e,))
+        # v1.10.56 一次性迁移：静默看门狗旧默认 30→3 分钟、补齐重复行阈值与
+        # 程序库 priority 字段；落盘标记防覆盖用户之后手改的值。
+        _qsec = self.cfg.get("queue") if isinstance(self.cfg.get("queue"), dict) else None
+        if _qsec is not None and not _qsec.get("migrated_v11056"):
+            try:
+                _s = _qsec.get("settings") if isinstance(_qsec.get("settings"), dict) else {}
+                if _s.get("silence_timeout_min") == 30:
+                    _s["silence_timeout_min"] = 3
+                _s.setdefault("repeat_line_limit", 50)
+                _qsec["settings"] = _s
+                qe.sanitize_queue(_qsec)
+                _a = self.cfg.get("automation") if isinstance(self.cfg.get("automation"), dict) else None
+                if _a and isinstance(_a.get("programs"), list):
+                    for _p in _a["programs"]:
+                        if isinstance(_p, dict) and "priority" not in _p:
+                            _p["priority"] = "medium"
+                _qsec["migrated_v11056"] = True
+                core.save_config(self.cfg)
+            except Exception as _e:
+                print("[migrate] v1.10.56 failed: %r" % (_e,))
         # v1.10.19 迁移：M9A 检查关键字补自动模式成功标记（停止前状态：SUCCEEDED）；
         # 脚本链删除「程序退出（返回码 0）」结束判定（exit/pid → script_closed）
         try:
@@ -3847,7 +3867,8 @@ class MainWindow(QWidget):
         automation.upsert_program(self.cfg, name, path,
                                   args, automation.type_of_path(path),
                                   (old or {}).get("interpreter", ""), gp,
-                                  bool((old or {}).get("log_cleanup")))
+                                  bool((old or {}).get("log_cleanup")),
+                                  priority=(old or {}).get("priority", "medium"))
         if hasattr(self, "page_programs"):
             self.page_programs.reload()
 

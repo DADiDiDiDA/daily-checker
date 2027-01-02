@@ -89,6 +89,22 @@ def automation_cfg(cfg: dict) -> dict:
 
 # ---------------------------------------------------------------- 程序库（v1.10.0）
 
+# v1.10.56：程序库优先级（队列任务引用程序时继承；低优先级仅当无高/中可跑时才启动）
+PRIORITY_CHOICES = ("high", "medium", "low")
+PRIORITY_DESC = {"high": "高", "medium": "中", "low": "低"}
+PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_PRIORITY_ALIAS = {
+    "high": "high", "h": "high", "高": "high",
+    "medium": "medium", "med": "medium", "mid": "medium", "normal": "medium", "中": "medium",
+    "low": "low", "l": "low", "低": "low",
+}
+
+
+def norm_priority(v) -> str:
+    """优先级规范化：兼容中英文/大小写，非法值回退 medium。"""
+    return _PRIORITY_ALIAS.get(str(v or "").strip().lower(), "medium")
+
+
 def _prog_norm(d: dict) -> dict:
     """程序库条目规范化：name 必填非空，type 合法化，字符串全部 strip。
 
@@ -104,6 +120,7 @@ def _prog_norm(d: dict) -> dict:
             "type": t,
             "interpreter": str(d.get("interpreter") or "").strip(),
             "game_process": str(d.get("game_process") or "").strip(),
+            "priority": norm_priority(d.get("priority")),
             "log_cleanup": bool(d.get("log_cleanup"))}
 
 
@@ -130,7 +147,8 @@ def get_programs(cfg: dict) -> list[dict]:
 
 def upsert_program(cfg: dict, name: str, path: str, args: str = "",
                    type_: str = "exe", interpreter: str = "",
-                   game_process: str = "", log_cleanup: bool = False) -> bool:
+                   game_process: str = "", log_cleanup: bool = False,
+                   priority: str = "medium") -> bool:
     """添加/覆盖一个程序（按名称唯一）；name/path 为空返回 False。"""
     name = str(name or "").strip()
     path = str(path or "").strip()
@@ -143,6 +161,7 @@ def upsert_program(cfg: dict, name: str, path: str, args: str = "",
     progs.append(_prog_norm({"name": name, "path": path, "args": args,
                              "type": type_, "interpreter": interpreter,
                              "game_process": game_process,
+                             "priority": priority,
                              "log_cleanup": log_cleanup}))
     a["programs"] = progs
     return True

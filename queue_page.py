@@ -1349,9 +1349,16 @@ class GlobalSettingsDialog(ThemedDialog):
             "单独设置了超时时间的任务始终按手动值。", 10, "text_muted", wrap=True))
         self.spin_silence = NumberStepper(
             int(s.get("silence_timeout_min")
-                if s.get("silence_timeout_min") is not None else 30),
-            0, 240, 5, " 分钟", 116)
-        _row(self.body, "输出静默看门狗", self.spin_silence, "0 = 关闭；仅对产出过输出的任务")
+                if s.get("silence_timeout_min") is not None else 3),
+            0, 240, 1, " 分钟", 116)
+        _row(self.body, "日志静默看门狗", self.spin_silence,
+             "0 = 关闭；输出流+自动化日志均无变化才判卡死")
+        self.spin_repeat = NumberStepper(
+            int(s.get("repeat_line_limit")
+                if s.get("repeat_line_limit") is not None else 50),
+            0, 1000, 10, " 行", 116)
+        _row(self.body, "连续重复行判失败", self.spin_repeat,
+             "0 = 关闭；归一化后连续相同行数达阈值即终止任务")
         self.sw_fail_detect = ToggleSwitch(bool(s.get("fail_detect", True)))
         fdrow = QHBoxLayout()
         fdrow.setSpacing(10)
@@ -1368,7 +1375,8 @@ class GlobalSettingsDialog(ThemedDialog):
         self.body.addWidget(_label(
             "输出中出现「任务流程失败」「停止前状态：FAILED/NOT_STARTED」等标记时，"
             "等宽限秒数后进程仍未退出即提前结束并按失败记（不等超时）；"
-            "静默看门狗只在任务确实产出过输出、随后长时间无新输出时才生效。",
+            "静默看门狗同时监控队列输出流与任务自身自动化日志，两者都超过阈值无变化才判卡死，"
+            "任一通道只要产出过内容即启用；连续重复行按去时间戳/进程号/数字后的行文本计数。",
             10, "text_muted", wrap=True))
         self.sw_failshot = ToggleSwitch(bool(s.get("failshot", True)))
         fsrow = QHBoxLayout()
@@ -1464,6 +1472,7 @@ class GlobalSettingsDialog(ThemedDialog):
         # v1.10.53 智能看护
         s["adaptive_timeout"] = bool(self.sw_adaptive.isChecked())
         s["silence_timeout_min"] = int(self.spin_silence.value())
+        s["repeat_line_limit"] = int(self.spin_repeat.value())
         s["fail_detect"] = bool(self.sw_fail_detect.isChecked())
         s["fail_detect_grace_sec"] = int(self.spin_fail_grace.value())
         s["failshot"] = bool(self.sw_failshot.isChecked())

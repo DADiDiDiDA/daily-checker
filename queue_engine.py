@@ -33,6 +33,7 @@ import traceback
 import uuid
 from typing import Dict, List, Optional, Tuple
 
+import automation
 import core
 import shortcut
 
@@ -70,9 +71,14 @@ FAIL_OUTPUT_SOFT = (
 _FAIL_STRONG_RE = re.compile("|".join(FAIL_OUTPUT_STRONG))
 _FAIL_SOFT_RE = re.compile("|".join(FAIL_OUTPUT_SOFT))
 
-# 输出静默看门狗：N 分钟（默认 30）无新输出判卡死；到一半时先 WARN。
-# 只对「启动后确实产出过输出」的任务生效（纯 GUI 无 stdout 的程序不误杀）。
+# 日志静默看门狗：N 分钟（v1.10.56 默认 3）无新日志判卡死；到一半时先 WARN。
+# 同时监控 DC 捕获的输出流与任务自身自动化日志（两者都静默才判），
+# 各自在启动后确实产出过内容时才启用（纯 GUI 无输出的程序不误杀）。
 SILENCE_WARN_RATIO = 0.5
+# v1.10.56：归一化后连续 N 行完全相同（去时间戳/进程号/数字）判重试循环失败
+DEFAULT_REPEAT_LINE_LIMIT = 50
+REPEAT_NORM_MAX = 220
+AUTO_LOG_SCAN_INTERVAL = 2.0
 # 自适应超时：按最近成功耗时 2×P90 估算，下限 20 分钟、上限为默认/手动超时
 ADAPTIVE_MIN_SAMPLES = 3
 ADAPTIVE_FLOOR_MIN = 20.0
@@ -142,7 +148,8 @@ DEFAULT_SETTINGS = {
     # v1.10.53 智能看护：按历史耗时自适应超时 / 输出静默看门狗 / 失败输出早判 /
     # 失败与超时现场取证 / 任务结束与前台启动前的 ACE 反作弊残留清理
     "adaptive_timeout": True,
-    "silence_timeout_min": 30,
+    "silence_timeout_min": 3,
+    "repeat_line_limit": DEFAULT_REPEAT_LINE_LIMIT,
     "fail_detect": True,
     "fail_detect_grace_sec": 30,
     "failshot": True,
@@ -590,8 +597,11 @@ def sanitize_queue(q: dict) -> bool:
     s_out["abort_notify"] = bool(raw_s.get("abort_notify", True))
     # v1.10.53 智能看护设置
     s_out["adaptive_timeout"] = bool(raw_s.get("adaptive_timeout", True))
-    stm = _to_number(raw_s.get("silence_timeout_min"), 30)
-    s_out["silence_timeout_min"] = max(0, min(240, int(stm))) if stm is not None else 30
+    stm = _to_number(raw_s.get("silence_timeout_min"), 3)
+    s_out["silence_timeout_min"] = max(0, min(240, int(stm))) if stm is not None else 3
+    rll = _to_number(raw_s.get("repeat_line_limit"), DEFAULT_REPEAT_LINE_LIMIT)
+    s_out["repeat_line_limit"] = (max(0, min(1000, int(rll)))
+                                  if rll is not None else DEFAULT_REPEAT_LINE_LIMIT)
     s_out["fail_detect"] = bool(raw_s.get("fail_detect", True))
     fdg = _to_number(raw_s.get("fail_detect_grace_sec"), 30)
     s_out["fail_detect_grace_sec"] = max(5, min(600, int(fdg))) if fdg is not None else 30
@@ -923,10 +933,10 @@ def delete_item(cfg: dict, item_id: str) -> Tuple[bool, str]:
 # ==================== 程序库引用（v1.10.11） ====================
 
 def resolve_program_ref(cfg: dict, program_name: str) -> Optional[dict]:
-    """按名称在程序库里解析条目（轻量实现，不 import automation 保持引擎分层）。
+    """按名称在程序库里解析条目。
 
     同名条目与 automation.get_programs 一致：保留最后一个。返回
-    {name,path,args,type,interpreter,game_process}；找不到返回 None。
+    {name,path,args,type,interpreter,game_process,priority}；找不到返回 None。
     """
     a = cfg.get("automation")
     if not isinstance(a, dict):
@@ -953,6 +963,7 @@ def resolve_program_ref(cfg: dict, program_name: str) -> Optional[dict]:
         "type": t,
         "interpreter": str(hit.get("interpreter") or "").strip(),
         "game_process": str(hit.get("game_process") or "").strip(),
+        "priority": automation.norm_priority(hit.get("priority")),
     }
 
 
@@ -1607,6 +1618,9 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             "deps": [str(d or "").strip() for d in (it.get("deps") or [])],
             "kind": item_sched_kind(it.get("tags") or [], tag_map),
             "program": prog_name,
+            # v1.10.56：继承程序库优先级（high / medium / low）
+            "prog_priority": (automation.norm_priority((prog or {}).get("priority"))
+                              if prog is not None else "medium"),
             "game_process": (str((prog or {}).get("game_process") or "").strip()
                              if prog is not None else ""),
             # v1.10.20：模拟器游戏按 MuMu 设备分组（同设备串行）；PC 游戏空 → 回退程序名/任务名
@@ -1629,7 +1643,8 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
     if state_dirty:
         save_queue_state(st)
 
-    # 优先级排序：最近未运行 > 今日运行 > 日志检查未完成（同档保持手动顺序）
+    # 排序：程序库高/中/低优先 > 单独运行靠后 > 最近未运行 > 今日运行 >
+    # 日志检查未完成（同档保持手动顺序）。低优先级另有调度门控，见 _fill。
     def _pkey(pair):
         idx, e = pair
         last = str(e.get("last_run") or "")
@@ -1641,10 +1656,12 @@ def build_execution_plan(cfg: dict, st: Optional[dict] = None,
             tier = 0
         e["priority"] = tier
         e["priority_txt"] = PLAN_PRIORITY_TEXT[tier]
+        prank = automation.PRIORITY_RANK.get(
+            automation.norm_priority(e.get("prog_priority")), 1)
         solo = 1 if e.get("kind") == SCHED_SOLO else 0
         if tier == 0:
-            return (solo, 0, last, idx)
-        return (solo, tier, "", idx)
+            return (prank, solo, 0, last, idx)
+        return (prank, solo, tier, "", idx)
 
     entries = [e for _i, e in sorted(enumerate(entries), key=_pkey)]
     return entries, skipped
@@ -2357,6 +2374,128 @@ def _top_windows() -> list:
     return out
 
 
+# v1.10.56：重复运行弹窗自动关闭（拦截残留实例后仍出现的模态框）
+POPUP_KEYWORDS = (
+    "请勿执行两次", "请勿重复", "重复运行", "重复执行", "已在运行", "已经运行",
+    "不要重复", "请勿再次", "已启动", "只能运行一个", "单实例",
+    "already running", "do not run", "running twice", "multiple instance",
+)
+
+def _running_exe_paths(want_names=None) -> dict:
+    """运行中进程的完整 exe 路径映射：{小写完整路径: [pid, ...]}。
+
+    _process_snapshot() 只有 exe 文件名，无法区分不同目录下同名的
+    MFAAvalonia.exe；启动前重复实例拦截需要按完整路径精确比对。
+    """
+    out: dict = {}
+    if os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        want = {_proc_norm(x) for x in (want_names or []) if x}
+        for pid, _ppid, exe in _process_snapshot():
+            if want and exe not in want:
+                continue
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                continue
+            try:
+                buf = ctypes.create_unicode_buffer(32768)
+                size = wintypes.DWORD(len(buf))
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    full = os.path.normcase(os.path.normpath(str(buf.value or "")))
+                    out.setdefault(full, []).append(pid)
+            finally:
+                k32.CloseHandle(h)
+    except Exception:
+        pass
+    return out
+
+
+def _popup_text_of(hwnd) -> str:
+    """读窗口标题 + 子控件文本（MessageBox 正文在静态控件里）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _text(h):
+            n = int(user32.GetWindowTextLengthW(h) or 0)
+            b = ctypes.create_unicode_buffer(min(n + 1, 2048))
+            if n > 0:
+                user32.GetWindowTextW(h, b, len(b))
+            return str(b.value or "")
+
+        parts = [_text(hwnd)]
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, len(cls))
+
+        def _child(ch, _lp):
+            try:
+                t = _text(ch)
+                if t:
+                    parts.append(t)
+            except Exception:
+                pass
+            return True
+
+        user32.EnumChildWindows(hwnd, EnumProc(_child), 0)
+        return cls.value + " | " + " | ".join(parts)
+    except Exception:
+        return ""
+
+
+def _find_popup_window(pid_set, skip_hwnds=None) -> tuple:
+    """在给定进程集合的可见顶层窗口里找「重复运行」弹窗。
+
+    返回 (hwnd, 窗口描述) 或 (0, "")；限定 pid_set 避免误关系统或其他程序弹窗。
+    """
+    if os.name != "nt" or not pid_set:
+        return 0, ""
+    try:
+        for hwnd, pid in _top_windows():
+            if pid not in pid_set or (skip_hwnds and hwnd in skip_hwnds):
+                continue
+            txt = _popup_text_of(hwnd)
+            low = txt.lower()
+            if any(k.lower() in low for k in POPUP_KEYWORDS):
+                return int(hwnd), txt[:160]
+    except Exception:
+        pass
+    return 0, ""
+
+
+def _post_popup_close(hwnd, again: bool = False) -> None:
+    """先发 WM_CLOSE，仍未关闭则补发 WM_COMMAND(IDOK)。"""
+    if os.name != "nt" or not hwnd:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                        wintypes.WPARAM, wintypes.LPARAM]
+        if again:
+            user32.PostMessageW(hwnd, 0x0111, 1, 0)  # WM_COMMAND / IDOK
+        else:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+    except Exception:
+        pass
+
+
 def _fg_window_pid() -> int:
     """当前前台窗口所属 pid；没有/失败返回 0。"""
     if os.name != "nt":
@@ -2436,6 +2575,8 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
     - v1.10.53：调用后复查 GetForegroundWindow 是否真的命中目标进程（SetForegroundWindow
       失败是静默的），把成功与否、切换前后前台窗口写进 detail；返回值只在确实切过去时
       含该 hwnd。返回对象是 ForegroundResult（list 子类），旧调用按列表照常可用。
+    - v1.10.56：同时把目标窗口设为 HWND_TOPMOST 最顶层（detail 含 topmost_hwnd），
+      防止挡路弹窗/其他窗口反复抢走焦点；任务结束由 clear_foreground_topmost 恢复。
     """
     want = [n for n in (proc_names or []) if str(n or "").strip()]
     if not want or os.name != "nt":
@@ -2449,6 +2590,11 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
         user32.IsIconic.argtypes = [wintypes.HWND]
         user32.BringWindowToTop.argtypes = [wintypes.HWND]
         user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
         user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
                                                      ctypes.POINTER(wintypes.DWORD)]
@@ -2472,9 +2618,21 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
                                      "fg_before": fg_before, "fg_after": fg_before})
     tgt_pids = {p for _h, p in tgt}
     if fg_before.get("pid") and int(fg_before["pid"]) in tgt_pids:
-        return ForegroundResult([], {"already": True, "ok": True,
-                                     "target_exe": target_txt,
-                                     "fg_before": fg_before, "fg_after": fg_before})
+        d = {"already": True, "ok": True, "target_exe": target_txt,
+             "fg_before": fg_before, "fg_after": fg_before}
+        fg_h = int(fg_before.get("hwnd") or 0)
+        if fg_h:
+            try:
+                SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0010
+                ok_tm = bool(user32.SetWindowPos(
+                    fg_h, wintypes.HWND(-1), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+                d["topmost"] = ok_tm
+                if ok_tm:
+                    d["topmost_hwnd"] = fg_h
+            except Exception:
+                d["topmost"] = False
+        return ForegroundResult([], d)
     hwnd = tgt[0][0]
     detail = {"attempted": True, "ok": False, "target_exe": target_txt,
               "fg_before": fg_before, "fg_after": fg_before}
@@ -2497,6 +2655,17 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
                 attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
             except Exception:
                 attached = False
+        # v1.10.56：HWND_TOPMOST(-1) 强制置顶，仅任务执行期间保持，结束恢复
+        try:
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x0002, 0x0001, 0x0040
+            ok_tm = bool(user32.SetWindowPos(
+                hwnd, wintypes.HWND(-1), 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW))
+            detail["topmost"] = ok_tm
+            if ok_tm:
+                detail["topmost_hwnd"] = int(hwnd)
+        except Exception:
+            detail["topmost"] = False
         user32.BringWindowToTop(hwnd)
         detail["api_ok"] = bool(user32.SetForegroundWindow(hwnd))
         if attached:
@@ -2527,6 +2696,50 @@ def force_foreground_windows(proc_names, snapshot=None) -> list:
                             if not detail.get("api_ok")
                             else "SetForegroundWindow 已调用但前台未切换")
     return ForegroundResult([int(hwnd)] if ok else [], detail)
+
+
+def clear_foreground_topmost(hwnds=None, proc_names=None) -> list:
+    """v1.10.56：恢复此前置顶的前台游戏窗口（HWND_NOTOPMOST=-2）。
+
+    只处理当前确实带 WS_EX_TOPMOST 的窗口；进程已退出/句柄失效时静默跳过。
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+    except Exception:
+        return []
+    targets = {int(h) for h in (hwnds or []) if h}
+    if proc_names:
+        snap = _process_snapshot()
+        exe_of = {pid: _proc_norm(exe) for pid, _ppid, exe in snap}
+        resolved = _resolve_proc_targets(proc_names) if any(
+            _is_proc_pattern(x) for x in proc_names) else proc_names
+        want = {_proc_norm(n) for n in resolved}
+        for h, p in _top_windows():
+            if exe_of.get(p, "") in want:
+                targets.add(int(h))
+    out = []
+    GWL_EXSTYLE, WS_EX_TOPMOST = -20, 0x0008
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0010
+    for hwnd in targets:
+        try:
+            style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) or 0)
+            if not (style & WS_EX_TOPMOST):
+                continue
+            if user32.SetWindowPos(hwnd, wintypes.HWND(-2), 0, 0, 0, 0,
+                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE):
+                out.append(hwnd)
+        except Exception:
+            pass
+    return out
 
 
 def _default_spawn(entry: dict):
@@ -2686,6 +2899,27 @@ def _read_tail_text(path: str, max_bytes: int = TAIL_READ_BYTES) -> str:
         return raw.decode("gbk", "replace")
 
 
+def _read_range_text(path: str, start: int, end: int,
+                     max_bytes: int = 2 * 1024 * 1024) -> str:
+    """只读日志文件的 [start, end) 增量（上限 max_bytes），UTF-8 失败回退 GBK。"""
+    try:
+        start = max(0, int(start))
+        end = min(int(end), start + int(max_bytes))
+        if end <= start:
+            return ""
+        with open(path, "rb") as f:
+            f.seek(start)
+            raw = f.read(end - start)
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", "replace")
+
+
 def scan_fail_output(text: str):
     """在任务输出里找失败标记：返回 (命中片段, 是否强信号) | None。"""
     if not text:
@@ -2697,6 +2931,82 @@ def scan_fail_output(text: str):
     if m:
         return (str(m.group(0))[:40], False)
     return None
+
+
+# ---- v1.10.56：日志行归一化与连续重复检测 ----
+_LOG_TS_RE = re.compile(
+    r"^\[?\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\]?\s*"
+    r"|^\[?\d{2}-\d{2}(?:-\d{2})?[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?\]?\s*")
+_LOG_PID_RE = re.compile(r"\[(?:Px|Tx)\d+\]")
+_LOG_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+
+
+def _norm_log_line(line: str) -> str:
+    """归一化日志行：去时间戳、Px/Tx 线程号与纯数字，保留文本骨架。"""
+    s = str(line or "").strip()
+    if not s:
+        return ""
+    s = _LOG_TS_RE.sub("", s, count=1)
+    s = _LOG_PID_RE.sub("", s)
+    s = _LOG_NUM_RE.sub("#", s)
+    return s.strip()[:REPEAT_NORM_MAX]
+
+
+class _RepeatLineDetector:
+    """连续相同日志行检测：归一化后连续 limit 行相同即返回 (行文本, 次数)。"""
+
+    def __init__(self, limit: int = DEFAULT_REPEAT_LINE_LIMIT):
+        self.limit = max(0, int(limit or 0))
+        self.last = ""
+        self.streak = 0
+        self.hit = ""
+
+    def feed(self, text: str):
+        if self.limit <= 0 or not text:
+            return None
+        for line in str(text).splitlines():
+            n = _norm_log_line(line)
+            if not n:
+                continue
+            if n == self.last:
+                self.streak += 1
+            else:
+                self.last = n
+                self.streak = 1
+            if self.streak >= self.limit:
+                self.hit = n
+                return (n, self.streak)
+        return None
+
+
+def _task_auto_logs(entry: dict, limit: int = 6) -> list:
+    """定位任务自身自动化日志（程序目录下 debug/logs/log 与顶层的 *.log）。"""
+    path = os.path.expandvars(os.path.expanduser(str(entry.get("path") or "")))
+    d = os.path.dirname(path)
+    if not d or not os.path.isdir(d):
+        return []
+    found = []
+    for sub in ("debug", "logs", "log", "."):
+        folder = d if sub == "." else os.path.join(d, sub)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            if not n.lower().endswith(".log"):
+                continue
+            fp = os.path.normpath(os.path.join(folder, n))
+            if "_dc_tail" in fp.lower():
+                continue
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            found.append((st.st_mtime, fp))
+        if len(found) >= limit:
+            break
+    found.sort(reverse=True)
+    return [fp for _m, fp in found[:limit]]
 
 
 def _is_endfield_entry(entry: dict) -> bool:
@@ -2881,6 +3191,11 @@ class QueueRunner:
         self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
+        # v1.10.56：重复运行弹窗自动关闭（每 0.5s 探测、按 hwnd 记次数）
+        self._popup_ts = 0.0
+        self._popup_hwnds: dict = {}
+        # v1.10.56：已设为 HWND_TOPMOST 的窗口（任务结束/停止时恢复）
+        self._topmost_hwnds: dict = {}
         # v1.10.53：切前台守卫状态机（降噪 + 记录当前前台窗口）
         self._fg_state = None            # None | "ok" | "forced" | "fail"
         self._fg_fail_count = 0
@@ -2895,6 +3210,9 @@ class QueueRunner:
         self.silence_sec = max(0.0, float(_to_number(
             self.settings.get("silence_timeout_min"),
             DEFAULT_SETTINGS["silence_timeout_min"])) * 60.0)
+        rll = _to_number(self.settings.get("repeat_line_limit"),
+                         DEFAULT_REPEAT_LINE_LIMIT)
+        self.repeat_limit = max(0, int(rll)) if rll is not None else DEFAULT_REPEAT_LINE_LIMIT
         self.fail_detect = bool(self.settings.get("fail_detect", True))
         self.fail_grace = max(0.0, float(_to_number(
             self.settings.get("fail_detect_grace_sec"),
@@ -3033,20 +3351,34 @@ class QueueRunner:
     def _entry_ev(self, entry: dict) -> None:
         self._event(kind="entry", run_id=self.run_id, entry=dict(entry))
 
-    def _has_pending(self, kind: str, now: Optional[float] = None) -> bool:
-        """是否存在「到点可启动」的某类待跑任务（重跑等待中 / 依赖未满足的不计）。"""
+    def _has_pending(self, kind: str, now: Optional[float] = None,
+                     allow_low: bool = True) -> bool:
+        """是否存在「到点可启动」的某类待跑任务（重跑等待中 / 依赖未满足的不计）。
+
+        v1.10.56：allow_low=False 时忽略低优先级条目（高/中尚有可跑任务）。
+        """
         now = time.time() if now is None else now
         return any(e.get("kind") == kind and _retry_ready(e, now)
                    and not self._dep_waiting_names(e)
+                   and (allow_low or automation.norm_priority(
+                       e.get("prog_priority")) != "low")
                    for e in self.pending)
 
-    def _pop_pending(self, kind: str, now: Optional[float] = None) -> Optional[dict]:
+    def _pop_pending(self, kind: str, now: Optional[float] = None,
+                     allow_low: bool = True) -> Optional[dict]:
+        """取出优先级最高、到点可启动的某类待跑任务（同档保持手动顺序）。"""
         now = time.time() if now is None else now
-        for i, e in enumerate(self.pending):
-            if (e.get("kind") == kind and _retry_ready(e, now)
-                    and not self._dep_waiting_names(e)):
-                return self.pending.pop(i)
-        return None
+        cands = [(i, e) for i, e in enumerate(self.pending)
+                 if e.get("kind") == kind and _retry_ready(e, now)
+                 and not self._dep_waiting_names(e)
+                 and (allow_low or automation.norm_priority(
+                     e.get("prog_priority")) != "low")]
+        if not cands:
+            return None
+        i, _e = min(cands, key=lambda p: (
+            automation.PRIORITY_RANK.get(
+                automation.norm_priority(p[1].get("prog_priority")), 1), p[0]))
+        return self.pending.pop(i)
 
     # ---------- 任务依赖（v1.10.45） ----------
     def _dep_failed_names(self, entry: dict) -> List[str]:
@@ -3120,6 +3452,11 @@ class QueueRunner:
         self._gate_emu_flags = (None, None)
         self._guard_ts = 0.0
         self._fg_log_ts = 0.0
+        # v1.10.56：重复运行弹窗自动关闭（每 0.5s 探测、按 hwnd 记次数）
+        self._popup_ts = 0.0
+        self._popup_hwnds: dict = {}
+        # v1.10.56：已设为 HWND_TOPMOST 的窗口（任务结束/停止时恢复）
+        self._topmost_hwnds: dict = {}
         self._fg_state = None
         self._fg_fail_count = 0
         self._fg_fail_since = 0.0
@@ -3172,6 +3509,7 @@ class QueueRunner:
                 self._reap(now)
                 self._fill(now)
                 self._guard_fg_windows(now)
+                self._dismiss_blocking_popups(now)
                 self._check_session(now)
                 if not self.pending and not self.running:
                     # 恰好在这拍空档来的热加入任务不能漏：再收一次 inbox 才判定结束
@@ -3216,6 +3554,7 @@ class QueueRunner:
             self._stop(time.time())
         else:
             self._finish(time.time())
+        self._restore_topmost()
         return self.last_run
 
     def set_paused(self, on: bool) -> None:
@@ -3359,63 +3698,117 @@ class QueueRunner:
         if act in ("done", "fail"):
             self._complete(slot, now, rc=rc, ok=(act == "done"), detail=detail)
 
+    def _probe_auto_logs(self, slot: dict, now: float):
+        """v1.10.56：读任务自身自动化日志增量（debug/logs/log 下 *.log）。
+
+        启动时记录各文件 size 作基线，只看此后新增字节；连续重复行达阈值即判失败。
+        """
+        if now - float(slot.get("auto_scan_ts") or 0.0) < AUTO_LOG_SCAN_INTERVAL:
+            return None
+        slot["auto_scan_ts"] = now
+        state: dict = slot.setdefault("auto_files", {})
+        files = _task_auto_logs(slot.get("entry") or {})
+        for fp in list(state):
+            if fp not in files:
+                state.pop(fp, None)
+        for fp in files:
+            try:
+                size = os.path.getsize(fp)
+            except OSError:
+                continue
+            prev = state.get(fp)
+            if prev is None:
+                state[fp] = size
+                continue
+            if size < prev:
+                state[fp] = size      # 日志轮转 / 清空
+                continue
+            if size > prev:
+                state[fp] = size
+                txt = _read_range_text(fp, prev, size)
+                if txt:
+                    slot["last_auto_ts"] = now
+                    slot["auto_log_seen"] = True
+                    det = slot.get("rep_auto")
+                    hit = det.feed(txt) if det is not None else None
+                    if hit:
+                        return ("repeat_line",
+                                "自动化日志连续 %d 行重复（%s），判定卡死"
+                                "（提前结束，不等超时）"
+                                % (hit[1], hit[0][:80]))
+        return None
+
     def _probe_output(self, slot: dict, now: float):
-        """v1.10.53：读任务输出临时文件做两件事（无输出文件时跳过）：
+        """v1.10.56：输出流 + 任务自身自动化日志双通道监控：
 
         1) 失败输出早判：命中强/软失败标记后等 fail_detect_grace_sec 秒，进程仍不退
            就返回提前结束原因；强信号还会覆盖进程自然退出的「完成」判定（见 _reap）。
-        2) 输出静默看门狗：启动后确实产出过输出，随后静默达 silence_sec/2 先 WARN，
-           达 silence_sec 判定卡死并返回提前结束原因（纯 GUI 无 stdout 不误杀）。
+        2) 连续重复行判失败：任一通道归一化后连续 repeat_line_limit 行相同，判定
+           自动化陷入重试循环，立即终止该任务。
+        3) 双通道静默看门狗：任一通道产出过内容后启用，两个通道同时静默
+           silence_sec（默认 3 分钟）才判定卡死（纯 GUI 无输出程序不误杀）。
         返回 (kind, detail) 或 None。
         """
+        name = str((slot.get("entry") or {}).get("name") or "")
         path = str(slot.get("tail_path") or "")
-        if not path:
-            return None
-        try:
-            size = os.path.getsize(path) if os.path.exists(path) else 0
-        except OSError:
-            size = int(slot.get("tail_size") or 0)
-        if size > int(slot.get("tail_size") or 0):
-            slot["tail_size"] = size
-            slot["last_out_ts"] = now
-            slot["out_seen"] = True
-        if self.fail_detect and not slot.get("fail_hit_strong"):
-            if (not slot.get("scan_done")) or size != slot.get("scan_size"):
-                slot["scan_size"] = size
-                slot["scan_done"] = True
-                hit = scan_fail_output(_read_tail_text(path))
+        if path:
+            try:
+                size = os.path.getsize(path) if os.path.exists(path) else 0
+            except OSError:
+                size = int(slot.get("tail_size") or 0)
+            prev = int(slot.get("tail_size") or 0)
+            if size > prev:
+                slot["tail_size"] = size
+                slot["last_out_ts"] = now
+                slot["out_seen"] = True
+                det = slot.get("rep_out")
+                hit = det.feed(_read_range_text(path, prev, size)) if det else None
                 if hit:
-                    kw, strong = hit
-                    if strong or not slot.get("fail_hit"):
-                        slot["fail_hit"] = kw
-                        if strong:
-                            slot["fail_hit_strong"] = True
-                        if slot.get("fail_hit_ts") in (None, 0, 0.0):
-                            slot["fail_hit_ts"] = now
-                        log.write(
-                            "任务「%s」输出中出现失败标记「%s」→ 等待进程自行退出（最多 %g 秒），"
-                            "逾期未退将提前结束"
-                            % (str(slot["entry"].get("name") or ""), kw, self.fail_grace),
-                            "WARN")
-        if slot.get("fail_hit"):
-            hit_ts = float(slot.get("fail_hit_ts") or now)
-            if now - hit_ts >= self.fail_grace:
-                return ("fail_output",
-                        "检测到失败输出「%s」，进程未退出已提前结束（不等超时）"
-                        % slot.get("fail_hit"))
-        if self.silence_sec > 0 and slot.get("out_seen"):
-            last_ts = float(slot.get("last_out_ts") or slot.get("started_at") or now)
+                    return ("repeat_line",
+                            "任务输出连续 %d 行重复（%s），判定卡死"
+                            "（提前结束，不等超时）" % (hit[1], hit[0][:80]))
+            if self.fail_detect and not slot.get("fail_hit_strong"):
+                if (not slot.get("scan_done")) or size != slot.get("scan_size"):
+                    slot["scan_size"] = size
+                    slot["scan_done"] = True
+                    hit = scan_fail_output(_read_tail_text(path))
+                    if hit:
+                        kw, strong = hit
+                        if strong or not slot.get("fail_hit"):
+                            slot["fail_hit"] = kw
+                            if strong:
+                                slot["fail_hit_strong"] = True
+                            if slot.get("fail_hit_ts") in (None, 0, 0.0):
+                                slot["fail_hit_ts"] = now
+                            log.write(
+                                "任务「%s」输出中出现失败标记「%s」→ 等待进程自行退出"
+                                "（最多 %g 秒），逾期未退将提前结束"
+                                % (name, kw, self.fail_grace),
+                                "WARN")
+            if slot.get("fail_hit"):
+                hit_ts = float(slot.get("fail_hit_ts") or now)
+                if now - hit_ts >= self.fail_grace:
+                    return ("fail_output",
+                            "检测到失败输出「%s」，进程未退出已提前结束（不等超时）"
+                            % slot.get("fail_hit"))
+        # 任务自身自动化日志通道
+        early = self._probe_auto_logs(slot, now)
+        if early:
+            return early
+        if self.silence_sec > 0 and (slot.get("out_seen") or slot.get("auto_log_seen")):
+            last_ts = max(float(slot.get("last_out_ts") or slot.get("started_at") or now),
+                          float(slot.get("last_auto_ts") or slot.get("started_at") or now))
             gap = max(0.0, now - last_ts)
             if (not slot.get("silence_warned")
                     and gap >= self.silence_sec * SILENCE_WARN_RATIO):
                 slot["silence_warned"] = True
-                log.write("任务「%s」已 %.1f 分钟无新输出，疑似卡住（%g 分钟无输出将判定卡死）"
-                          % (str(slot["entry"].get("name") or ""),
-                             gap / 60.0, self.silence_sec / 60.0), "WARN")
+                log.write("任务「%s」已 %.1f 分钟无任何日志变化，疑似卡住"
+                          "（%g 分钟双通道无变化将判定卡死）"
+                          % (name, gap / 60.0, self.silence_sec / 60.0), "WARN")
             if gap >= self.silence_sec:
                 return ("silence",
-                        "输出静默 %g 分钟，判定卡死（提前结束，不等超时）"
-                        % (self.silence_sec / 60.0))
+                        "日志静默 %g 分钟（输出流+自动化日志均无变化），判定卡死"
+                        "（提前结束，不等超时）" % (self.silence_sec / 60.0))
         return None
 
     def _check_session(self, now: float) -> None:
@@ -3548,6 +3941,13 @@ class QueueRunner:
             if any(s["entry"].get("kind") == SCHED_SOLO
                    for s in self.running.values()):
                 break
+            # v1.10.56：低优先级门控——只要存在任何高/中优先级、到点可启动且
+            # 依赖已满足的待跑任务，就禁止启动低优先级条目（含前台/后台/并发槽）
+            allow_low = not any(
+                automation.norm_priority(e.get("prog_priority")) != "low"
+                and _retry_ready(e, now)
+                and not self._dep_waiting_names(e)
+                for e in self.pending)
             if self.pending[0].get("kind") == SCHED_SOLO:
                 if self.running or not _retry_ready(self.pending[0], now):
                     break   # 独占轮到队首：等槽位全部清空 / 重跑等待到点
@@ -3555,9 +3955,15 @@ class QueueRunner:
                     # v1.10.45：队首独占条目在等依赖，而依赖任务可能排在它后面
                     # （优先级排序会把独占沉到队首）——先放行后面第一个可启动的
                     # 任务，依赖链走完后独占自然轮到队首，不会死锁
-                    alt = next((e for e in self.pending[1:]
-                                if _retry_ready(e, now)
-                                and not self._dep_waiting_names(e)), None)
+                    alt_cands = [(i, e) for i, e in enumerate(self.pending[1:], 1)
+                                 if _retry_ready(e, now)
+                                 and not self._dep_waiting_names(e)
+                                 and (allow_low or automation.norm_priority(
+                                     e.get("prog_priority")) != "low")]
+                    alt = (min(alt_cands, key=lambda p: (
+                        automation.PRIORITY_RANK.get(
+                            automation.norm_priority(p[1].get("prog_priority")), 1),
+                        p[0]))[1] if alt_cands else None)
                     if alt is None:
                         break
                     self.pending.remove(alt)
@@ -3570,8 +3976,8 @@ class QueueRunner:
                              for s in self.running.values())
             bg_running = any(s["entry"].get("kind") == SCHED_BG
                              for s in self.running.values())
-            has_fg = self._has_pending(SCHED_FG, now)
-            has_bg = self._has_pending(SCHED_BG, now)
+            has_fg = self._has_pending(SCHED_FG, now, allow_low=allow_low)
+            has_bg = self._has_pending(SCHED_BG, now, allow_low=allow_low)
             if not has_fg:
                 self._gate_armed = False
                 self._gate_gp = []
@@ -3580,7 +3986,7 @@ class QueueRunner:
             if has_bg and not bg_running:
                 if fg_running:
                     break
-                entry = self._pop_pending(SCHED_BG, now)
+                entry = self._pop_pending(SCHED_BG, now, allow_low=allow_low)
                 self._try_start(entry, now)
                 if has_fg:
                     if not self._gate_armed:
@@ -3592,7 +3998,7 @@ class QueueRunner:
             if has_fg and not fg_running:
                 if not self._fg_gate_open(now, bg_running):
                     break
-                entry = self._pop_pending(SCHED_FG, now)
+                entry = self._pop_pending(SCHED_FG, now, allow_low=allow_low)
                 self._try_start(entry, now)
                 self._gate_armed = False
                 self._gate_gp = []
@@ -3604,10 +4010,17 @@ class QueueRunner:
                 running_games = {entry_game_key(s["entry"])
                                  for s in self.running.values()
                                  if s["entry"].get("kind") == SCHED_BG}
-                hit = next((e for e in self.pending
+                bg_cands = [(i, e) for i, e in enumerate(self.pending)
                             if e.get("kind") == SCHED_BG
                             and _retry_ready(e, now)
-                            and entry_game_key(e) not in running_games), None)
+                            and not self._dep_waiting_names(e)
+                            and (allow_low or automation.norm_priority(
+                                e.get("prog_priority")) != "low")
+                            and entry_game_key(e) not in running_games]
+                hit = (min(bg_cands, key=lambda p: (
+                    automation.PRIORITY_RANK.get(
+                        automation.norm_priority(p[1].get("prog_priority")), 1),
+                    p[0]))[1] if bg_cands else None)
                 if hit is None:
                     break          # 剩的都是同设备（同游戏）后台：等它结束
                 self.pending.remove(hit)
@@ -3704,6 +4117,7 @@ class QueueRunner:
         fg_entries = [s["entry"] for s in self.running.values()
                       if s["entry"].get("kind") == SCHED_FG]
         if not fg_entries:
+            self._restore_topmost()
             if self._fg_state not in (None, "ok"):
                 self._fg_state = None
                 self._fg_fail_count = 0
@@ -3739,6 +4153,10 @@ class QueueRunner:
                 self._fg_state = "ok"
                 self._fg_fail_count = 0
                 self._fg_fail_since = 0.0
+            tm_h = detail.get("topmost_hwnd")
+            if tm_h:
+                self._restore_topmost(keep=(int(tm_h),))
+                self._topmost_hwnds[int(tm_h)] = now
             # 其它未动作（如目标窗口尚未出现）不记失败，也不改变状态
             return
         if detail.get("ok"):
@@ -3752,6 +4170,10 @@ class QueueRunner:
                           "切换前前台：%s「%s」）"
                           % (tname, gm_txt, fp.get("exe") or "?",
                              fp.get("title") or ""))
+            tm_h = detail.get("topmost_hwnd") or (int(res[0]) if res else 0)
+            if tm_h:
+                self._restore_topmost(keep=(int(tm_h),))
+                self._topmost_hwnds[int(tm_h)] = now
             self._fg_state = "forced"
             self._fg_fail_count = 0
             self._fg_fail_since = 0.0
@@ -3779,6 +4201,71 @@ class QueueRunner:
                          fp.get("exe") or "?", fp.get("title") or "",
                          self._fg_fail_count, extra), "WARN")
 
+    def _dismiss_blocking_popups(self, now: float) -> None:
+        """v1.10.56：自动关闭「请勿执行两次 / 重复运行」类模态弹窗（0.5s 节流）。
+
+        只处理属于当前运行任务进程树、或同名程序残留实例的窗口，避免误关
+        系统/无关程序提示。首次 WM_CLOSE，仍存在则隔 1s 补发 WM_COMMAND(IDOK)。
+        """
+        if now - self._popup_ts < 0.5:
+            return
+        self._popup_ts = now
+        if not self.running:
+            if self._popup_hwnds:
+                self._popup_hwnds.clear()
+            return
+        root_pids = []
+        exe_names = set()
+        for slot in self.running.values():
+            proc = slot.get("proc")
+            if proc is not None and getattr(proc, "pid", 0):
+                root_pids.append(int(proc.pid))
+            for p in parse_proc_names(slot["entry"].get("path")):
+                exe_names.add(_proc_norm(os.path.basename(p)))
+        try:
+            pid_set = _pids_with_descendants(root_pids)
+        except Exception:
+            pid_set = set(root_pids)
+        if exe_names:
+            try:
+                for _pid, _ppid, exe in _process_snapshot():
+                    if exe in exe_names:
+                        pid_set.add(int(_pid))
+            except Exception:
+                pass
+        # 已关过的窗口若已消失，清理记录
+        alive = {int(h) for h, _p in _top_windows()}
+        for h in list(self._popup_hwnds):
+            if h not in alive:
+                self._popup_hwnds.pop(h, None)
+        hwnd, desc = _find_popup_window(pid_set)
+        if not hwnd:
+            return
+        rec = self._popup_hwnds.get(hwnd)
+        if rec is None:
+            self._popup_hwnds[hwnd] = {"ts": now, "n": 1}
+            _post_popup_close(hwnd)
+            log.write("检测到重复运行弹窗 → 已自动关闭：%s" % desc, "WARN")
+        elif now - rec["ts"] >= 1.0 and rec["n"] < 3:
+            rec["ts"] = now
+            rec["n"] += 1
+            _post_popup_close(hwnd, again=True)
+            log.write("重复运行弹窗仍未关闭 → 补发确认消息（第 %d 次）：%s"
+                      % (rec["n"], desc), "WARN")
+
+    def _restore_topmost(self, keep=()) -> None:
+        """v1.10.56：把不再属于当前前台任务的 TOPMOST 窗口恢复为普通层级。"""
+        keep_set = {int(h) for h in (keep or ()) if h}
+        stale = [h for h in list(self._topmost_hwnds) if h not in keep_set]
+        if not stale:
+            return
+        try:
+            clear_foreground_topmost(hwnds=stale)
+        except Exception:
+            pass
+        for h in stale:
+            self._topmost_hwnds.pop(h, None)
+
     def _start(self, entry: dict, now: float) -> None:
         entry["attempt"] = int(entry.get("attempt", 0)) + 1
         entry["status"] = "running"
@@ -3802,6 +4289,25 @@ class QueueRunner:
             self._preflight_task(entry, now)
         except Exception:
             pass
+        # v1.10.56：启动前按完整路径拦截残留实例（同名不同目录的 MFAAvalonia 互不干扰），
+        # 避免自动化程序自己弹「请勿执行两次」模态框长期霸占屏幕与焦点。
+        exe_path = os.path.expandvars(os.path.expanduser(
+            str(entry.get("path") or "").strip()))
+        if exe_path.lower().endswith(".exe"):
+            try:
+                want = os.path.normcase(os.path.normpath(os.path.abspath(exe_path)))
+                dup = [p for p in (_running_exe_paths([os.path.basename(exe_path)]
+                                                      ).get(want) or [])
+                       if int(p) != int(os.getpid())]
+                if dup:
+                    msg = ("程序已在运行（PID %s），跳过启动以避免「请勿执行两次」弹窗"
+                           % ", ".join(str(x) for x in dup[:5]))
+                    log.write("任务「%s」%s" % (entry["name"], msg), "WARN")
+                    entry["ended_at"] = format_time(now)
+                    self._on_failure(entry, format_time(now), "failed", msg)
+                    return
+            except Exception:
+                pass
         try:
             proc = self._spawn(entry)
         except Exception as e:
@@ -3810,6 +4316,13 @@ class QueueRunner:
             self._on_failure(entry, format_time(now), "failed", "启动失败：%s" % e)
             return
         pid = getattr(proc, "pid", 0)
+        auto_sizes: dict = {}
+        if os.name == "nt":
+            for fp in _task_auto_logs(entry):
+                try:
+                    auto_sizes[fp] = os.path.getsize(fp)
+                except OSError:
+                    pass
         self.running[entry["item_id"]] = {
             "entry": entry, "proc": proc, "started_at": now,
             "timeout_sec": max(0.05, timeout_min * 60.0), "timeout_min": timeout_min,
@@ -3832,6 +4345,13 @@ class QueueRunner:
             "fail_hit_strong": False,
             "fail_hit_ts": 0.0,
             "silence_warned": False,
+            # v1.10.56：双通道静默 + 连续重复行检测
+            "auto_files": auto_sizes,
+            "auto_scan_ts": 0.0,
+            "last_auto_ts": now,
+            "auto_log_seen": False,
+            "rep_out": _RepeatLineDetector(self.repeat_limit),
+            "rep_auto": _RepeatLineDetector(self.repeat_limit),
         }
         log.write("启动任务「%s」（%s，第 %d 次尝试）PID=%s"
                   % (entry["name"], kind_txt, entry["attempt"], pid))

@@ -1250,7 +1250,8 @@ class FolderMapView(QWidget):
         for name, p in cur.items():
             _auto.upsert_program(
                 self.cfg, name, p["path"], p["args"], p["type"],
-                p["interpreter"], p["game_process"], name in sel)
+                p["interpreter"], p["game_process"], name in sel,
+                priority=p.get("priority", "medium"))
         core.save_config(self.cfg)
         self.lc_result.setText("清除范围已保存：勾选 %d / %d 个程序。"
                                % (len(sel), len(dlg.chips)))

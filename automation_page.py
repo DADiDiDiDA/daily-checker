@@ -394,6 +394,16 @@ class ProgramRow(Card):
         self.type_lbl = _Badge(tag, "warning" if t == "wait" else "accent")
         top.addWidget(self.type_lbl)
 
+        # v1.10.56：高/低优先级胶囊（中优先级为默认，不占视觉空间）
+        prio = automation.norm_priority(prog.get("priority"))
+        self.prio_lbl = _Badge(
+            "高优先" if prio == "high" else "低优先" if prio == "low" else "",
+            "success" if prio == "high" else "text_muted")
+        self.prio_lbl.setVisible(prio != "medium")
+        self.prio_lbl.setToolTip(
+            "队列优先级（高/中/低）：低优先级仅当没有高/中程序可执行时才启动")
+        top.addWidget(self.prio_lbl)
+
         # 常驻操作按钮：不用展开即可运行 / 编辑 / 删除
         self.btn_run = _btn("▶ 运行", ghost=True, height=26)
         self.btn_run.setToolTip("单独启动该程序"
@@ -612,6 +622,15 @@ class _ProgramDialog(ThemedDialog):
             [(t, automation.TYPE_DESC[t]) for t in automation.TYPE_CHOICES],
             str(editing.get("type") or "exe"), 130)
         trow.addWidget(self.combo_type)
+        trow.addSpacing(18)
+        trow.addWidget(_label("队列优先级", 11, "text_muted"))
+        self.combo_priority = ThemedCombo(
+            [(k, automation.PRIORITY_DESC[k]) for k in automation.PRIORITY_CHOICES],
+            automation.norm_priority(editing.get("priority")), 90)
+        self.combo_priority.setToolTip(
+            "高 / 中 / 低：队列调度优先执行优先级高的程序；"
+            "低优先级只有没有任何高/中程序可执行时才会启动")
+        trow.addWidget(self.combo_priority)
         trow.addStretch(1)
         base_card.lay.addLayout(trow)
 
@@ -791,6 +810,7 @@ class _ProgramDialog(ThemedDialog):
                 "type": self.combo_type.value(),
                 "interpreter": self.ed_interp.text().strip(),
                 "game_process": self.ed_game_process.text().strip(),
+                "priority": self.combo_priority.value(),
                 "log_cleanup": bool(self.sw_cleanup.isChecked())}
 
 
