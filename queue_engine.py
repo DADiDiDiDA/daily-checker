@@ -130,6 +130,8 @@ DEFAULT_SETTINGS = {
     "win_notify_failed": True,
     # v1.10.51 龙息神迹检测到 WeGame 需要重新登录时推送提醒（钉钉 + 托盘气泡）
     "wegame_login_notify": True,
+    # v1.10.55 调度主循环熔断/队列异常中止时推送提醒（钉钉 + 托盘气泡）
+    "abort_notify": True,
     # v1.10.46 每天固定时刻自动执行一轮队列（HH:MM，空 = 关闭）；last = 上次触发日期闸门
     "queue_auto_time": "",
     "queue_auto_last": "",
@@ -584,6 +586,8 @@ def sanitize_queue(q: dict) -> bool:
     # 重置回默认 true；wegame_login_notify 为本次新增）
     s_out["win_notify_failed"] = bool(raw_s.get("win_notify_failed", True))
     s_out["wegame_login_notify"] = bool(raw_s.get("wegame_login_notify", True))
+    # v1.10.55：调度异常中止推送开关（与 win_notify_failed 同批补齐，防清洗丢键）
+    s_out["abort_notify"] = bool(raw_s.get("abort_notify", True))
     # v1.10.53 智能看护设置
     s_out["adaptive_timeout"] = bool(raw_s.get("adaptive_timeout", True))
     stm = _to_number(raw_s.get("silence_timeout_min"), 30)
@@ -3183,6 +3187,8 @@ class QueueRunner:
                 err_streak = 0
             except Exception as e:
                 err_streak += 1
+                # v1.10.55：记下最后一次主循环异常摘要，熔断时随通知/汇总带出
+                self._last_loop_error = "%s: %s" % (type(e).__name__, e)
                 try:
                     log.write("调度主循环异常（连续第 %d 次，已隔离继续）：%s\n%s"
                               % (err_streak, e, traceback.format_exc()), "ERROR")
@@ -3196,6 +3202,10 @@ class QueueRunner:
                         pass
                     if str(getattr(self, "stop_reason", "") or "用户停止") == "用户停止":
                         self.stop_reason = "调度异常中止"
+                    # v1.10.55：中止原因随 last_run 带给界面/通知侧，无人值守可感知
+                    self.last_run["abort_reason"] = (
+                        "调度主循环连续 %d 次异常，最后错误：%s"
+                        % (err_streak, str(getattr(self, "_last_loop_error", "") or e)))
                     stopped = True
                     break
             self.cancel.wait(self.tick_sec)

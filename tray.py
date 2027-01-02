@@ -125,6 +125,7 @@ class TrayIcon(QSystemTrayIcon):
     check_now = Signal()
     send_notify = Signal()
     cancel_task = Signal()
+    open_log_dir = Signal()
     autostart_toggled = Signal(bool)
     quit_requested = Signal()
 
@@ -176,6 +177,9 @@ class TrayIcon(QSystemTrayIcon):
         self.act_cancel = m.addAction("停止当前任务")
         self.act_cancel.setVisible(False)
         self.act_cancel.triggered.connect(self.cancel_task.emit)
+        # v1.10.55：快捷打开日志目录（队列日志/崩溃日志都在这里，排查不用手动找）
+        self.act_log_dir = m.addAction("打开日志目录")
+        self.act_log_dir.triggered.connect(self.open_log_dir.emit)
         m.addSeparator()
         self.act_autostart = m.addAction("开机自动启动")
         self.act_autostart.setCheckable(True)

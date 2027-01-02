@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 import core
+import diag
 import autostart
 import automation
 import history
@@ -1267,12 +1268,33 @@ class MainWindow(QWidget):
         self.tray.check_now.connect(self._tray_check_now)
         self.tray.send_notify.connect(self.send_notify)
         self.tray.cancel_task.connect(self.cancel_tasks)
+        self.tray.open_log_dir.connect(self._open_log_dir_from_tray)
         self.tray.autostart_toggled.connect(self._set_autostart)
         self.tray.quit_requested.connect(self.quit_app)
         self.tray.refresh_style()
         self.tray.set_autostart(autostart.is_enabled())
         self.tray.set_tooltip("", 0)
         self.tray.show()
+        # v1.10.55：启动后延迟检测最近异常记录——崩溃多发生在无人值守时段，
+        # 只写日志等于没发现；有记录才弹，避免每次启动都打扰
+        QTimer.singleShot(1500, self._startup_crash_hint)
+
+    def _open_log_dir_from_tray(self) -> None:
+        """托盘「打开日志目录」（v1.10.55）：打不开时给一个气泡提示。"""
+        if not diag.open_log_dir():
+            try:
+                self.tray.notify("日常检查器", "打不开日志目录：%s" % diag.log_dir())
+            except Exception:
+                pass
+
+    def _startup_crash_hint(self) -> None:
+        """启动后检测 crash.log 近期是否新增异常（v1.10.55），有才弹气泡。"""
+        try:
+            hint = diag.crash_recent()
+            if hint and getattr(self, "tray", None) is not None:
+                self.tray.notify("日常检查器 · 检测到异常记录", hint)
+        except Exception:
+            pass
 
     def _init_scheduler(self) -> None:
         self.sched_timer = QTimer(self)
@@ -1352,6 +1374,31 @@ class MainWindow(QWidget):
             try:
                 if getattr(self, "tray", None) is not None:
                     self.tray.notify("日常检查器 · 需要重新登录 WeGame", msg)
+            except Exception:
+                pass
+            nf = automation.notify_cfg(self.cfg)
+            if nf.get("enabled"):
+                self._auto_notify_ding("【%s】%s" % (core.APP_NAME, msg), nf)
+        except Exception:
+            pass
+
+    def _notify_queue_abort(self, summary: dict, abort: str) -> None:
+        """队列调度异常中止（v1.10.55）：托盘气泡 + 钉钉，独立于整轮汇总通知。
+
+        熔断多发生在凌晨无人值守时段，只写日志白天才能发现；这里按
+        wegame_login_notify 的同款口径立即推送，托盘气泡始终弹（开关只控
+        钉钉等远程推送），确保坐在电脑前也能第一时间看到。"""
+        try:
+            s = qe.queue_cfg(self.cfg).get("settings") or {}
+            if not bool(s.get("abort_notify", True)):
+                return
+            rid = str(summary.get("run_id") or "")
+            trigger = str(summary.get("trigger") or "")
+            head = "队列调度异常中止" + ("（%s%s）" % (rid, " · " + _queue_trigger_label(trigger) if trigger else "")) if (rid or trigger) else "队列调度异常中止"
+            msg = "%s：%s" % (head, abort)
+            try:
+                if getattr(self, "tray", None) is not None:
+                    self.tray.notify("日常检查器 · 队列调度异常", msg)
             except Exception:
                 pass
             nf = automation.notify_cfg(self.cfg)
@@ -2191,6 +2238,12 @@ class MainWindow(QWidget):
                 msg = "队列执行结束：完成 %d，失败/超时 %d" % (n_done, n_bad + n_notrun)
         self.page_queue.set_status(msg + "（日志：queue_logs/）")
         self.toast.show_text(msg, ok=(status == "done"))
+        # v1.10.55：调度熔断/运行器异常中止立即推送（托盘气泡 + 钉钉），
+        # 不等整轮汇总的档位/时段控制——异常中止本身就是需要人知道的事
+        abort = str(summary.get("abort_reason")
+                    or summary.get("fatal") or "").strip()
+        if abort and status == "stopped":
+            self._notify_queue_abort(summary, abort)
         # v1.10.35：本轮有条目才发汇总（CLI 无可执行任务时不再发空汇总）
         if entries:
             self._auto_notify_queue_summary(summary)

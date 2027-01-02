@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """统一诊断：日志目录、崩溃日志与一键导出诊断包（v1.10.46）。
 
-- ``log_dir()``：本程序日志目录（config 缓存目录，crash.log / 队列日志 / 自动化日志都在其下）
+- ``log_dir()``：本程序日志目录（config 缓存目录，队列日志 / 自动化日志在其下；
+  crash.log 在 config_dir 根目录，见 ``crash_log_path()``）
+- ``crash_recent()``：最近一段时间 crash.log 是否有新异常（v1.10.55，只读）
 - ``install_crash_hook()``：未捕获异常追加进 <log_dir>/crash.log
-  （应用入口已用折叠式 `_excepthook` 写同一个 crash.log，二者路径一致）
+  （应用入口用的是自己的 `_excepthook`，写 config_dir/crash.log，二者路径不同）
 - ``collect()``：最近若干天日志 + 脱敏后的配置摘要打成 zip
 - ``open_log_dir()``：资源管理器打开日志目录
 
@@ -47,12 +49,52 @@ def log_dir() -> str:
 
 
 def _log_candidates():
+    import core
     base = log_dir()
+    # v1.10.55：crash.log 实际写在 config_dir()（exe 旁 / %APPDATA% 根），不是
+    # cache_dir()（…/config）。以前一键导出只扫 cache_dir，崩溃记录会漏掉。
     return [
+        ("base", core.config_dir(), ("crash.log*",)),
         ("config", base, ("crash.log*", "*.log*")),
         ("queue", os.path.join(base, "queue_logs"), ("*.log", "*.log.*")),
         ("auto", os.path.join(base, "automation_logs"), ("*.log", "*.log.*")),
     ]
+
+
+def crash_log_path() -> str:
+    import core
+    return os.path.join(core.config_dir(), "crash.log")
+
+
+def crash_recent(max_age_sec: float = 86400.0) -> str:
+    """最近一段时间 crash.log 有新异常则返回提示摘要，否则返回空串（v1.10.55）。
+
+    只读不写；供启动后延迟几秒做托盘/界面提示——崩溃多数发生在无人值守时段，
+    靠用户自己翻日志才能发现，等于没有发现。摘要带最后一条记录的标题行
+    （===== 时间戳 =====）与文件位置。"""
+    try:
+        path = crash_log_path()
+        st = os.stat(path)
+        if time.time() - st.st_mtime > max_age_sec or st.st_size <= 0:
+            return ""
+        tail = ""
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(max(0, st.st_size - 2048))
+            tail = f.read()
+        last = ""
+        for ln in reversed(tail.splitlines()):
+            ln = ln.strip()
+            if ln:
+                last = ln
+                break
+        if len(last) > 200:
+            last = last[:200] + "…"
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+        return "最后记录 %s：%s（详见 %s）" % (when, last or "未知异常", path)
+    except OSError:
+        return ""
+    except Exception:
+        return ""
 
 
 def _config_paths():
